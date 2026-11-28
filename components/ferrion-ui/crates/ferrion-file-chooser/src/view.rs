@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -8,8 +9,11 @@ use rune::tok::{self, radius, space, type_};
 use rune::{
     Color, Cx, El, FileDialogKind, Key, KeyEvent, Tx, col, el, row, spacer, text, text_input,
 };
+use rune_files::{
+    FileViewActions, FileViewConfig, display_name, render_breadcrumbs, render_entries,
+};
 
-use crate::model::{ChooserModel, ListingState, VISIBLE_ROWS, display_name};
+use crate::model::ChooserModel;
 
 pub struct ChooserAppState {
     pub model: ChooserModel,
@@ -32,6 +36,21 @@ pub fn chooser_view(s: &ChooserAppState, cx: &mut Cx<ChooserAppState>) -> El {
     let accent = tok::accent(0, dark);
     let hair = 1.0 / cx.env().scale.max(1.0);
     let m = &s.model;
+
+    let actions = FileViewActions::<ChooserAppState> {
+        browser: Rc::new(|s: &ChooserAppState| &s.model.browser),
+        browser_mut: Rc::new(|s: &mut ChooserAppState| &mut s.model.browser),
+        on_select: Some(Rc::new(|s: &mut ChooserAppState, idx: usize| {
+            s.model.on_entry_selected(idx);
+        })),
+        on_activate: Rc::new(|s: &mut ChooserAppState, idx: usize, tx: &mut Tx| {
+            if let Some(reply) = s.model.activate_index(idx) {
+                s.finish(reply, tx);
+            }
+        }),
+        on_drag_start: None,
+        on_drag_end: None,
+    };
 
     let header = row()
         .key("chooser-header")
@@ -78,117 +97,13 @@ pub fn chooser_view(s: &ChooserAppState, cx: &mut Cx<ChooserAppState>) -> El {
                 .on_press(|s: &mut ChooserAppState| s.model.cycle_filter()),
         );
 
-    let path_bar = row()
-        .key("path-bar")
-        .w_full()
-        .px(space::S3)
-        .py(space::S2)
-        .fill(t.bg)
-        .child(
-            text(m.current_dir.display().to_string())
-                .key("current-dir")
-                .font(type_::LABEL)
-                .color(t.text_secondary),
-        );
-
-    let mut list_box = col()
-        .key("entry-list")
-        .role("listbox")
-        .label("Directory entries")
-        .w_full()
-        .grow(1.0)
-        .px(space::S3)
-        .py(space::S2)
-        .gap(2.0);
-
-    match &m.listing {
-        ListingState::Error(err_msg) => {
-            list_box = list_box.child(
-                row()
-                    .key("dir-error")
-                    .role("status")
-                    .label(err_msg.clone())
-                    .w_full()
-                    .px(space::S3)
-                    .py(space::S3)
-                    .radius(radius::MD)
-                    .fill(Color {
-                        r: 0.45,
-                        g: 0.12,
-                        b: 0.14,
-                        a: 0.9,
-                    })
-                    .child(text(err_msg.clone()).font(type_::BODY).color(Color::WHITE)),
-            );
-        }
-        ListingState::Ok { entries, .. } => {
-            if entries.is_empty() {
-                list_box = list_box.child(
-                    row()
-                        .key("dir-empty")
-                        .role("status")
-                        .label("No matching entries")
-                        .w_full()
-                        .px(space::S3)
-                        .py(space::S3)
-                        .child(
-                            text("No matching entries")
-                                .font(type_::BODY)
-                                .color(t.text_secondary),
-                        ),
-                );
-            } else {
-                let start = m.scroll_offset.min(entries.len());
-                let end = (start + VISIBLE_ROWS).min(entries.len());
-                for (offset, entry) in entries[start..end].iter().enumerate() {
-                    let idx = start + offset;
-                    let selected = m.selected == Some(idx);
-                    let prefix = if entry.is_dir { "[dir]" } else { "[file]" };
-                    let row_label = format!("{prefix} {}", entry.name);
-                    let row_bg = if selected {
-                        accent.alpha(0.85)
-                    } else {
-                        Color::TRANSPARENT
-                    };
-                    let row_fg = if selected { Color::WHITE } else { t.text };
-                    list_box = list_box.child(
-                        row()
-                            .key(format!("entry-{idx}"))
-                            .role("option")
-                            .label(row_label.clone())
-                            .w_full()
-                            .h(28.0)
-                            .px(space::S3)
-                            .radius(radius::SM)
-                            .center_y()
-                            .fill(row_bg)
-                            .child(text(row_label).font(type_::BODY).color(row_fg))
-                            .on_press(move |s: &mut ChooserAppState| s.model.select_index(idx))
-                            .on_double_press_tx(move |s: &mut ChooserAppState, tx: &mut Tx| {
-                                if let Some(reply) = s.model.activate_index(idx) {
-                                    s.finish(reply, tx);
-                                }
-                            }),
-                    );
-                }
-            }
-            if let Some(msg) = m.truncated_message() {
-                list_box = list_box.child(
-                    row()
-                        .key("truncated-row")
-                        .role("status")
-                        .label(msg.clone())
-                        .w_full()
-                        .px(space::S3)
-                        .py(space::S2)
-                        .radius(radius::SM)
-                        .fill(t.card)
-                        .border(hair, t.separator)
-                        .child(text(msg).font(type_::LABEL).color(t.text_secondary)),
-                );
-            }
-        }
-    }
+    let path_bar = render_breadcrumbs(s, cx, &actions, false);
+    let view_cfg = FileViewConfig {
+        show_meta_columns: false,
+        enable_drag_out: false,
+        show_breadcrumbs_nav: false,
+    };
+    let list_box = render_entries(s, cx, &actions, &view_cfg);
 
     let mut root = col()
         .key("chooser-root")
@@ -402,15 +317,18 @@ fn handle_key(s: &mut ChooserAppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::End => {
-            if let ListingState::Ok { entries, .. } = &s.model.listing
-                && !entries.is_empty()
-            {
-                s.model.select_index(entries.len() - 1);
+            let len = s.model.browser.visible_entries().len();
+            if len > 0 {
+                s.model.select_index(len - 1);
             }
             true
         }
         Key::Backspace => {
             s.model.navigate_up();
+            true
+        }
+        Key::Function(5) => {
+            s.model.browser.refresh();
             true
         }
         Key::Escape => {

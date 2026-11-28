@@ -1,0 +1,18 @@
+[package]
+name = "files-demo"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[features]
+fault-hooks = ["rune-files/fault-hooks"]
+
+[dependencies]
+blake3 = { workspace = true }
+rune = { workspace = true, features = ["svg", "embedded-fonts", "tooling"] }
+rune-files = { workspace = true }
+rune-image = { workspace = true, features = ["svg"] }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

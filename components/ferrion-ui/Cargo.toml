@@ -17,6 +17,7 @@ members = [
     "crates/procwatch",
     "crates/rune-taffy",
     "crates/rune-term",
+    "crates/rune-files",
     "crates/ferrion-file-chooser",
     "themes/opencode",
     "examples/hello",
@@ -30,6 +31,7 @@ members = [
     "examples/scripts-demo",
     "examples/term-demo",
     "examples/chooser-demo",
+    "examples/files-demo",
 ]
 # Default cargo check/test targets: the core framework, libraries and theme.
 # Excludes examples/*, www/app, rune-luau (C++ Luau build via cc/mlua), rune-notify/rune-mac
@@ -52,6 +54,7 @@ default-members = [
     "crates/procwatch",
     "crates/rune-taffy",
     "crates/rune-term",
+    "crates/rune-files",
     "crates/ferrion-file-chooser",
     "themes/opencode",
 ]
@@ -139,6 +142,7 @@ rune-spell = { path = "crates/rune-spell" }
 rune-staging = { path = "crates/rune-staging" }
 rune-taffy = { path = "crates/rune-taffy" }
 rune-term = { path = "crates/rune-term" }
+rune-files = { path = "crates/rune-files" }
 rune-text = { path = "crates/rune-text", default-features = false }
 rune-theme-opencode = { path = "themes/opencode" }
 

@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use rune::file_dialog::chooser::{
     ChooserReply, ChooserRequest, MAX_IPC_BYTES, decode_request, encode_reply,
@@ -26,8 +27,15 @@ fn has_flag(flag: &str) -> bool {
     std::env::args().skip(1).any(|a| a == flag)
 }
 
+fn is_headless_snap_mode() -> bool {
+    std::env::args().skip(1).any(|a| {
+        a == "--snap" || a == "--tree" || a.starts_with("--snap=") || a.starts_with("--tree=")
+    })
+}
+
 const MAX_EOF_WAIT_POLLS: usize = 50;
-const EOF_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+const EOF_WAIT_INTERVAL: Duration = Duration::from_millis(10);
+const HEADLESS_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn read_bounded_stdin() -> Result<Vec<u8>, String> {
     let mut stdin = std::io::stdin().lock();
@@ -167,7 +175,7 @@ fn maybe_run_fault(fault: &str, req: &ChooserRequest) -> bool {
         }
         "hang" => {
             for _ in 0..600 {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(100));
             }
             true
         }
@@ -206,6 +214,7 @@ fn load_request(ipc_mode: bool) -> Result<ChooserRequest, String> {
 
 fn main() {
     let ipc_mode = has_flag("--ipc");
+    let headless_snap = is_headless_snap_mode();
     let req = match load_request(ipc_mode) {
         Ok(r) => r,
         Err(err) => {
@@ -251,8 +260,18 @@ fn main() {
         (640.0, 440.0),
         || unreachable!(),
         chooser_view,
-    ))
-    .init(move || {
+    ));
+    let app_handle = app.handle();
+    let notify_handle = app_handle.clone();
+    let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        notify_handle.update(|s: &mut ChooserAppState, tx| {
+            if let Some(reply) = s.model.drain_worker() {
+                s.finish(reply, tx);
+            }
+        });
+    });
+
+    let app = app.init(move || {
         let req = init_req
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -262,20 +281,30 @@ fn main() {
                 kind: FileDialogKind::Open,
                 options: FileDialogOptions::default(),
             });
+        let mut model = ChooserModel::from_request(req, Arc::clone(&notify));
+        model.browser.start_initial_load();
+        if headless_snap {
+            model.browser.wait_for_listing(HEADLESS_LIST_TIMEOUT);
+        }
         ChooserAppState {
-            model: ChooserModel::from_request(req),
+            model,
             emit: Arc::clone(&emit_init),
             emitted: Arc::clone(&emitted_close),
         }
     });
-    let app_handle = app.handle();
     if ipc_mode {
         spawn_parent_eof_watcher(app_handle.clone(), Arc::clone(&emitted));
     }
+    let ready_handle = app_handle.clone();
     let app = app.on_ready(move |_| {
-        if initial_kind != FileDialogKind::Save {
-            app_handle.update(|_, tx| tx.focus("chooser-root", false));
-        }
+        ready_handle.update(move |s: &mut ChooserAppState, tx| {
+            if let Some(reply) = s.model.drain_worker() {
+                s.finish(reply, tx);
+            }
+            if initial_kind != FileDialogKind::Save {
+                tx.focus("chooser-root", false);
+            }
+        });
     });
 
     app.run();

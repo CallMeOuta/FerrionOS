@@ -1219,6 +1219,18 @@ name = "ferrion-file-chooser"
 version = "0.0.1"
 dependencies = [
  "rune",
+ "rune-files",
+ "serde_json",
+]
+
+[[package]]
+name = "files-demo"
+version = "0.0.1"
+dependencies = [
+ "blake3",
+ "rune",
+ "rune-files",
+ "rune-image",
  "serde_json",
 ]
 
@@ -3471,6 +3483,14 @@ dependencies = [
  "serde_json",
  "unicode-segmentation",
  "zeroize",
+]
+
+[[package]]
+name = "rune-files"
+version = "0.0.1"
+dependencies = [
+ "rune",
+ "rune-image",
 ]
 
 [[package]]
