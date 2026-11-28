@@ -3211,6 +3211,20 @@ def test_event_poll(vm, args):
     return True, detail
 
 
+def test_epoll_shared_fd(vm, args):
+    """Logs in as `user` on the serial console and runs epoll-shared-fd-probe over a shared /scheme/uds_stream/ socketpair across epoll_wait and poll (--config event-readiness)."""
+    if not user_bash(vm, args.timeout):
+        return False, "no user Bash prompt after login"
+    status, output = fenced_run(vm, "epoll-shared-fd-probe", 90, tag="epoll-shared-fd", shell="raw")
+    log = vm.out / "epoll-shared-fd.txt"
+    log.write_text(f"exit {status}\n{output}\n")
+    line = re.search(r"(?:PASS|FAIL) epoll-shared-fd .*", output)
+    detail = line.group(0).strip() if line else "no result line"
+    if status != 0:
+        return False, f"probe exit {status}: {detail}; see {log}"
+    return True, detail
+
+
 def test_event_readiness(vm, args):
     """Logs in as `user` on the serial console and runs event-readiness-probe: verifies epoll and poll do not report stale readiness on drained pipes across threads or sequential fds."""
     if not vm.wait_serial(r"login: ", args.timeout):
@@ -12905,6 +12919,7 @@ TESTS["sudo-notty"] = test_sudo_notty
 TESTS["sudo-stdin"] = test_sudo_stdin
 TESTS["scheme-short-read"] = test_scheme_short_read
 TESTS["event-poll"] = test_event_poll
+TESTS["epoll-shared-fd"] = test_epoll_shared_fd
 TESTS["event-readiness"] = test_event_readiness
 TESTS["event-readiness-flip"] = test_event_readiness_flip
 TESTS["desktop-regions"] = test_desktop_regions

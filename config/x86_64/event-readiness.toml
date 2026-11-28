@@ -3,3 +3,4 @@ include = ["../minimal.toml"]
 [packages]
 bash = "source"
 event-readiness-probe = "source"
+epoll-shared-fd-probe = "source"

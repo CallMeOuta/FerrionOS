@@ -1,0 +1,12 @@
+[package]
+description = "Two-thread shared /scheme/uds_stream epoll and poll readiness reproducer"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+${CC} ${CFLAGS} -std=c11 -Wall -Wextra -pthread "${COOKBOOK_RECIPE}/epoll-shared-fd-probe.c" \
+    ${LDFLAGS} -pthread -o epoll-shared-fd-probe
+mkdir -p "${COOKBOOK_STAGE}/usr/bin"
+cp epoll-shared-fd-probe "${COOKBOOK_STAGE}/usr/bin/"
+"""
