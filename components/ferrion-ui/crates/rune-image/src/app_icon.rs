@@ -25,9 +25,9 @@ pub fn app_icon_rgba(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u
     { macos_icon(path, px) }
     #[cfg(target_os = "windows")]
     { windows_icon(path, px) }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "redox"))]
     { linux_icon(path, px) }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "redox")))]
     { let _ = path; Err(ImageError("app_icon is unsupported on this platform".into())) }
 }
 
@@ -106,14 +106,21 @@ fn windows_icon(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u8>), 
     result
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "redox"))]
+const MAX_ICON_FILE_BYTES: u64 = 16 << 20;
+
+#[cfg(any(target_os = "linux", target_os = "redox"))]
 fn linux_icon(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    use std::io::Read;
     let file = if path.extension().is_some_and(|e| e == "desktop") {
         freedesktop::icon_file(path, px, &freedesktop::data_dirs())
             .ok_or_else(|| ImageError(format!("no icon for {}", path.display())))?
     } else { path.to_path_buf() };
-    let bytes = std::fs::read(&file).map_err(|e| ImageError(format!("{}: {e}", file.display())))?;
-    if bytes.len() > 16 << 20 { return Err(ImageError(format!("{} is too large for an icon", file.display()))); }
+    let handle = std::fs::File::open(&file).map_err(|e| ImageError(format!("{}: {e}", file.display())))?;
+    let mut bytes = Vec::new();
+    handle.take(MAX_ICON_FILE_BYTES + 1).read_to_end(&mut bytes)
+        .map_err(|e| ImageError(format!("{}: {e}", file.display())))?;
+    if bytes.len() as u64 > MAX_ICON_FILE_BYTES { return Err(ImageError(format!("{} is too large for an icon", file.display()))); }
     if super::has_svg_extension(&file) { return super::svg_rgba(&bytes, px); }
     let image = image::load_from_memory(&bytes).map_err(|e| ImageError(format!("{}: {e}", file.display())))?.into_rgba8();
     if image.width() > 1024 || image.height() > 1024 { return Err(ImageError(format!("{} is too large for an icon", file.display()))); }
@@ -122,17 +129,23 @@ fn linux_icon(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u8>), Im
 
 /// Freedesktop icon lookup: a `.desktop` entry's `Icon=` as an absolute path, or by name in the
 /// hicolor theme (every size directory, `@2` included) and then `pixmaps`.
-#[cfg(any(target_os = "linux", test))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", target_os = "redox", test))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "redox")), allow(dead_code))]
 pub(crate) mod freedesktop {
+    use std::io::Read;
     use std::path::{Path, PathBuf};
+
+    pub(crate) const MAX_DATA_DIRS: usize = 32;
+    pub(crate) const MAX_DESKTOP_ENTRY_BYTES: u64 = 64 * 1024;
+    pub(crate) const MAX_THEME_SIZE_DIRS: usize = 64;
+    pub(crate) const MAX_ICON_CANDIDATES: usize = 256;
 
     pub(crate) fn data_dirs() -> Vec<PathBuf> {
         let home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
         let system = rune_core::env::var("XDG_DATA_DIRS").filter(|dirs| !dirs.is_empty())
             .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-        home.into_iter().chain(system.split(':').filter(|d| !d.is_empty()).map(PathBuf::from)).collect()
+        home.into_iter().chain(system.split(':').filter(|d| !d.is_empty()).map(PathBuf::from)).take(MAX_DATA_DIRS).collect()
     }
 
     /// The `Icon=` key of the `[Desktop Entry]` group.
@@ -148,16 +161,32 @@ pub(crate) mod freedesktop {
         None
     }
 
+    fn read_bounded_desktop(entry: &Path) -> Option<String> {
+        let file = std::fs::File::open(entry).ok()?;
+        let mut buf = Vec::new();
+        file.take(MAX_DESKTOP_ENTRY_BYTES + 1).read_to_end(&mut buf).ok()?;
+        if buf.len() as u64 > MAX_DESKTOP_ENTRY_BYTES { return None; }
+        String::from_utf8(buf).ok()
+    }
+
+    fn is_safe_icon_name(name: &str) -> bool {
+        !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains('\0') && name != "." && name != ".."
+    }
+
     pub(crate) fn icon_file(entry: &Path, px: u32, data_dirs: &[PathBuf]) -> Option<PathBuf> {
-        let text = std::fs::read_to_string(entry).ok()?;
+        let text = read_bounded_desktop(entry)?;
         let name = icon_name(&text)?;
         if Path::new(name).is_absolute() { return Path::new(name).is_file().then(|| name.into()); }
         let name = name.strip_suffix(".png").or_else(|| name.strip_suffix(".svg")).unwrap_or(name);
+        if !is_safe_icon_name(name) { return None; }
         // (effective pixel size, path); scalable sorts as "any size".
         let mut found: Vec<(Option<u32>, PathBuf)> = Vec::new();
-        for dir in data_dirs {
+        let bounded_dirs = &data_dirs[..data_dirs.len().min(MAX_DATA_DIRS)];
+        for dir in bounded_dirs {
+            if found.len() >= MAX_ICON_CANDIDATES { break; }
             let Ok(sizes) = std::fs::read_dir(dir.join("icons/hicolor")) else { continue };
-            for size in sizes.flatten() {
+            for size in sizes.flatten().take(MAX_THEME_SIZE_DIRS) {
+                if found.len() >= MAX_ICON_CANDIDATES { break; }
                 let label = size.file_name().to_string_lossy().into_owned();
                 let effective = if label == "scalable" { None } else {
                     let (dims, scale) = label.split_once('@').unwrap_or((&label, "1"));
@@ -166,6 +195,7 @@ pub(crate) mod freedesktop {
                     Some(n)
                 };
                 for ext in ["png", "svg"] {
+                    if found.len() >= MAX_ICON_CANDIDATES { break; }
                     let file = size.path().join("apps").join(format!("{name}.{ext}"));
                     if file.is_file() { found.push((effective, file)); }
                 }
@@ -176,7 +206,7 @@ pub(crate) mod freedesktop {
         let scalable = found.iter().find(|(n, _)| n.is_none());
         let largest = found.iter().max_by_key(|(n, _)| *n);
         if let Some((_, file)) = covering.or(scalable).or(largest) { return Some(file.clone()); }
-        data_dirs.iter().flat_map(|dir| ["png", "svg"].map(|ext| dir.join(format!("pixmaps/{name}.{ext}")))).find(|f| f.is_file())
+        bounded_dirs.iter().flat_map(|dir| ["png", "svg"].map(|ext| dir.join(format!("pixmaps/{name}.{ext}")))).find(|f| f.is_file())
     }
 }
 
