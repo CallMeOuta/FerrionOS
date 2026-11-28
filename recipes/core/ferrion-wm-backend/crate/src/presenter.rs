@@ -5,20 +5,20 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use drm::buffer::{Buffer as _, DrmFourcc};
-use drm::control::{ClipRect, Device as _, Mode, PageFlipFlags, connector, crtc, framebuffer};
+use drm::control::{connector, crtc, framebuffer, ClipRect, Device as _, Mode, PageFlipFlags};
 use graphics_ipc::{CpuBackedBuffer, DrmHandle, RedoxDrmEvent};
 
 use crate::{
-    DmabufFb, DmabufFbDesc, FlipCompletion, MAX_DMABUF_FBS_PER_HEAD, MAX_IN_FLIGHT_FLIPS,
-    PresentMode, PresentPreference, Presentation, SWAP_BUFFERS,
+    DmabufFb, DmabufFbDesc, FlipCompletion, PresentMode, PresentPreference, Presentation,
+    MAX_DMABUF_FBS_PER_HEAD, MAX_IN_FLIGHT_FLIPS, SWAP_BUFFERS,
 };
 
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
 const FLIP_PROBE_TIMEOUT_MS: i32 = 2_000;
 const MAX_PROBE_POLL_ROUNDS: usize = 16;
-const DRAIN_POLL_TIMEOUT_MS: i32 = 100;
-const MAX_DRAIN_POLL_ROUNDS: usize = 16;
+pub(crate) const DRAIN_POLL_TIMEOUT_MS: i32 = 100;
+pub(crate) const MAX_DRAIN_POLL_ROUNDS: usize = 16;
 
 pub(crate) struct DrainOutcome {
     pub(crate) hotplug_seen: bool,
@@ -509,6 +509,12 @@ impl Presenter {
         }
     }
 
+    pub(crate) fn clear_in_flight(&mut self) {
+        if let PresenterKind::Flip { in_flight, .. } = &mut self.kind {
+            *in_flight = 0;
+        }
+    }
+
     pub(crate) fn disable_crtc(&self) {
         let _ = self.drm.set_crtc(self.crtc, None, (0, 0), &[], None);
     }
@@ -646,6 +652,16 @@ pub(crate) fn open_presenter_with_mode(
     let dimensions = (u32::from(mode.size().0), u32::from(mode.size().1));
     assert!(dimensions.0 > 0 && dimensions.1 > 0);
     let mut slot0 = SwapSlot::create(&drm, dimensions)?;
+    let mut slot1 = match chosen_mode {
+        PresentMode::DirtyFb => None,
+        PresentMode::PageFlip => match SwapSlot::create(&drm, dimensions) {
+            Ok(slot) => Some(slot),
+            Err(error) => {
+                slot0.destroy(&drm);
+                return Err(error);
+            }
+        },
+    };
     if let Err(error) = drm.set_crtc(
         crtc,
         Some(slot0.framebuffer),
@@ -653,6 +669,9 @@ pub(crate) fn open_presenter_with_mode(
         &[connector],
         Some(mode),
     ) {
+        if let Some(mut second) = slot1.take() {
+            second.destroy(&drm);
+        }
         slot0.destroy(&drm);
         return Err(error);
     }
@@ -668,31 +687,21 @@ pub(crate) fn open_presenter_with_mode(
             active_dmabuf_fb: None,
             crtc_fb_active: true,
         }),
-        PresentMode::PageFlip => {
-            let slot1 = match SwapSlot::create(&drm, dimensions) {
-                Ok(slot) => slot,
-                Err(error) => {
-                    let _ = drm.set_crtc(crtc, None, (0, 0), &[], None);
-                    slot0.destroy(&drm);
-                    return Err(error);
-                }
-            };
-            Ok(Presenter {
-                drm,
-                crtc,
-                connector,
-                mode,
-                dimensions,
-                kind: PresenterKind::Flip {
-                    slots: [slot0, slot1],
-                    back: 1,
-                    in_flight: 0,
-                },
-                dmabuf_fbs: [None; MAX_DMABUF_FBS_PER_HEAD],
-                active_dmabuf_fb: None,
-                crtc_fb_active: true,
-            })
-        }
+        PresentMode::PageFlip => Ok(Presenter {
+            drm,
+            crtc,
+            connector,
+            mode,
+            dimensions,
+            kind: PresenterKind::Flip {
+                slots: [slot0, slot1.unwrap()],
+                back: 1,
+                in_flight: 0,
+            },
+            dmabuf_fbs: [None; MAX_DMABUF_FBS_PER_HEAD],
+            active_dmabuf_fb: None,
+            crtc_fb_active: true,
+        }),
     }
 }
 

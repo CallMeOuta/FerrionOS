@@ -192,6 +192,7 @@ def build_generated_fixtures() -> list[dict]:
     dtd_1080p_60 = encode_dtd(14850, 1920, 280, 88, 44, 1080, 45, 4, 5)
     dtd_1080p_120 = encode_dtd(29700, 1920, 280, 88, 44, 1080, 45, 4, 5)
     dtd_1080p_240 = encode_dtd(59400, 1920, 280, 88, 44, 1080, 45, 4, 5)
+    dtd_1080p_60_rb = encode_dtd(13870, 1920, 160, 48, 32, 1080, 31, 3, 5)
     dtd_4k_60 = encode_dtd(59400, 3840, 560, 176, 88, 2160, 90, 8, 10)
     dtd_2560x1600_60 = encode_dtd(26850, 2560, 160, 48, 32, 1600, 46, 3, 6)
     dtd_3000x2000_60 = encode_dtd(39270, 3000, 160, 48, 32, 2000, 71, 3, 6)
@@ -252,6 +253,13 @@ def build_generated_fixtures() -> list[dict]:
             "edid": make_base_block([], 1)
             + make_displayid_block(0x13, 0x03, [did1_1440p_144, did1_1440p_165]),
             "description": "2560x1440 DisplayID 1.3 Type I at 144 and 165 Hz",
+            "malformed": None,
+            "preferred_divergence": None,
+        },
+        {
+            "name": "refresh-tiebreak-rb-exact",
+            "edid": make_base_block([dtd_1080p_60_rb, dtd_1080p_60], 0),
+            "description": "1920x1080 tie-break: 60.020Hz reduced-blanking (hblank=160) listed before 60.000Hz exact-clock (hblank=280)",
             "malformed": None,
             "preferred_divergence": None,
         },

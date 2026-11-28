@@ -1,0 +1,33 @@
+{
+  "name": "refresh-tiebreak-rb-exact",
+  "origin": "generated (scripts/edid_fixtures.py)",
+  "description": "1920x1080 tie-break: 60.020Hz reduced-blanking (hblank=160) listed before 60.000Hz exact-clock (hblank=280)",
+  "size_bytes": 128,
+  "sha256": "068683284173894a4596919989216d6745819473f47d822db9159e3720ae2eb1",
+  "oracle_version": "edid-decode 1.32.0",
+  "malformed": null,
+  "preferred_divergence": null,
+  "edid_decode_preferred": {
+    "width": 1920,
+    "height": 1080,
+    "refresh_mhz": 60020,
+    "preferred": true,
+    "source_block": "base-dtd"
+  },
+  "modes": [
+    {
+      "width": 1920,
+      "height": 1080,
+      "refresh_mhz": 60020,
+      "preferred": true,
+      "source_block": "base-dtd"
+    },
+    {
+      "width": 1920,
+      "height": 1080,
+      "refresh_mhz": 60000,
+      "preferred": false,
+      "source_block": "base-dtd"
+    }
+  ]
+}

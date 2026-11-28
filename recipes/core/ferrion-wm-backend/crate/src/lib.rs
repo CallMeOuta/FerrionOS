@@ -15,7 +15,9 @@
 //! ioctl return, not at physical scanout. Presentation timing ends at dirty-fb
 //! return. Neither is a vblank timestamp or an input-device hardware timestamp.
 
+pub mod flip_drain;
 mod input;
+pub mod mode_policy;
 #[cfg(target_os = "redox")]
 mod platform;
 #[cfg(target_os = "redox")]
@@ -56,6 +58,11 @@ pub struct DmabufFbDesc {
     pub modifier: u64,
 }
 
+pub use mode_policy::{
+    ModeRequest, ModeResolution, OutputMode, RequestedOutput, EQUAL_REFRESH_TOLERANCE_MHZ,
+    MAX_MODES_PER_OUTPUT, MAX_REDUCED_HBLANK,
+};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputInfo {
     pub id: u32,
@@ -70,6 +77,19 @@ pub struct OutputInfo {
     pub y: i32,
     pub present_mode: PresentMode,
     pub has_cursor: bool,
+    pub modes: Vec<OutputMode>,
+    pub current_mode: usize,
+    pub preferred_mode: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisabledOutputInfo {
+    pub id: u32,
+    pub name: String,
+    pub mm_width: u32,
+    pub mm_height: u32,
+    pub modes: Vec<OutputMode>,
+    pub preferred_mode: usize,
 }
 
 pub use input::{AxisEvent, ButtonEvent, Input, KeyEvent, MotionEvent};
@@ -150,6 +170,13 @@ impl Backend {
     ) -> std::io::Result<Self> {
         Self::open()
     }
+    pub fn open_with_config(
+        _wakeup: impl Fn() + Send + Sync + 'static,
+        _preference: PresentPreference,
+        _requested: std::collections::HashMap<String, RequestedOutput>,
+    ) -> std::io::Result<Self> {
+        Self::open()
+    }
     pub fn cursor_size(&self) -> std::io::Result<(u32, u32)> {
         match *self {}
     }
@@ -177,6 +204,29 @@ impl Backend {
         match *self {}
     }
     pub fn outputs(&self) -> &[OutputInfo] {
+        match *self {}
+    }
+    pub fn disabled_outputs(&self) -> &[DisabledOutputInfo] {
+        match *self {}
+    }
+    pub fn set_requested_outputs(
+        &mut self,
+        _requested: std::collections::HashMap<String, RequestedOutput>,
+    ) {
+        match *self {}
+    }
+    pub fn set_output_mode(
+        &mut self,
+        _output_id: u32,
+        _mode_index: usize,
+    ) -> std::io::Result<OutputInfo> {
+        match *self {}
+    }
+    pub fn set_output_enabled(
+        &mut self,
+        _output_id: u32,
+        _enabled: bool,
+    ) -> std::io::Result<Option<OutputInfo>> {
         match *self {}
     }
     pub fn dimensions(&self) -> (u32, u32) {

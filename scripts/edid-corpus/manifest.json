@@ -11,7 +11,7 @@
     "Standard Timings:",
     "Established timings III:"
   ],
-  "fixture_count": 27,
+  "fixture_count": 28,
   "fixtures": [
     {
       "name": "qemu-7680x4320",
@@ -109,6 +109,17 @@
       "description": "2560x1440 DisplayID 1.3 Type I at 144 and 165 Hz",
       "size_bytes": 256,
       "sha256": "2e375d575a8a9236ecc39fe509850636fa10ef46e3f1ed17c28bc473d982a915",
+      "malformed": null,
+      "preferred_divergence": null
+    },
+    {
+      "name": "refresh-tiebreak-rb-exact",
+      "file": "refresh-tiebreak-rb-exact.edid",
+      "expected_file": "refresh-tiebreak-rb-exact.json",
+      "origin": "generated (scripts/edid_fixtures.py)",
+      "description": "1920x1080 tie-break: 60.020Hz reduced-blanking (hblank=160) listed before 60.000Hz exact-clock (hblank=280)",
+      "size_bytes": 128,
+      "sha256": "068683284173894a4596919989216d6745819473f47d822db9159e3720ae2eb1",
       "malformed": null,
       "preferred_divergence": null
     },

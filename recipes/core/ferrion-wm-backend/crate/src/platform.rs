@@ -1,27 +1,32 @@
 // SPDX-License-Identifier: MIT
 // DRM and inputd integration follows Orbital src/core.rs and
 // src/compositor/display.rs, and base graphics-ipc. Their notices are in LICENSE.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use drm::buffer::{Buffer as _, DrmFourcc};
-use drm::control::{Device as _, connector, crtc, dumbbuffer::DumbBuffer};
+use drm::control::{
+    connector, crtc, dumbbuffer::DumbBuffer, Device as _, ModeFlags, ModeTypeFlags,
+};
 use drm::{ClientCapability, Device as _, DriverCapability};
 use graphics_ipc::redox_uapi_exts::REDOX_DRM_CLIENT_CAP_HOTPLUG_EVENTS;
 use graphics_ipc::{DrmHandle, RedoxDrmEvent};
 use inputd::ControlHandle;
 
+use crate::flip_drain::{self, DrainOutcome, FlipEventKind, MAX_PENDING_EVENTS};
 use crate::input::{InputState, OutputRect};
+use crate::mode_policy::{is_reduced_blanking, resolve_mode};
 use crate::presenter::{self, Presenter};
 use crate::vt::{Consumer, ConsumerEvent};
 use crate::{
-    BackendEvent, CursorTiming, DmabufFb, DmabufFbDesc, FlipCompletion, Input, MAX_OUTPUTS,
-    OutputInfo, PresentMode, PresentPreference, Presentation,
+    BackendEvent, CursorTiming, DisabledOutputInfo, DmabufFb, DmabufFbDesc, FlipCompletion, Input,
+    OutputInfo, OutputMode, PresentMode, PresentPreference, Presentation, RequestedOutput,
+    MAX_MODES_PER_OUTPUT, MAX_OUTPUTS,
 };
 
 pub struct Backend {
@@ -31,6 +36,7 @@ pub struct Backend {
     shared: Arc<Shared>,
     sender: mpsc::SyncSender<BackendEvent>,
     receiver: mpsc::Receiver<BackendEvent>,
+    pending_events: VecDeque<BackendEvent>,
     stop_writer: File,
     reader: Option<JoinHandle<()>>,
     epoch: Instant,
@@ -107,14 +113,27 @@ struct Head {
     connector: connector::Handle,
     crtc: crtc::Handle,
     mode: drm::control::Mode,
+    drm_modes: Vec<drm::control::Mode>,
+    possible_crtcs: Vec<crtc::Handle>,
     presenter: Presenter,
+}
+
+struct DisabledHead {
+    info: DisabledOutputInfo,
+    connector: connector::Handle,
+    drm_modes: Vec<drm::control::Mode>,
+    possible_crtcs: Vec<crtc::Handle>,
 }
 
 struct Display {
     drm: Arc<DrmHandle>,
-    present_mode: PresentMode,
+    preference: PresentPreference,
+    present_mode: Option<PresentMode>,
     heads: Vec<Head>,
     output_infos: Vec<OutputInfo>,
+    disabled_heads: Vec<DisabledHead>,
+    disabled_infos: Vec<DisabledOutputInfo>,
+    requested_outputs: HashMap<String, RequestedOutput>,
 }
 
 struct Cursor {
@@ -127,22 +146,30 @@ struct Cursor {
 
 impl Backend {
     pub fn open() -> io::Result<Self> {
-        Self::open_with_presenter(|| {}, PresentPreference::DirtyFb)
+        Self::open_with_config(|| {}, PresentPreference::DirtyFb, HashMap::new())
     }
 
     pub fn open_with_wakeup(wakeup: impl Fn() + Send + Sync + 'static) -> io::Result<Self> {
-        Self::open_with_presenter(wakeup, PresentPreference::DirtyFb)
+        Self::open_with_config(wakeup, PresentPreference::DirtyFb, HashMap::new())
     }
 
     pub fn open_with_presenter(
         wakeup: impl Fn() + Send + Sync + 'static,
         preference: PresentPreference,
     ) -> io::Result<Self> {
+        Self::open_with_config(wakeup, preference, HashMap::new())
+    }
+
+    pub fn open_with_config(
+        wakeup: impl Fn() + Send + Sync + 'static,
+        preference: PresentPreference,
+        requested: HashMap<String, RequestedOutput>,
+    ) -> io::Result<Self> {
         let epoch = Instant::now();
         let (consumer, inherited) = Consumer::open_or_inherited()?;
         let vt = consumer.vt();
         let input = Arc::new(consumer);
-        let (display, output) = Display::open(&input, preference)?;
+        let (display, output) = Display::open(&input, preference, requested)?;
         let (stop_reader, stop_writer) = stop_pipe()?;
         let shared = Arc::new(Shared {
             phase: Mutex::new(DisplayPhase::Active(output)),
@@ -175,6 +202,7 @@ impl Backend {
             shared,
             sender,
             receiver,
+            pending_events: VecDeque::new(),
             stop_writer,
             reader: Some(reader),
             epoch,
@@ -199,13 +227,28 @@ impl Backend {
         &self.display.output_infos
     }
 
+    pub fn disabled_outputs(&self) -> &[DisabledOutputInfo] {
+        &self.display.disabled_infos
+    }
+
+    pub fn set_requested_outputs(&mut self, requested: HashMap<String, RequestedOutput>) {
+        self.display.requested_outputs = requested;
+    }
+
     pub fn dimensions(&self) -> (u32, u32) {
-        let primary = &self.display.heads[0].info;
-        (primary.width, primary.height)
+        self.display
+            .heads
+            .first()
+            .map(|head| (head.info.width, head.info.height))
+            .unwrap_or((0, 0))
     }
 
     pub fn stride(&self) -> u32 {
-        self.display.heads[0].presenter.stride()
+        self.display
+            .heads
+            .first()
+            .map(|head| head.presenter.stride())
+            .unwrap_or(0)
     }
 
     pub fn stride_for(&self, output_id: u32) -> io::Result<u32> {
@@ -219,11 +262,14 @@ impl Backend {
     }
 
     pub fn present_mode(&self) -> PresentMode {
-        self.display.present_mode
+        self.display.present_mode.unwrap_or(PresentMode::DirtyFb)
     }
 
     pub fn flip_in_flight(&self) -> bool {
-        self.display.heads[0].presenter.flip_in_flight()
+        self.display
+            .heads
+            .first()
+            .is_some_and(|head| head.presenter.flip_in_flight())
     }
 
     pub fn flip_in_flight_for(&self, output_id: u32) -> bool {
@@ -236,7 +282,12 @@ impl Backend {
 
     pub fn complete_flip(&mut self) -> io::Result<()> {
         self.check_failure()?;
-        self.display.heads[0].presenter.complete_flip()
+        let head = self
+            .display
+            .heads
+            .first_mut()
+            .ok_or_else(unknown_output_err)?;
+        head.presenter.complete_flip()
     }
 
     pub fn complete_flip_for(&mut self, crtc: u32) -> io::Result<bool> {
@@ -261,7 +312,10 @@ impl Backend {
     }
 
     pub fn refresh_period(&self) -> Option<Duration> {
-        refresh_period_from_mhz(self.display.heads[0].info.refresh_mhz)
+        self.display
+            .heads
+            .first()
+            .and_then(|head| refresh_period_from_mhz(head.info.refresh_mhz))
     }
 
     pub fn framebuffer_mut(&mut self) -> &mut [u8] {
@@ -291,7 +345,13 @@ impl Backend {
     }
 
     pub fn present(&mut self) -> io::Result<Presentation> {
-        let primary_id = self.display.heads[0].info.id;
+        let primary_id = self
+            .display
+            .heads
+            .first()
+            .ok_or_else(unknown_output_err)?
+            .info
+            .id;
         self.present_for(primary_id)
     }
 
@@ -407,21 +467,27 @@ impl Backend {
         }
     }
 
+    fn deliver_event(&mut self, event: BackendEvent) -> BackendEvent {
+        if matches!(event, BackendEvent::DisplayChanged) {
+            let mut phase = self.shared.phase.lock().unwrap();
+            let prev = std::mem::replace(&mut *phase, DisplayPhase::Stopped);
+            match prev {
+                DisplayPhase::ChangeQueued(output, reason) => {
+                    *phase = DisplayPhase::ChangePending(Some(output), reason);
+                }
+                _ => unreachable!("DisplayChanged received outside ChangeQueued"),
+            }
+        }
+        event
+    }
+
     pub fn try_event(&mut self) -> io::Result<Option<BackendEvent>> {
         self.check_failure()?;
+        if let Some(event) = self.pending_events.pop_front() {
+            return Ok(Some(self.deliver_event(event)));
+        }
         match self.receiver.try_recv() {
-            Ok(BackendEvent::DisplayChanged) => {
-                let mut phase = self.shared.phase.lock().unwrap();
-                let prev = std::mem::replace(&mut *phase, DisplayPhase::Stopped);
-                match prev {
-                    DisplayPhase::ChangeQueued(output, reason) => {
-                        *phase = DisplayPhase::ChangePending(Some(output), reason);
-                    }
-                    _ => unreachable!("DisplayChanged received outside ChangeQueued"),
-                }
-                Ok(Some(BackendEvent::DisplayChanged))
-            }
-            Ok(event) => Ok(Some(event)),
+            Ok(event) => Ok(Some(self.deliver_event(event))),
             Err(mpsc::TryRecvError::Empty) => Ok(None),
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.check_failure()?;
@@ -434,7 +500,13 @@ impl Backend {
     }
 
     pub fn cursor_size(&self) -> io::Result<(u32, u32)> {
-        let primary_id = self.display.heads[0].info.id;
+        let primary_id = self
+            .display
+            .heads
+            .first()
+            .ok_or_else(unknown_output_err)?
+            .info
+            .id;
         self.cursor_size_for(primary_id)
     }
 
@@ -464,7 +536,13 @@ impl Backend {
         size: (u32, u32),
         hotspot: (i32, i32),
     ) -> io::Result<()> {
-        let primary_id = self.display.heads[0].info.id;
+        let primary_id = self
+            .display
+            .heads
+            .first()
+            .ok_or_else(unknown_output_err)?
+            .info
+            .id;
         self.set_cursor_for(primary_id, pixels, size, hotspot)
     }
 
@@ -541,6 +619,364 @@ impl Backend {
         Ok(())
     }
 
+    fn drain_head_flip(&mut self, crtc: u32) -> io::Result<()> {
+        let still_in_flight = self
+            .display
+            .heads
+            .iter()
+            .find(|head| head.info.crtc == crtc)
+            .is_some_and(|head| head.presenter.flip_in_flight());
+        if !still_in_flight {
+            return Ok(());
+        }
+        let total_ms =
+            (presenter::MAX_DRAIN_POLL_ROUNDS as u64) * (presenter::DRAIN_POLL_TIMEOUT_MS as u64);
+        let outcome = flip_drain::drain_flip_channel(
+            &mut self.pending_events,
+            &self.receiver,
+            Duration::from_millis(total_ms),
+            MAX_PENDING_EVENTS,
+            |event| match event {
+                BackendEvent::FlipComplete(flip) if flip.crtc == crtc => FlipEventKind::TargetFlip,
+                BackendEvent::DisplayChanged => FlipEventKind::DisplayChanged,
+                _ => FlipEventKind::Other,
+            },
+        );
+        match outcome {
+            DrainOutcome::Completed => {
+                if let Some(head) = self
+                    .display
+                    .heads
+                    .iter_mut()
+                    .find(|head| head.info.crtc == crtc)
+                {
+                    let _ = head.presenter.complete_flip();
+                }
+                if !self.pending_events.is_empty() {
+                    (self.shared.wakeup)();
+                }
+                Ok(())
+            }
+            DrainOutcome::DisplayChanged => {
+                (self.shared.wakeup)();
+                Err(display_change_pending_err())
+            }
+            DrainOutcome::PendingFull => {
+                eprintln!(
+                    "ferrion-wm-backend: pending event buffer full ({MAX_PENDING_EVENTS}) while draining crtc {crtc}"
+                );
+                if let Some(head) = self
+                    .display
+                    .heads
+                    .iter_mut()
+                    .find(|head| head.info.crtc == crtc)
+                {
+                    head.presenter.clear_in_flight();
+                }
+                (self.shared.wakeup)();
+                Err(io::Error::other(
+                    "pending event buffer full while draining page flip",
+                ))
+            }
+            DrainOutcome::TimedOut => {
+                if let Some(head) = self
+                    .display
+                    .heads
+                    .iter_mut()
+                    .find(|head| head.info.crtc == crtc)
+                {
+                    eprintln!("ferrion-wm-backend: timed out draining page flip on crtc {crtc}");
+                    head.presenter.clear_in_flight();
+                }
+                if !self.pending_events.is_empty() {
+                    (self.shared.wakeup)();
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out draining page flip",
+                ))
+            }
+            DrainOutcome::Disconnected => {
+                self.check_failure()?;
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "input reader stopped",
+                ))
+            }
+        }
+    }
+
+    pub fn set_output_mode(&mut self, output_id: u32, mode_index: usize) -> io::Result<OutputInfo> {
+        self.check_failure()?;
+        let (head_idx, crtc, needs_drain) = {
+            let idx = self
+                .display
+                .heads
+                .iter()
+                .position(|head| head.info.id == output_id)
+                .ok_or_else(unknown_output_err)?;
+            let head = &self.display.heads[idx];
+            if mode_index >= head.info.modes.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "mode index out of range",
+                ));
+            }
+            if head.info.current_mode == mode_index {
+                return Ok(head.info.clone());
+            }
+            (idx, head.info.crtc, head.presenter.flip_in_flight())
+        };
+        if needs_drain {
+            self.drain_head_flip(crtc)?;
+        }
+        let mut phase = self.shared.phase.lock().unwrap();
+        let active_output = match &mut *phase {
+            DisplayPhase::Active(output) => output,
+            DisplayPhase::ChangeQueued(_, _)
+            | DisplayPhase::ChangePending(_, _)
+            | DisplayPhase::Stopped => {
+                return Err(display_change_pending_err());
+            }
+        };
+        let head = &mut self.display.heads[head_idx];
+        assert_eq!(head.info.id, output_id);
+        let target_drm_mode = head.drm_modes[mode_index];
+        let target_mode = head.info.modes[mode_index];
+        let chosen_mode = self.display.present_mode.unwrap_or(PresentMode::DirtyFb);
+        let new_presenter = match presenter::open_presenter_with_mode(
+            Arc::clone(&self.display.drm),
+            head.crtc,
+            head.connector,
+            target_drm_mode,
+            chosen_mode,
+        ) {
+            Ok(presenter) => presenter,
+            Err(error) => {
+                eprintln!(
+                    "ferrion-wm-backend: modeset failed on {} ({}x{}@{}): {error}; keeping {}x{}@{}",
+                    head.info.name,
+                    target_mode.width,
+                    target_mode.height,
+                    target_mode.refresh_mhz,
+                    head.info.width,
+                    head.info.height,
+                    head.info.refresh_mhz
+                );
+                return Err(error);
+            }
+        };
+        log_modeset(&head.info.name, &target_mode, "runtime");
+        head.presenter = new_presenter;
+        head.mode = target_drm_mode;
+        head.info.width = target_mode.width;
+        head.info.height = target_mode.height;
+        head.info.refresh_mhz = target_mode.refresh_mhz;
+        head.info.current_mode = mode_index;
+        self.display.output_infos = sync_active_layout(&mut self.display.heads, active_output);
+        Ok(self.display.heads[head_idx].info.clone())
+    }
+
+    pub fn set_output_enabled(
+        &mut self,
+        output_id: u32,
+        enabled: bool,
+    ) -> io::Result<Option<OutputInfo>> {
+        self.check_failure()?;
+        if !enabled {
+            if self
+                .display
+                .disabled_heads
+                .iter()
+                .any(|head| head.info.id == output_id)
+            {
+                return Ok(None);
+            }
+            let (head_idx, crtc, needs_drain) = {
+                let idx = self
+                    .display
+                    .heads
+                    .iter()
+                    .position(|head| head.info.id == output_id)
+                    .ok_or_else(unknown_output_err)?;
+                let head = &self.display.heads[idx];
+                (idx, head.info.crtc, head.presenter.flip_in_flight())
+            };
+            if needs_drain {
+                self.drain_head_flip(crtc)?;
+            }
+            let mut phase = self.shared.phase.lock().unwrap();
+            let active_output = match &mut *phase {
+                DisplayPhase::Active(output) => output,
+                DisplayPhase::ChangeQueued(_, _)
+                | DisplayPhase::ChangePending(_, _)
+                | DisplayPhase::Stopped => {
+                    return Err(display_change_pending_err());
+                }
+            };
+            let head = self.display.heads.remove(head_idx);
+            head.presenter.disable_crtc();
+            drop(head.presenter);
+            if let Some(pos) = active_output.heads.iter().position(|h| h.id == output_id) {
+                let removed = active_output.heads.remove(pos);
+                if let Some(cursor) = removed.cursor {
+                    #[allow(deprecated)]
+                    let _ = cursor
+                        .drm
+                        .set_cursor2(cursor.crtc, None::<&DumbBuffer>, (0, 0));
+                }
+            }
+            if active_output.active_cursor_head == Some(output_id) {
+                active_output.active_cursor_head = active_output
+                    .heads
+                    .iter()
+                    .find_map(|h| h.cursor.as_ref().map(|_| h.id));
+            }
+            self.display.disabled_heads.push(DisabledHead {
+                info: DisabledOutputInfo {
+                    id: head.info.id,
+                    name: head.info.name,
+                    mm_width: head.info.mm_width,
+                    mm_height: head.info.mm_height,
+                    modes: head.info.modes,
+                    preferred_mode: head.info.preferred_mode,
+                },
+                connector: head.connector,
+                drm_modes: head.drm_modes,
+                possible_crtcs: head.possible_crtcs,
+            });
+            self.display.disabled_infos = self
+                .display
+                .disabled_heads
+                .iter()
+                .map(|head| head.info.clone())
+                .collect();
+            self.display.output_infos = sync_active_layout(&mut self.display.heads, active_output);
+            return Ok(None);
+        }
+
+        if let Some(head) = self
+            .display
+            .heads
+            .iter()
+            .find(|head| head.info.id == output_id)
+        {
+            return Ok(Some(head.info.clone()));
+        }
+        let disabled_idx = self
+            .display
+            .disabled_heads
+            .iter()
+            .position(|head| head.info.id == output_id)
+            .ok_or_else(unknown_output_err)?;
+        let mut phase = self.shared.phase.lock().unwrap();
+        let active_output = match &mut *phase {
+            DisplayPhase::Active(output) => output,
+            DisplayPhase::ChangeQueued(_, _)
+            | DisplayPhase::ChangePending(_, _)
+            | DisplayPhase::Stopped => {
+                return Err(display_change_pending_err());
+            }
+        };
+        let used_crtcs: Vec<crtc::Handle> = self.display.heads.iter().map(|h| h.crtc).collect();
+        let disabled = &self.display.disabled_heads[disabled_idx];
+        let Some((crtc, with_cursor)) =
+            pick_crtc(&self.display.drm, &disabled.possible_crtcs, &used_crtcs)?
+        else {
+            return Err(io::Error::other("no free CRTC for output"));
+        };
+        let req = requested_for(&self.display.requested_outputs, &disabled.info.name);
+        let res =
+            resolve_mode(&disabled.info.modes, req.and_then(|r| r.mode)).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "output has no supported modes")
+            })?;
+        let target_drm_mode = disabled.drm_modes[res.index];
+        let target_mode = disabled.info.modes[res.index];
+        let (presenter, mode_choice) = match self.display.present_mode {
+            None => {
+                let (presenter, mode_choice, _hotplug) = presenter::open_presenter_probing(
+                    Arc::clone(&self.display.drm),
+                    crtc,
+                    disabled.connector,
+                    target_drm_mode,
+                    self.display.preference,
+                )?;
+                self.display.present_mode = Some(mode_choice);
+                (presenter, mode_choice)
+            }
+            Some(fixed_mode) => (
+                presenter::open_presenter_with_mode(
+                    Arc::clone(&self.display.drm),
+                    crtc,
+                    disabled.connector,
+                    target_drm_mode,
+                    fixed_mode,
+                )?,
+                fixed_mode,
+            ),
+        };
+        log_modeset(&disabled.info.name, &target_mode, "runtime");
+        let show_initial = active_output.active_cursor_head.is_none();
+        let cursor = if with_cursor {
+            Some(Cursor::new(
+                Arc::clone(&self.display.drm),
+                crtc,
+                show_initial,
+            )?)
+        } else {
+            None
+        };
+        let disabled = self.display.disabled_heads.remove(disabled_idx);
+        let info = OutputInfo {
+            id: disabled.info.id,
+            crtc: u32::from(crtc),
+            name: disabled.info.name,
+            width: target_mode.width,
+            height: target_mode.height,
+            refresh_mhz: target_mode.refresh_mhz,
+            mm_width: disabled.info.mm_width,
+            mm_height: disabled.info.mm_height,
+            x: 0,
+            y: 0,
+            present_mode: mode_choice,
+            has_cursor: cursor.is_some(),
+            modes: disabled.info.modes,
+            current_mode: res.index,
+            preferred_mode: disabled.info.preferred_mode,
+        };
+        self.display.heads.push(Head {
+            info,
+            connector: disabled.connector,
+            crtc,
+            mode: target_drm_mode,
+            drm_modes: disabled.drm_modes,
+            possible_crtcs: disabled.possible_crtcs,
+            presenter,
+        });
+        let new_id = self.display.heads.last().unwrap().info.id;
+        if active_output.active_cursor_head.is_none() && cursor.is_some() {
+            active_output.active_cursor_head = Some(new_id);
+        }
+        active_output.heads.push(ActiveHead {
+            id: new_id,
+            rect: OutputRect {
+                x: 0,
+                y: 0,
+                width: target_mode.width,
+                height: target_mode.height,
+            },
+            cursor,
+        });
+        self.display.disabled_infos = self
+            .display
+            .disabled_heads
+            .iter()
+            .map(|head| head.info.clone())
+            .collect();
+        self.display.output_infos = sync_active_layout(&mut self.display.heads, active_output);
+        Ok(Some(self.display.heads.last().unwrap().info.clone()))
+    }
+
     pub fn reconfigure(&mut self) -> io::Result<()> {
         self.check_failure()?;
         let mut phase = self.shared.phase.lock().unwrap();
@@ -564,7 +1000,9 @@ impl Backend {
                     head.presenter.drain_flip(false, epoch, |_| {});
                 }
                 drop(prev_output);
-                let (display, replacement) = Display::open(&self.input, self.preference)?;
+                let requested = self.display.requested_outputs.clone();
+                let (display, replacement) =
+                    Display::open(&self.input, self.preference, requested)?;
                 self.display = display;
                 self.display_generation = self.display_generation.wrapping_add(1);
                 (replacement, false)
@@ -620,11 +1058,74 @@ const MAX_DISPLAY_OPEN_ATTEMPTS: usize = 4;
 struct ConnectedCandidate {
     connector: connector::Handle,
     name: String,
-    mode: drm::control::Mode,
-    dimensions: (u32, u32),
-    refresh_mhz: u32,
+    modes: Vec<OutputMode>,
+    drm_modes: Vec<drm::control::Mode>,
+    preferred_mode: usize,
     mm_size: (u32, u32),
     possible_crtcs: Vec<crtc::Handle>,
+}
+
+fn requested_for(map: &HashMap<String, RequestedOutput>, name: &str) -> Option<RequestedOutput> {
+    if let Some(&req) = map.get(name) {
+        return Some(req);
+    }
+    map.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, &req)| req)
+}
+
+fn log_modeset(name: &str, mode: &OutputMode, reason: &str) {
+    eprintln!(
+        "FERRION_MODESET output={name} mode={}x{}@{} reason={reason}",
+        mode.width, mode.height, mode.refresh_mhz
+    );
+}
+
+fn collect_connector_modes(
+    info: &connector::Info,
+    name: &str,
+) -> (Vec<OutputMode>, Vec<drm::control::Mode>) {
+    let mut modes = Vec::new();
+    let mut drm_modes = Vec::new();
+    let mut overflow_logged = false;
+    for &mode in info.modes() {
+        if mode.flags().contains(ModeFlags::INTERLACE) {
+            continue;
+        }
+        let width = u32::from(mode.size().0);
+        let height = u32::from(mode.size().1);
+        if width == 0 || height == 0 {
+            continue;
+        }
+        if modes.len() >= MAX_MODES_PER_OUTPUT {
+            if !overflow_logged {
+                eprintln!(
+                    "ferrion-wm-backend: connector {name} lists more than {MAX_MODES_PER_OUTPUT} modes; ignoring extra modes"
+                );
+                overflow_logged = true;
+            }
+            continue;
+        }
+        let htotal = u32::from(mode.hsync().2);
+        let vtotal = u32::from(mode.vsync().2);
+        let clock_khz = mode.clock();
+        let refresh_mhz = mode_refresh_mhz(&mode);
+        let is_preferred = mode.mode_type().contains(ModeTypeFlags::PREFERRED);
+        modes.push(OutputMode {
+            width,
+            height,
+            refresh_mhz,
+            clock_khz,
+            htotal,
+            vtotal,
+            is_preferred,
+            reduced_blanking: is_reduced_blanking(width, htotal),
+        });
+        drm_modes.push(mode);
+    }
+    assert_eq!(modes.len(), drm_modes.len());
+    assert!(modes.len() <= MAX_MODES_PER_OUTPUT);
+    (modes, drm_modes)
 }
 
 fn scan_connected(drm: &DrmHandle) -> io::Result<Vec<ConnectedCandidate>> {
@@ -636,11 +1137,9 @@ fn scan_connected(drm: &DrmHandle) -> io::Result<Vec<ConnectedCandidate>> {
         if info.state() != connector::State::Connected {
             continue;
         }
-        let Some(&mode) = info.modes().first() else {
-            continue;
-        };
-        let dimensions = (u32::from(mode.size().0), u32::from(mode.size().1));
-        if dimensions.0 == 0 || dimensions.1 == 0 {
+        let name = format!("{}-{}", info.interface().as_str(), info.interface_id());
+        let (modes, drm_modes) = collect_connector_modes(&info, &name);
+        if modes.is_empty() {
             continue;
         }
         if candidates.len() >= MAX_OUTPUTS {
@@ -663,15 +1162,14 @@ fn scan_connected(drm: &DrmHandle) -> io::Result<Vec<ConnectedCandidate>> {
         if possible_crtcs.is_empty() {
             continue;
         }
-        let name = format!("{}-{}", info.interface().as_str(), info.interface_id());
-        let refresh_mhz = mode_refresh_mhz(&mode);
+        let preferred_mode = modes.iter().position(|m| m.is_preferred).unwrap_or(0);
         let mm_size = info.size().unwrap_or((0, 0));
         candidates.push(ConnectedCandidate {
             connector,
             name,
-            mode,
-            dimensions,
-            refresh_mhz,
+            modes,
+            drm_modes,
+            preferred_mode,
             mm_size,
             possible_crtcs,
         });
@@ -737,6 +1235,22 @@ fn assign_layout(heads: &mut [Head]) -> ((u32, u32), Vec<OutputInfo>) {
     ((total_width, max_height), infos)
 }
 
+fn sync_active_layout(heads: &mut [Head], active: &mut ActiveOutput) -> Vec<OutputInfo> {
+    let (bounds, output_infos) = assign_layout(heads);
+    active.bounds = bounds;
+    for head in heads.iter() {
+        if let Some(active_head) = active.heads.iter_mut().find(|h| h.id == head.info.id) {
+            active_head.rect = OutputRect {
+                x: head.info.x,
+                y: head.info.y,
+                width: head.info.width,
+                height: head.info.height,
+            };
+        }
+    }
+    output_infos
+}
+
 fn modes_equal(a: &drm::control::Mode, b: &drm::control::Mode) -> bool {
     a.size() == b.size()
         && a.clock() == b.clock()
@@ -746,7 +1260,11 @@ fn modes_equal(a: &drm::control::Mode, b: &drm::control::Mode) -> bool {
 }
 
 impl Display {
-    fn open(input: &Consumer, preference: PresentPreference) -> io::Result<(Self, ActiveOutput)> {
+    fn open(
+        input: &Consumer,
+        preference: PresentPreference,
+        requested_outputs: HashMap<String, RequestedOutput>,
+    ) -> io::Result<(Self, ActiveOutput)> {
         let drm = Arc::new(DrmHandle::from_file(input.open_display()?)?);
         drm.set_client_capability(ClientCapability::UniversalPlanes, true)?;
         let _ = drm.set_client_capability(ClientCapability::CursorPlaneHotspot, true);
@@ -766,20 +1284,41 @@ impl Display {
             let mut used_crtcs = Vec::with_capacity(candidates.len());
             let mut chosen_mode: Option<PresentMode> = None;
             let mut heads = Vec::with_capacity(candidates.len());
+            let mut disabled_heads = Vec::new();
             let mut cursors: Vec<Option<Cursor>> = Vec::with_capacity(candidates.len());
             let mut hotplug_seen = false;
             for candidate in candidates {
+                let req = requested_for(&requested_outputs, &candidate.name);
+                if req.is_some_and(|r| !r.enabled) {
+                    disabled_heads.push(DisabledHead {
+                        info: DisabledOutputInfo {
+                            id: u32::from(candidate.connector),
+                            name: candidate.name,
+                            mm_width: candidate.mm_size.0,
+                            mm_height: candidate.mm_size.1,
+                            modes: candidate.modes,
+                            preferred_mode: candidate.preferred_mode,
+                        },
+                        connector: candidate.connector,
+                        drm_modes: candidate.drm_modes,
+                        possible_crtcs: candidate.possible_crtcs,
+                    });
+                    continue;
+                }
                 let Some((crtc, with_cursor)) =
                     pick_crtc(&drm, &candidate.possible_crtcs, &used_crtcs)?
                 else {
                     continue;
                 };
+                let res = resolve_mode(&candidate.modes, req.and_then(|r| r.mode)).unwrap();
+                let target_drm_mode = candidate.drm_modes[res.index];
+                let target_mode = candidate.modes[res.index];
                 let (presenter, mode_choice, seen) = match chosen_mode {
                     None => presenter::open_presenter_probing(
                         Arc::clone(&drm),
                         crtc,
                         candidate.connector,
-                        candidate.mode,
+                        target_drm_mode,
                         preference,
                     )?,
                     Some(fixed_mode) => (
@@ -787,13 +1326,14 @@ impl Display {
                             Arc::clone(&drm),
                             crtc,
                             candidate.connector,
-                            candidate.mode,
+                            target_drm_mode,
                             fixed_mode,
                         )?,
                         fixed_mode,
                         false,
                     ),
                 };
+                log_modeset(&candidate.name, &target_mode, "startup");
                 chosen_mode = Some(mode_choice);
                 if seen {
                     hotplug_seen = true;
@@ -809,26 +1349,31 @@ impl Display {
                     id: u32::from(candidate.connector),
                     crtc: u32::from(crtc),
                     name: candidate.name,
-                    width: candidate.dimensions.0,
-                    height: candidate.dimensions.1,
-                    refresh_mhz: candidate.refresh_mhz,
+                    width: target_mode.width,
+                    height: target_mode.height,
+                    refresh_mhz: target_mode.refresh_mhz,
                     mm_width: candidate.mm_size.0,
                     mm_height: candidate.mm_size.1,
                     x: 0,
                     y: 0,
                     present_mode: mode_choice,
                     has_cursor: cursor.is_some(),
+                    modes: candidate.modes,
+                    current_mode: res.index,
+                    preferred_mode: candidate.preferred_mode,
                 };
                 heads.push(Head {
                     info,
                     connector: candidate.connector,
                     crtc,
-                    mode: candidate.mode,
+                    mode: target_drm_mode,
+                    drm_modes: candidate.drm_modes,
+                    possible_crtcs: candidate.possible_crtcs,
                     presenter,
                 });
                 cursors.push(cursor);
             }
-            if heads.is_empty() {
+            if heads.is_empty() && disabled_heads.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "no connected DRM output",
@@ -842,8 +1387,8 @@ impl Display {
                 drop(heads);
                 continue;
             }
-            let present_mode = chosen_mode.unwrap_or(PresentMode::DirtyFb);
             let (bounds, output_infos) = assign_layout(&mut heads);
+            let disabled_infos = disabled_heads.iter().map(|h| h.info.clone()).collect();
             let active_cursor_head = heads
                 .iter()
                 .zip(cursors.iter())
@@ -865,9 +1410,13 @@ impl Display {
             return Ok((
                 Self {
                     drm: Arc::clone(&drm),
-                    present_mode,
+                    preference,
+                    present_mode: chosen_mode,
                     heads,
                     output_infos,
+                    disabled_heads,
+                    disabled_infos,
+                    requested_outputs,
                 },
                 ActiveOutput {
                     drm,
@@ -910,6 +1459,7 @@ impl Display {
             .drain(..)
             .map(|head| (head.connector, head))
             .collect();
+        self.disabled_heads.clear();
 
         let candidate_ids: Vec<connector::Handle> =
             candidates.iter().map(|c| c.connector).collect();
@@ -939,15 +1489,58 @@ impl Display {
 
         let mut used_crtcs: Vec<crtc::Handle> = old_heads.values().map(|h| h.crtc).collect();
         let mut new_heads = Vec::with_capacity(candidates.len());
+        let mut new_disabled = Vec::new();
         let mut new_cursors: Vec<Option<Cursor>> = Vec::with_capacity(candidates.len());
 
         for candidate in candidates {
+            let req = requested_for(&self.requested_outputs, &candidate.name);
+            if req.is_some_and(|r| !r.enabled) {
+                if let Some(mut existing) = old_heads.remove(&candidate.connector) {
+                    let old_id = existing.info.id;
+                    let outcome = existing
+                        .presenter
+                        .drain_flip(true, epoch, |flip| on_other_flip(flip));
+                    hotplug_seen |= outcome.hotplug_seen;
+                    existing.presenter.disable_crtc();
+                    used_crtcs.retain(|&c| c != existing.crtc);
+                    if let Some(Some(cursor)) = old_cursors.remove(&old_id) {
+                        #[allow(deprecated)]
+                        let _ = cursor
+                            .drm
+                            .set_cursor2(cursor.crtc, None::<&DumbBuffer>, (0, 0));
+                    }
+                }
+                new_disabled.push(DisabledHead {
+                    info: DisabledOutputInfo {
+                        id: u32::from(candidate.connector),
+                        name: candidate.name,
+                        mm_width: candidate.mm_size.0,
+                        mm_height: candidate.mm_size.1,
+                        modes: candidate.modes,
+                        preferred_mode: candidate.preferred_mode,
+                    },
+                    connector: candidate.connector,
+                    drm_modes: candidate.drm_modes,
+                    possible_crtcs: candidate.possible_crtcs,
+                });
+                continue;
+            }
+
+            let res = resolve_mode(&candidate.modes, req.and_then(|r| r.mode)).unwrap();
+            let target_drm_mode = candidate.drm_modes[res.index];
+            let target_mode = candidate.modes[res.index];
+
             if let Some(mut existing) = old_heads.remove(&candidate.connector) {
                 let old_id = existing.info.id;
-                if modes_equal(&existing.mode, &candidate.mode) {
+                if modes_equal(&existing.mode, &target_drm_mode) {
                     existing.info.name = candidate.name;
                     existing.info.mm_width = candidate.mm_size.0;
                     existing.info.mm_height = candidate.mm_size.1;
+                    existing.info.modes = candidate.modes;
+                    existing.info.current_mode = res.index;
+                    existing.info.preferred_mode = candidate.preferred_mode;
+                    existing.drm_modes = candidate.drm_modes;
+                    existing.possible_crtcs = candidate.possible_crtcs;
                     new_heads.push(existing);
                     new_cursors.push(old_cursors.remove(&old_id).flatten());
                     continue;
@@ -956,12 +1549,13 @@ impl Display {
                     .presenter
                     .drain_flip(true, epoch, |flip| on_other_flip(flip));
                 hotplug_seen |= outcome.hotplug_seen;
+                let fixed_mode = self.present_mode.unwrap_or(PresentMode::DirtyFb);
                 let presenter = match presenter::open_presenter_with_mode(
                     Arc::clone(&self.drm),
                     existing.crtc,
                     candidate.connector,
-                    candidate.mode,
-                    self.present_mode,
+                    target_drm_mode,
+                    fixed_mode,
                 ) {
                     Ok(presenter) => presenter,
                     Err(error) => {
@@ -969,26 +1563,32 @@ impl Display {
                         return Err(error);
                     }
                 };
+                log_modeset(&candidate.name, &target_mode, "hotplug");
                 let existing_cursor = old_cursors.remove(&old_id).flatten();
                 let info = OutputInfo {
                     id: u32::from(candidate.connector),
                     crtc: u32::from(existing.crtc),
                     name: candidate.name,
-                    width: candidate.dimensions.0,
-                    height: candidate.dimensions.1,
-                    refresh_mhz: candidate.refresh_mhz,
+                    width: target_mode.width,
+                    height: target_mode.height,
+                    refresh_mhz: target_mode.refresh_mhz,
                     mm_width: candidate.mm_size.0,
                     mm_height: candidate.mm_size.1,
                     x: 0,
                     y: 0,
-                    present_mode: self.present_mode,
+                    present_mode: fixed_mode,
                     has_cursor: existing_cursor.is_some(),
+                    modes: candidate.modes,
+                    current_mode: res.index,
+                    preferred_mode: candidate.preferred_mode,
                 };
                 new_heads.push(Head {
                     info,
                     connector: candidate.connector,
                     crtc: existing.crtc,
-                    mode: candidate.mode,
+                    mode: target_drm_mode,
+                    drm_modes: candidate.drm_modes,
+                    possible_crtcs: candidate.possible_crtcs,
                     presenter,
                 });
                 new_cursors.push(existing_cursor);
@@ -999,13 +1599,31 @@ impl Display {
             else {
                 continue;
             };
-            let presenter = presenter::open_presenter_with_mode(
-                Arc::clone(&self.drm),
-                crtc,
-                candidate.connector,
-                candidate.mode,
-                self.present_mode,
-            )?;
+            let (presenter, mode_choice) = match self.present_mode {
+                None => {
+                    let (presenter, mode_choice, seen) = presenter::open_presenter_probing(
+                        Arc::clone(&self.drm),
+                        crtc,
+                        candidate.connector,
+                        target_drm_mode,
+                        self.preference,
+                    )?;
+                    hotplug_seen |= seen;
+                    self.present_mode = Some(mode_choice);
+                    (presenter, mode_choice)
+                }
+                Some(fixed_mode) => (
+                    presenter::open_presenter_with_mode(
+                        Arc::clone(&self.drm),
+                        crtc,
+                        candidate.connector,
+                        target_drm_mode,
+                        fixed_mode,
+                    )?,
+                    fixed_mode,
+                ),
+            };
+            log_modeset(&candidate.name, &target_mode, "hotplug");
             let cursor = if with_cursor {
                 Some(Cursor::new(Arc::clone(&self.drm), crtc, false)?)
             } else {
@@ -1016,27 +1634,32 @@ impl Display {
                 id: u32::from(candidate.connector),
                 crtc: u32::from(crtc),
                 name: candidate.name,
-                width: candidate.dimensions.0,
-                height: candidate.dimensions.1,
-                refresh_mhz: candidate.refresh_mhz,
+                width: target_mode.width,
+                height: target_mode.height,
+                refresh_mhz: target_mode.refresh_mhz,
                 mm_width: candidate.mm_size.0,
                 mm_height: candidate.mm_size.1,
                 x: 0,
                 y: 0,
-                present_mode: self.present_mode,
+                present_mode: mode_choice,
                 has_cursor: cursor.is_some(),
+                modes: candidate.modes,
+                current_mode: res.index,
+                preferred_mode: candidate.preferred_mode,
             };
             new_heads.push(Head {
                 info,
                 connector: candidate.connector,
                 crtc,
-                mode: candidate.mode,
+                mode: target_drm_mode,
+                drm_modes: candidate.drm_modes,
+                possible_crtcs: candidate.possible_crtcs,
                 presenter,
             });
             new_cursors.push(cursor);
         }
 
-        if new_heads.is_empty() {
+        if new_heads.is_empty() && new_disabled.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "no connected DRM output",
@@ -1044,6 +1667,7 @@ impl Display {
         }
 
         let (bounds, output_infos) = assign_layout(&mut new_heads);
+        let disabled_infos = new_disabled.iter().map(|h| h.info.clone()).collect();
         let active_cursor_head = prev_active_cursor
             .filter(|id| {
                 new_heads
@@ -1073,6 +1697,8 @@ impl Display {
             .collect();
         self.heads = new_heads;
         self.output_infos = output_infos;
+        self.disabled_heads = new_disabled;
+        self.disabled_infos = disabled_infos;
         Ok((
             ActiveOutput {
                 drm: Arc::clone(&self.drm),
