@@ -1,17 +1,5 @@
 
-include = ["minimal.toml"]
+include = ["minimal.toml", "server-packages.toml"]
 
 [general]
 filesystem_size = 512
-
-[packages]
-bash = {}
-bottom = {}
-curl = {}
-diffutils = {}
-findutils = {}
-gettext = {}
-git = {}
-installer = {}
-kibi = {}
-redoxfs = {}

@@ -1,5 +1,5 @@
 
-include = ["server.toml", "desktop-minimal.toml"]
+include = ["desktop-minimal.toml", "server-packages.toml"]
 
 [general]
 filesystem_size = 650
