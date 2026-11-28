@@ -527,6 +527,7 @@ impl Pal for Sys {
         }
         if matches!(r, Ok(0)) {
             HOLDS_PROCESS_LOCKS.store(false, Ordering::Relaxed);
+            poll::reset_after_fork();
         }
 
         Ok(r? as pid_t)

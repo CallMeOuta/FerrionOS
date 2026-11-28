@@ -12,6 +12,94 @@ use syscall::{Event, EventFlags, O_NONBLOCK};
 #[thread_local]
 static CACHED_EVENT_FD: Cell<Option<usize>> = Cell::new(None);
 
+fn cached_event_fd() -> Result<usize> {
+    match CACHED_EVENT_FD.get() {
+        Some(fd) => Ok(fd),
+        None => {
+            let ep = redox_rt::sys::open_into_upper("/scheme/event", syscall::O_RDWR | O_CLOEXEC)?;
+            CACHED_EVENT_FD.set(Some(ep));
+            Ok(ep)
+        }
+    }
+}
+
+pub(crate) fn reset_after_fork() {
+    if let Some(fd) = CACHED_EVENT_FD.take() {
+        let _ = redox_rt::sys::close(fd);
+    }
+}
+
+pub(crate) fn probe_readiness(
+    probes: &[(usize, EventFlags)],
+    sigmask: Option<&sigset_t>,
+    out_flags: &mut [EventFlags],
+) -> Result<()> {
+    assert_eq!(probes.len(), out_flags.len());
+    out_flags.fill(EventFlags::empty());
+    if probes.is_empty() {
+        return Ok(());
+    }
+
+    let ep_fd = cached_event_fd()?;
+    let total_capacity = probes.len().checked_mul(2).ok_or(Errno(errno::ENOMEM))?;
+    let mut stack_buf = [Event::default(); 64];
+    let mut heap_buf = Vec::new();
+    let buf_slice = if total_capacity <= 64 {
+        &mut stack_buf[..total_capacity]
+    } else {
+        heap_buf.resize(total_capacity, Event::default());
+        &mut heap_buf[..]
+    };
+
+    for (idx, &(fd, flags)) in probes.iter().enumerate() {
+        buf_slice[idx] = Event {
+            id: fd,
+            flags,
+            data: idx,
+        };
+    }
+
+    let input_len = probes.len();
+    let write_len = input_len * size_of::<Event>();
+    let metadata = [0, write_len as u64, O_NONBLOCK as u64];
+    let payload_ptr = buf_slice.as_mut_ptr().cast::<u8>();
+    let payload_len = core::mem::size_of_val(buf_slice);
+
+    let callback = || {
+        redox_rt::sys::sys_call_rw(
+            ep_fd,
+            unsafe { core::slice::from_raw_parts_mut(payload_ptr, payload_len) },
+            syscall::CallFlags::empty(),
+            &metadata,
+        )
+    };
+
+    let bytes_read = match if let Some(sigmask) = sigmask {
+        let allowset = !*sigmask;
+        redox_rt::signal::callback_or_signal_async(allowset, callback)
+    } else {
+        redox_rt::signal::call_or_deliver_signal(callback)
+    } {
+        Ok(b) => b,
+        Err(err) => {
+            if err.errno == errno::EBADF {
+                CACHED_EVENT_FD.set(None);
+            }
+            return Err(Errno(err.errno));
+        }
+    };
+
+    let event_read = bytes_read / size_of::<Event>();
+    let event_buf = &buf_slice[input_len..input_len + event_read];
+    for event in event_buf {
+        if let Some(slot) = out_flags.get_mut(event.data) {
+            *slot |= event.flags;
+        }
+    }
+
+    Ok(())
+}
+
 impl Sys {
     /// Wrapper to use epoll for poll
     pub(crate) fn redox_poll(
@@ -29,15 +117,7 @@ impl Sys {
             // TODO: 5 remaining poll flags...
         ];
 
-        let ep_fd = match CACHED_EVENT_FD.get() {
-            Some(fd) => fd,
-            None => {
-                let ep =
-                    redox_rt::sys::open_into_upper("/scheme/event", syscall::O_RDWR | O_CLOEXEC)?;
-                CACHED_EVENT_FD.set(Some(ep));
-                ep
-            }
-        };
+        let ep_fd = cached_event_fd()?;
 
         let mut valid_count = 0;
         for pfd in fds.iter_mut() {
