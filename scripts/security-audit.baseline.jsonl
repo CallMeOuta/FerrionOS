@@ -399,7 +399,6 @@
 {"check": "sources", "subject": "recipes/tui/pls", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/tui/pls/recipe.toml"}
 {"check": "sources", "subject": "recipes/tui/zoxide", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/tui/zoxide/recipe.toml"}
 {"check": "sources", "subject": "recipes/video/mpv", "status": "pass", "note": "git source pinned by rev", "fix": ""}
-{"check": "sources", "subject": "recipes/video/sdl-player", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/video/sdl-player/recipe.toml"}
 {"check": "downloads", "subject": "prebuilt package key", "status": "fail", "note": "the key that verifies prebuilt packages is downloaded with no pinned hash (mk/prefix.mk:187)", "fix": "check the key in to the repository or pin its sha256 with ch_download"}
 {"check": "downloads", "subject": "upstream Rust archives", "status": "fail", "note": "optional upstream compiler archives lack checksums (mk/prefix.mk:397, mk/prefix.mk:406, mk/prefix.mk:416, mk/prefix.mk:428)", "fix": "pin every archive before enabling PREFIX_USE_UPSTREAM_RUST_COMPILER"}
 {"check": "downloads", "subject": "virtiofsd", "status": "fail", "note": "optional host virtiofsd download follows a branch without a checksum (mk/virtiofs.mk:34)", "fix": "use a distribution's virtiofsd or pin the downloaded binary"}
