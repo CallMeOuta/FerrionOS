@@ -45,6 +45,9 @@ reason = "Hardware drivers started by init and the driver tree."
 [non_app.event-poll-probe]
 reason = "In-OS test probe for event polling checks."
 
+[non_app.event-readiness-probe]
+reason = "In-OS test probe for epoll and poll readiness checks."
+
 [non_app.exec-handles-probe]
 reason = "In-OS test probe for exec runtime handle checks."
 

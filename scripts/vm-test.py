@@ -1411,6 +1411,7 @@ ROOT_CONTEXT_ROW_RE = re.compile(
     r"[\d.]+\s+[KMG]?B\s+[\d.]+\s+[KMG]?B\s+(\S.*?)\s*$"
 )
 
+
 @dataclass(frozen=True)
 class ContextRow:
     pid: int
@@ -3209,6 +3210,43 @@ def test_event_poll(vm, args):
         return False, f"probe exit {status}: {detail}; see {log}"
     return True, detail
 
+
+def test_event_readiness(vm, args):
+    """Logs in as `user` on the serial console and runs event-readiness-probe: verifies epoll and poll do not report stale readiness on drained pipes across threads or sequential fds."""
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, f"no serial login prompt within {args.timeout}s"
+    vm.type("user\n")
+    time.sleep(3)
+    since = vm.mark()
+    vm.type("bash -c 'event-readiness-probe; echo er-end-$?'\n")
+    found = vm.wait_serial(r"(?s)\n(.*)er-end-(\d+)", 180, since)
+    status, output = (int(found.group(2)), found.group(1)) if found else (None, vm.text(since))
+    log = vm.out / "event-readiness.txt"
+    log.write_text(f"exit {status}\n{output}\n")
+    line = re.search(r"event-readiness-probe: (?:PASS|FAIL).*", output)
+    detail = line.group(0).strip() if line else "no result line"
+    if status != 0:
+        return False, f"probe exit {status}: {detail}; see {log}"
+    return True, detail
+
+
+def test_event_readiness_flip(vm, args):
+    """Logs in as root on the serial console and runs event-readiness-probe --display-flip on virtio-gpud (gpu=venus unless --make names another): checks sequential page-flip poll readiness and two-queue epoll/poll flip completion delivery."""
+    if not root_shell(vm, args.timeout):
+        return False, "no root serial login"
+    since = vm.mark()
+    vm.type("bash -c 'event-readiness-probe --display-flip; echo erf-end-$?'\n")
+    found = vm.wait_serial(r"(?s)\n(.*)erf-end-(\d+)", 240, since)
+    status, output = (int(found.group(2)), found.group(1)) if found else (None, vm.text(since))
+    log = vm.out / "event-readiness-flip.txt"
+    log.write_text(f"exit {status}\n{output}\n")
+    line = re.search(r"event-readiness-probe: (?:PASS|FAIL).*", output)
+    detail = line.group(0).strip() if line else "no result line"
+    if status != 0:
+        return False, f"probe exit {status}: {detail}; see {log}"
+    return True, detail
+
+
 @dataclass(frozen=True)
 class Answered:
     status: int
@@ -3220,6 +3258,7 @@ class Answered:
 
     def __getitem__(self, index):
         return (self.status, self.out)[index]
+
 
 @dataclass(frozen=True)
 class NoAnswer:
@@ -12866,6 +12905,8 @@ TESTS["sudo-notty"] = test_sudo_notty
 TESTS["sudo-stdin"] = test_sudo_stdin
 TESTS["scheme-short-read"] = test_scheme_short_read
 TESTS["event-poll"] = test_event_poll
+TESTS["event-readiness"] = test_event_readiness
+TESTS["event-readiness-flip"] = test_event_readiness_flip
 TESTS["desktop-regions"] = test_desktop_regions
 TESTS["shm-reuse"] = test_shm_reuse
 TESTS["shm-read-back"] = test_shm_read_back
@@ -14571,7 +14612,7 @@ def main():
                 if not any(assignment.startswith("gpu=") for assignment in args.make):
                     make = ("gpu=venus",)
                 run_args = argparse.Namespace(**{**vars(args), "trace": [*args.trace, *GPU_BLOB_TRACE]})
-            elif name in ("gpu-syncobj", "gpu-share", "gpu-gbm"):
+            elif name in ("gpu-syncobj", "gpu-share", "gpu-gbm", "event-readiness-flip"):
                 if not any(assignment.startswith("gpu=") for assignment in args.make):
                     make = ("gpu=venus",)
             elif name == "gpu-scanout":

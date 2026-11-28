@@ -1,0 +1,9 @@
+[package]
+description = "Checks that epoll and poll do not report stale readiness on drained or idle pipes"
+
+[build]
+template = "custom"
+script = """
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} -std=c11 -O2 -Wall -Wextra -pthread -static -o "${COOKBOOK_STAGE}/usr/bin/event-readiness-probe" "${COOKBOOK_RECIPE}/event-readiness-probe.c"
+"""

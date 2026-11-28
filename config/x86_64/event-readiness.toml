@@ -1,0 +1,5 @@
+include = ["../minimal.toml"]
+
+[packages]
+bash = "source"
+event-readiness-probe = "source"
