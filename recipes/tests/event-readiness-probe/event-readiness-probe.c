@@ -42,6 +42,8 @@ enum {
     POLL_ZERO_INF_ROUNDS = 50,
     POLL_ZERO_INF_WRITE_DELAY_MS = 200,
     POLL_ZERO_INF_MIN_WAIT_MS = 150,
+    EPOLL_MOD_DATA_ROUNDS = 20,
+    EPOLL_MOD_DATA_TOTAL = EPOLL_MOD_DATA_ROUNDS + 4,
     MAX_SLEEP_RETRIES = 16,
     EPOLL_WAIT_MS = 100,
     RACE_WAIT_MS = 200,
@@ -1703,6 +1705,108 @@ static int case_poll_zero_then_infinite(void) {
     return early;
 }
 
+static int case_epoll_mod_updates_data(void) {
+    int p[2];
+    make_nb_pipe(p);
+
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    CHECK(ep >= 0);
+
+    const uint64_t tok_a = 0x1111111122222222ULL;
+    const uint64_t tok_b = 0x3333333344444444ULL;
+    const uint64_t tok_c = 0x5555555566666666ULL;
+    const uint64_t tok_d1 = 0x7777777788888888ULL;
+    const uint64_t tok_d2 = 0x99999999aaaaaaaaULL;
+
+    struct epoll_event reg = {0};
+    reg.events = EPOLLIN;
+    reg.data.u64 = tok_a;
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &reg) == 0);
+
+    int s1 = 0;
+    int s2 = 0;
+    int s3 = 0;
+    int s4 = 0;
+    int s5 = 0;
+
+    reg.events = EPOLLIN;
+    reg.data.u64 = tok_b;
+    CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, p[0], &reg) == 0);
+    write_byte(p[1], 0x41);
+    struct epoll_event ev = {0};
+    int n = epoll_wait(ep, &ev, 1, EPOLL_WAIT_MS);
+    CHECK(n >= 0);
+    if (n != 1 || (ev.events & EPOLLIN) == 0 || ev.data.u64 != tok_b) {
+        s1++;
+    }
+    CHECK(drain_nonblocking(p[0]) >= 1);
+    (void)count_epoll_events(ep, 0);
+
+    write_byte(p[1], 0x42);
+    reg.events = EPOLLIN;
+    reg.data.u64 = tok_c;
+    CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, p[0], &reg) == 0);
+    memset(&ev, 0, sizeof ev);
+    n = epoll_wait(ep, &ev, 1, EPOLL_WAIT_MS);
+    CHECK(n >= 0);
+    if (n != 1 || (ev.events & EPOLLIN) == 0 || ev.data.u64 != tok_c) {
+        s2++;
+    }
+    CHECK(drain_nonblocking(p[0]) >= 1);
+    (void)count_epoll_events(ep, 0);
+
+    reg.events = EPOLLIN;
+    reg.data.u64 = tok_d1;
+    CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, p[0], &reg) == 0);
+    reg.events = EPOLLIN;
+    reg.data.u64 = tok_d2;
+    CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, p[0], &reg) == 0);
+    write_byte(p[1], 0x43);
+    memset(&ev, 0, sizeof ev);
+    n = epoll_wait(ep, &ev, 1, EPOLL_WAIT_MS);
+    CHECK(n >= 0);
+    if (n != 1 || (ev.events & EPOLLIN) == 0 || ev.data.u64 != tok_d2) {
+        s3++;
+    }
+    CHECK(drain_nonblocking(p[0]) >= 1);
+    (void)count_epoll_events(ep, 0);
+
+    for (int r = 0; r < EPOLL_MOD_DATA_ROUNDS; r++) {
+        uint64_t tok = 0x6d696f0000000000ULL | (uint64_t)(r + 1);
+        reg.events = EPOLLIN;
+        reg.data.u64 = tok;
+        CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, p[0], &reg) == 0);
+        write_byte(p[1], (uint8_t)(0x50 + r));
+        memset(&ev, 0, sizeof ev);
+        n = epoll_wait(ep, &ev, 1, EPOLL_WAIT_MS);
+        CHECK(n >= 0);
+        if (n != 1 || (ev.events & EPOLLIN) == 0 || ev.data.u64 != tok) {
+            s4++;
+        }
+        CHECK(drain_nonblocking(p[0]) >= 1);
+        (void)count_epoll_events(ep, 0);
+    }
+
+    write_byte(p[1], 0x7f);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, p[0], NULL) == 0);
+    memset(&ev, 0, sizeof ev);
+    n = epoll_wait(ep, &ev, 1, IDLE_POLL_MS);
+    CHECK(n >= 0);
+    if (n != 0) {
+        s5++;
+    }
+    CHECK(drain_nonblocking(p[0]) >= 1);
+
+    CHECK(close(ep) == 0);
+    CHECK(close(p[0]) == 0);
+    CHECK(close(p[1]) == 0);
+
+    int wrong = s1 + s2 + s3 + s4 + s5;
+    printf("event-readiness-probe: case epoll-mod-updates-data wrong=%d/%d (s1=%d/1 s2=%d/1 s3=%d/1 s4=%d/%d s5=%d/1)\n",
+           wrong, EPOLL_MOD_DATA_TOTAL, s1, s2, s3, s4, EPOLL_MOD_DATA_ROUNDS, s5);
+    return wrong;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     signal(SIGPIPE, SIG_IGN);
@@ -1737,16 +1841,17 @@ int main(int argc, char **argv) {
     int c12_hung = 0;
     int c12_missed = case_fork_shared_poll_queue(&c12_hung);
     int c13 = case_poll_zero_then_infinite();
+    int c14 = case_epoll_mod_updates_data();
 
     int extra_events = c2 + c5;
     int stale = c1 + c4 + c4s + c4d + c4e + c4t;
 
-    if (extra_events == 0 && stale == 0 && c3 == 0 && c6 == 0 && c7 == 0 && c8 == 0 && c9 == 0 && c10 == 0 && c11 == 0 && c12_missed == 0 && c12_hung == 0 && c13 == 0) {
-        printf("event-readiness-probe: PASS extra_events=0 stale=0 c3=0 c6=0 c7=0 c8=0 c9=0 c10=0 c11=0 c12_missed=0 c12_hung=0 c13=0 (c1=0 c2=0 c3=0 c4=0 c4s=0 c4d=0 c4e=0 c4t=0 c5=0 c6=0 c7=0 c8=0 c9=0 c10=0 c11=0 c12_missed=0 c12_hung=0 c13=0)\n");
+    if (extra_events == 0 && stale == 0 && c3 == 0 && c6 == 0 && c7 == 0 && c8 == 0 && c9 == 0 && c10 == 0 && c11 == 0 && c12_missed == 0 && c12_hung == 0 && c13 == 0 && c14 == 0) {
+        printf("event-readiness-probe: PASS extra_events=0 stale=0 c3=0 c6=0 c7=0 c8=0 c9=0 c10=0 c11=0 c12_missed=0 c12_hung=0 c13=0 c14=0 (c1=0 c2=0 c3=0 c4=0 c4s=0 c4d=0 c4e=0 c4t=0 c5=0 c6=0 c7=0 c8=0 c9=0 c10=0 c11=0 c12_missed=0 c12_hung=0 c13=0 c14=0)\n");
         return 0;
     }
-    printf("event-readiness-probe: FAIL extra_events=%d stale=%d c3=%d c6=%d c7=%d c8=%d c9=%d c10=%d c11=%d c12_missed=%d c12_hung=%d c13=%d (c1=%d c2=%d c3=%d c4=%d c4s=%d c4d=%d c4e=%d c4t=%d c5=%d c6=%d c7=%d c8=%d c9=%d c10=%d c11=%d c12_missed=%d c12_hung=%d c13=%d)\n",
-           extra_events, stale, c3, c6, c7, c8, c9, c10, c11, c12_missed, c12_hung, c13,
-           c1, c2, c3, c4, c4s, c4d, c4e, c4t, c5, c6, c7, c8, c9, c10, c11, c12_missed, c12_hung, c13);
+    printf("event-readiness-probe: FAIL extra_events=%d stale=%d c3=%d c6=%d c7=%d c8=%d c9=%d c10=%d c11=%d c12_missed=%d c12_hung=%d c13=%d c14=%d (c1=%d c2=%d c3=%d c4=%d c4s=%d c4d=%d c4e=%d c4t=%d c5=%d c6=%d c7=%d c8=%d c9=%d c10=%d c11=%d c12_missed=%d c12_hung=%d c13=%d c14=%d)\n",
+           extra_events, stale, c3, c6, c7, c8, c9, c10, c11, c12_missed, c12_hung, c13, c14,
+           c1, c2, c3, c4, c4s, c4d, c4e, c4t, c5, c6, c7, c8, c9, c10, c11, c12_missed, c12_hung, c13, c14);
     return 1;
 }

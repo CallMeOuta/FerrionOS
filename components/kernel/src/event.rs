@@ -1,8 +1,5 @@
 use alloc::sync::Arc;
-use core::{
-    hash::{Hash, Hasher},
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use hashbrown::{
     hash_map::{DefaultHashBuilder, Entry},
     HashMap,
@@ -175,14 +172,12 @@ impl EventQueue {
             let queue_key = QueueKey {
                 queue: self.id,
                 id: event.id,
+            };
+            let reg_entry = RegEntry {
+                flags: event.flags,
                 data: event.data,
             };
-            let prev_flags = register(
-                RegKey { scheme, number },
-                queue_key.clone(),
-                event.flags,
-                token,
-            )?;
+            let prev = register(RegKey { scheme, number }, queue_key, reg_entry, token)?;
 
             let flags = match sync(RegKey { scheme, number }, token) {
                 Ok(flags) => flags,
@@ -191,8 +186,8 @@ impl EventQueue {
                         restore_registration(
                             &RegKey { scheme, number },
                             &queue_key,
-                            event.flags,
-                            prev_flags,
+                            reg_entry,
+                            prev,
                             token,
                         );
                     }
@@ -259,29 +254,19 @@ pub struct RegKey {
     pub number: usize,
 }
 
-#[derive(Clone, Debug, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct QueueKey {
     pub queue: EventQueueId,
     pub id: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegEntry {
+    pub flags: EventFlags,
     pub data: usize,
 }
 
-impl PartialEq for QueueKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.queue == other.queue && self.id == other.id
-    }
-}
-
-impl Eq for QueueKey {}
-
-impl Hash for QueueKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.queue.hash(state);
-        self.id.hash(state);
-    }
-}
-
-type Registry = HashMap<RegKey, HashMap<QueueKey, EventFlags>>;
+type Registry = HashMap<RegKey, HashMap<QueueKey, RegEntry>>;
 
 static REGISTRY: RwLock<L2, Registry> =
     RwLock::new(HashMap::with_hasher(DefaultHashBuilder::new()));
@@ -289,12 +274,12 @@ static REGISTRY: RwLock<L2, Registry> =
 pub fn register(
     reg_key: RegKey,
     queue_key: QueueKey,
-    flags: EventFlags,
+    entry_val: RegEntry,
     token: &mut CleanLockToken,
-) -> Result<Option<EventFlags>> {
+) -> Result<Option<RegEntry>> {
     let mut registry = REGISTRY.write(token.token());
 
-    if flags.is_empty() {
+    if entry_val.flags.is_empty() {
         let prev = if let Some(entry) = registry.get_mut(&reg_key) {
             let prev = entry.remove(&queue_key);
             if entry.is_empty() {
@@ -316,19 +301,24 @@ pub fn register(
     let prev = match registry.entry(reg_key) {
         Entry::Occupied(mut occ) => {
             let entry = occ.get_mut();
-            if !entry.contains_key(&queue_key) {
+            if let Some(slot) = entry.get_mut(&queue_key) {
+                let prev = *slot;
+                slot.flags = entry_val.flags;
+                slot.data = entry_val.data;
+                Some(prev)
+            } else {
                 if entry.len() >= MAX_EVENT_REGISTRATIONS {
                     return Err(Error::new(ENOMEM));
                 }
                 crate::percpu::user_charged(|| entry.try_reserve(1))
                     .map_err(|_| Error::new(ENOMEM))?;
+                entry.insert(queue_key, entry_val)
             }
-            entry.insert(queue_key, flags)
         }
         Entry::Vacant(vac) => {
             let mut inner = HashMap::default();
             crate::percpu::user_charged(|| inner.try_reserve(1)).map_err(|_| Error::new(ENOMEM))?;
-            inner.insert(queue_key, flags);
+            inner.insert(queue_key, entry_val);
             vac.insert(inner);
             None
         }
@@ -339,22 +329,24 @@ pub fn register(
 pub fn restore_registration(
     reg_key: &RegKey,
     queue_key: &QueueKey,
-    expected: EventFlags,
-    restore: Option<EventFlags>,
+    expected: RegEntry,
+    restore: Option<RegEntry>,
     token: &mut CleanLockToken,
 ) {
     let mut registry = REGISTRY.write(token.token());
     let Some(entry) = registry.get_mut(reg_key) else {
         return;
     };
-    if entry.get(queue_key) != Some(&expected) {
+    let Some(slot) = entry.get_mut(queue_key) else {
+        return;
+    };
+    if slot.flags != expected.flags || slot.data != expected.data {
         return;
     }
     match restore {
         Some(prev) => {
-            if let Some(slot) = entry.get_mut(queue_key) {
-                *slot = prev;
-            }
+            slot.flags = prev.flags;
+            slot.data = prev.data;
         }
         None => {
             entry.remove(queue_key);
@@ -371,8 +363,8 @@ pub fn sync(reg_key: RegKey, token: &mut CleanLockToken) -> Result<EventFlags> {
     {
         let registry = REGISTRY.read(token.token());
         if let Some(queue_list) = registry.get(&reg_key) {
-            for (_queue_key, &queue_flags) in queue_list.iter() {
-                flags |= queue_flags;
+            for (_queue_key, reg_entry) in queue_list.iter() {
+                flags |= reg_entry.flags;
             }
         }
     }
@@ -419,28 +411,28 @@ fn trigger_inner(
     offset: &mut usize,
     mut token: LockToken<'_, L1>,
 ) -> bool {
-    let mut matching_keys: SmallVec<[(QueueKey, EventFlags); MAX_EVENT]> = SmallVec::new();
+    let mut matching_keys: SmallVec<[(QueueKey, EventFlags, usize); MAX_EVENT]> = SmallVec::new();
     let mut full = false;
 
     {
         let registry = REGISTRY.read(token.token());
         if let Some(queue_list) = registry.get(&RegKey { scheme, number }) {
-            for (queue_key, &queue_flags) in queue_list.iter().skip(*offset) {
+            for (&queue_key, reg_entry) in queue_list.iter().skip(*offset) {
                 let always_deliver = EventFlags::EVENT_HUP | EventFlags::EVENT_ERR;
-                let common_flags = flags & (queue_flags | always_deliver);
+                let common_flags = flags & (reg_entry.flags | always_deliver);
                 if !common_flags.is_empty() {
                     if matching_keys.len() == matching_keys.inline_size() {
                         full = true;
                         break;
                     }
-                    matching_keys.push((queue_key.clone(), common_flags));
+                    matching_keys.push((queue_key, common_flags, reg_entry.data));
                 }
                 *offset += 1;
             }
         }
     }
 
-    while let Some((queue_key, common_flags)) = matching_keys.pop() {
+    while let Some((queue_key, common_flags, data)) = matching_keys.pop() {
         let Some(queue) = QUEUES.read(token.token()).get(&queue_key.queue).cloned() else {
             continue;
         };
@@ -448,7 +440,7 @@ fn trigger_inner(
         let event = Event {
             id: queue_key.id,
             flags: common_flags,
-            data: queue_key.data,
+            data,
         };
 
         todo.push(queue_key.queue);
