@@ -1586,6 +1586,7 @@ def test_thread_exit_handles(vm, args):
         "pthread-join",
         "pthread-detached",
         "process-exit-race",
+        "detached-exit",
     )
     ok, note = user_probe(vm, args, "thread-exit-handles-probe", passes, timeout=180)
     problems = []

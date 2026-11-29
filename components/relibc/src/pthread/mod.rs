@@ -134,7 +134,7 @@ pub(crate) unsafe fn create(
         redox_rt::signal::get_sigmask().expect("failed to obtain sigprocmask for caller");
 
     // Create a locked mutex, unlocked by the thread after it has started.
-    let synchronization_mutex = unsafe { Mutex::locked(current_sigmask) };
+    let synchronization_mutex = unsafe { Mutex::locked((current_sigmask, OsTid::default())) };
     let synchronization_mutex = &synchronization_mutex;
 
     let stack_size = attrs.stacksize.next_multiple_of(Sys::getpagesize());
@@ -213,11 +213,9 @@ pub(crate) unsafe fn create(
     };
     core::mem::forget(stack_raii);
 
-    let _ = synchronization_mutex.lock();
-
-    OS_TID_TO_PTHREAD
-        .lock()
-        .insert(os_tid, ForceSendSync(new_tcb));
+    let sync_state = synchronization_mutex.lock();
+    assert_eq!(sync_state.1, os_tid);
+    drop(sync_state);
 
     Ok(&raw const new_tcb.pthread as *mut _)
 }
@@ -227,7 +225,7 @@ unsafe extern "C" fn new_thread_shim(
     entry_point: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     arg: *mut c_void,
     tcb: *mut Tcb,
-    synchronization_mutex: *const Mutex<u64>,
+    synchronization_mutex: *const Mutex<(u64, OsTid)>,
 ) -> ! {
     let tcb = unsafe { tcb.as_mut() }.expect("non-null TLS is required");
 
@@ -246,11 +244,17 @@ unsafe extern "C" fn new_thread_shim(
     }
 
     #[cfg(target_os = "redox")]
-    let procmask = unsafe { (&*synchronization_mutex).as_ptr().read() };
+    let procmask = unsafe { (*(&*synchronization_mutex).as_ptr()).0 };
 
     unsafe { tcb.copy_masters() }.unwrap();
 
-    unsafe { tcb.pthread.os_tid.get().write(Sys::current_os_tid()) };
+    let os_tid = Sys::current_os_tid();
+    unsafe { tcb.pthread.os_tid.get().write(os_tid) };
+    let prev = OS_TID_TO_PTHREAD
+        .lock()
+        .insert(os_tid, ForceSendSync(ptr::from_mut(tcb)));
+    assert!(prev.is_none());
+    unsafe { (*(&*synchronization_mutex).as_ptr()).1 = os_tid };
 
     unsafe { (&*synchronization_mutex).manual_unlock() };
 

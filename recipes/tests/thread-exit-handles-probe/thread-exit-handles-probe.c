@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,6 +34,8 @@
 #define HOLD_WAIT_POLLS 3000
 #define RACE_ROUNDS 10
 #define RACE_THREADS 8
+#define DETACHED_EXIT_ROUNDS 20
+#define DETACHED_EXIT_THREADS 100
 #define MAX_PTHREAD_BATCH 100
 #define BAD_FD_SENTINEL 999999UL
 
@@ -833,6 +836,69 @@ static int run_process_exit_race(void)
     return ok;
 }
 
+static void *immediate_detached_worker(void *arg)
+{
+    (void)arg;
+    return NULL;
+}
+
+static int run_detached_exit(void)
+{
+    int exited_ok = 0;
+    int sigsegv = 0;
+    int other_fail = 0;
+
+    for (int round = 0; round < DETACHED_EXIT_ROUNDS; round++) {
+        pid_t pid = fork();
+        if (pid < 0) {
+            printf("thread-exit-handles-probe: detached-exit round=%d fork err=%d\n", round, errno);
+            other_fail++;
+            break;
+        }
+        if (pid == 0) {
+            pthread_attr_t attr;
+            if (pthread_attr_init(&attr) != 0) {
+                _exit(2);
+            }
+            if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) != 0) {
+                _exit(3);
+            }
+            for (int t = 0; t < DETACHED_EXIT_THREADS; t++) {
+                pthread_t tid;
+                int crc = pthread_create(&tid, &attr, immediate_detached_worker, NULL);
+                if (crc != 0) {
+                    _exit(4);
+                }
+            }
+            (void)pthread_attr_destroy(&attr);
+            exit(0);
+        }
+        int status = 0;
+        pid_t wrc = waitpid(pid, &status, 0);
+        if (wrc != pid) {
+            other_fail++;
+        } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            exited_ok++;
+        } else if (WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV) {
+            sigsegv++;
+        } else if (WIFEXITED(status) && WEXITSTATUS(status) == 139) {
+            sigsegv++;
+        } else {
+            printf("thread-exit-handles-probe: detached-exit round=%d status=0x%x\n", round, status);
+            other_fail++;
+        }
+    }
+
+    printf("thread-exit-handles-probe: detached-exit rounds=%d threads=%d ok=%d sigsegv=%d other=%d\n",
+        DETACHED_EXIT_ROUNDS, DETACHED_EXIT_THREADS, exited_ok, sigsegv, other_fail);
+    if (sigsegv == 0 && other_fail == 0 && exited_ok == DETACHED_EXIT_ROUNDS) {
+        printf("thread-exit-handles-probe: pass detached-exit\n");
+        return 1;
+    }
+    printf("thread-exit-handles-probe: FAIL detached-exit\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 4 && strcmp(argv[1], "--hold-consume-multi") == 0) {
@@ -846,6 +912,7 @@ int main(int argc, char **argv)
     all_ok &= run_pthread_join();
     all_ok &= run_pthread_detached();
     all_ok &= run_process_exit_race();
+    all_ok &= run_detached_exit();
 
     if (all_ok) {
         printf("thread-exit-handles-probe: PASS\n");
