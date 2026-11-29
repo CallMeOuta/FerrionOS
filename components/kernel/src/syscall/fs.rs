@@ -14,10 +14,11 @@ use crate::{
         },
     },
     memory::{Page, VirtualAddress, PAGE_SIZE},
-    scheme::{CallerCtx, FileHandle, KernelScheme, OpenResult, StrOrBytes},
+    scheme::{proc::ProcScheme, CallerCtx, FileHandle, KernelScheme, KernelSchemes, OpenResult, StrOrBytes},
     sync::{CleanLockToken, LockToken, RwLock, L4},
     syscall::{error::*, flag::*},
 };
+use ::syscall::data::GlobalSchemes;
 
 use super::usercopy::{UserSliceRo, UserSliceRw, UserSliceWo};
 
@@ -241,19 +242,50 @@ fn call_normal(
         return Err(Error::new(EINVAL));
     }
 
-    let mut nums = arrayvec::ArrayVec::<_, 2>::new();
-
     let consume = flags.contains(CallFlags::CONSUME);
+    if consume {
+        if fds.len() != 1 || flags.contains(CallFlags::STD_FS) {
+            return Err(Error::new(EINVAL));
+        }
+
+        let fd = FileHandle::from(fds[0]);
+        let (target_file, scheme, number) = with_current_ctx(token, |context, token| {
+            let mut files_guard = context.files.write(token.token());
+            let (files, mut ftoken) = files_guard.token_split();
+            let (scheme, number) = {
+                let file = files.get_file(fd).ok_or(Error::new(EBADF))?;
+                let desc = file.description.read(ftoken.token());
+                (desc.scheme_ref.upgrade()?, desc.number)
+            };
+            let file = files
+                .remove_file(fd)
+                .expect("validated descriptor missing from file table");
+            Ok((file, scheme, number))
+        })?;
+
+        let last = target_file.take_last();
+        let call_flags = if last.is_some() {
+            flags
+        } else {
+            flags - CallFlags::CONSUME
+        };
+        let nums = [number];
+        if let KernelSchemes::Global(GlobalSchemes::Proc) = scheme {
+            return ProcScheme::kcall_consumed(&nums, payload, call_flags, metadata, last, token);
+        }
+        let res = scheme.kcall(&nums, payload, call_flags, metadata, token);
+        if let Some(desc) = last {
+            let _ = desc.try_close(token);
+        }
+        return res;
+    }
+
+    let mut nums = arrayvec::ArrayVec::<_, 2>::new();
     let mut fds = fds.iter();
 
     let fd = FileHandle::from(fds.next().copied().unwrap());
     let (target_file, scheme) = with_current_ctx(token, |context, token| {
-        let file = if consume {
-            context.remove_file(fd, token)
-        } else {
-            context.get_file(fd, token)
-        }
-        .ok_or(Error::new(EBADF))?;
+        let file = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
 
         let desc = file.description.read(token.token());
         let scheme = desc.scheme_ref.upgrade()?;
@@ -265,12 +297,7 @@ fn call_normal(
     for &fd in fds {
         let fd = FileHandle::from(fd);
         with_current_ctx(token, |context, token| {
-            let file = if consume {
-                context.remove_file(fd, token)
-            } else {
-                context.get_file(fd, token)
-            }
-            .ok_or(Error::new(EBADF))?;
+            let file = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
 
             let desc = file.description.read(token.token());
             if !desc.scheme_ref.same_ref_as(&scheme) {

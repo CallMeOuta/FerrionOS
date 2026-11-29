@@ -2,7 +2,7 @@ use crate::{
     context::{
         self,
         context::{AccessStop, FdTbl, HardBlockedReason, LockedFdTbl, SignalState},
-        file::{InternalFlags, KernelSchemeRef},
+        file::{FileDescription, InternalFlags, KernelSchemeRef},
         memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, UnmapVec},
         unblock_context, wakeup_context, Context, ContextLock, Status,
     },
@@ -637,6 +637,50 @@ impl ProcScheme {
 }
 
 impl ProcScheme {
+    pub fn kcall_consumed(
+        fds: &[usize],
+        payload: UserSliceRw,
+        flags: CallFlags,
+        metadata: &[u64],
+        consumed: Option<FileDescription>,
+        token: &mut CleanLockToken,
+    ) -> Result<usize> {
+        Self::kcall_inner(fds, payload, flags, metadata, consumed, token)
+    }
+
+    fn kcall_inner(
+        fds: &[usize],
+        payload: UserSliceRw,
+        flags: CallFlags,
+        metadata: &[u64],
+        consumed: Option<FileDescription>,
+        token: &mut CleanLockToken,
+    ) -> Result<usize> {
+        if fds.len() != 1 {
+            if let Some(desc) = consumed {
+                let _ = desc.try_close(token);
+            }
+            return Err(Error::new(EINVAL));
+        }
+        let id = fds[0];
+        let handle = {
+            let handles = HANDLES.read(token.token());
+            match handles.get(&id) {
+                Some(handle) => handle.clone(),
+                None => {
+                    drop(handles);
+                    if let Some(desc) = consumed {
+                        let _ = desc.try_close(token);
+                    }
+                    return Err(Error::new(EBADF));
+                }
+            }
+        };
+
+        let Handle { context, kind } = handle;
+        kind.kcall(id, payload, flags, metadata, context, consumed, token)
+    }
+
     fn close_nonrecursive(
         id: usize,
         token: &mut CleanLockToken,
@@ -921,20 +965,7 @@ impl KernelScheme for ProcScheme {
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        if fds.len() != 1 {
-            return Err(Error::new(EINVAL));
-        }
-        let id = fds[0];
-        // TODO: simplify
-        let handle = {
-            let handles = HANDLES.read(token.token());
-            let handle = handles.get(&id).ok_or(Error::new(EBADF))?;
-            handle.clone()
-        };
-
-        handle
-            .kind
-            .kcall(fds, payload, flags, metadata, &handle.context, token)
+        Self::kcall_inner(fds, payload, flags, metadata, None, token)
     }
     fn kwriteoff(
         &self,
@@ -1625,29 +1656,8 @@ impl ContextHandle {
                     }
                     ContextVerb::ForceKill => {
                         if context::is_current(&context) {
-                            //trace!("FORCEKILL SELF {} {}", context.read().debug_id, context.read().pid);
-                            // The following functionality simplifies the cleanup step when detached threads
-                            // terminate.
-                            if let Some(post_unmap) = args.next() {
-                                let base = post_unmap?;
-                                let size = args.next().ok_or(Error::new(EINVAL))??;
-
-                                if size > 0 {
-                                    let addrsp = AddrSpace::current()?;
-                                    let res = addrsp.munmap(
-                                        PageSpan::validate_nonempty(
-                                            VirtualAddress::new(base),
-                                            size,
-                                        )
-                                        .ok_or(Error::new(EINVAL))?,
-                                        false,
-                                        token,
-                                    )?;
-                                    handle_notify_files(res, token);
-                                }
-                            }
-                            drop(context);
-                            crate::syscall::exit_this_context(None, token);
+                            forcekill_self_unmap(args, token)?;
+                            forcekill_self_exit(id, context, CallFlags::empty(), None, token);
                         } else {
                             context::request_forcekill(&context, &mut token.downgrade());
                             Ok(size_of::<usize>())
@@ -1698,29 +1708,8 @@ impl ContextHandle {
                 match context_verb {
                     ContextVerb::ForceKill => {
                         if context::is_current(&context) {
-                            //trace!("FORCEKILL SELF {} {}", context.read().debug_id, context.read().pid);
-                            // The following functionality simplifies the cleanup step when detached threads
-                            // terminate.
-                            if let Some(post_unmap) = args.next() {
-                                let base = post_unmap?;
-                                let size = args.next().ok_or(Error::new(EINVAL))??;
-
-                                if size > 0 {
-                                    let addrsp = AddrSpace::current()?;
-                                    let res = addrsp.munmap(
-                                        PageSpan::validate_nonempty(
-                                            VirtualAddress::new(base),
-                                            size,
-                                        )
-                                        .ok_or(Error::new(EINVAL))?,
-                                        false,
-                                        token,
-                                    )?;
-                                    handle_notify_files(res, token);
-                                }
-                            }
-                            drop(context);
-                            crate::syscall::exit_this_context(None, token);
+                            forcekill_self_unmap(args, token)?;
+                            forcekill_self_exit(id, context, CallFlags::empty(), None, token);
                         } else {
                             Err(Error::new(EPERM))
                         }
@@ -1926,14 +1915,54 @@ impl ContextHandle {
     }
     pub fn kcall(
         &self,
-        fds: &[usize],
+        id: usize,
         payload: UserSliceRw,
         flags: CallFlags,
         metadata: &[u64],
-        context: &Arc<ContextLock>,
+        context: Arc<ContextLock>,
+        consumed: Option<FileDescription>,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        match self {
+        if let ContextHandle::Status { .. } = self {
+            let outcome = (|| -> Result<Option<usize>> {
+                if !flags.contains(CallFlags::WRITE) {
+                    return Err(Error::new(EINVAL));
+                }
+                let mut args = payload.usizes();
+                let user_data = args.next().ok_or(Error::new(EINVAL))??;
+                let context_verb =
+                    ContextVerb::try_from_raw(user_data).ok_or(Error::new(EINVAL))?;
+                match context_verb {
+                    ContextVerb::ForceKill => {
+                        if context::is_current(&context) {
+                            forcekill_self_unmap(args, token)?;
+                            Ok(None)
+                        } else {
+                            context::request_forcekill(&context, &mut token.downgrade());
+                            Ok(Some(size_of::<usize>()))
+                        }
+                    }
+                    _ => Err(Error::new(EINVAL)),
+                }
+            })();
+            match outcome {
+                Ok(None) => forcekill_self_exit(id, context, flags, consumed, token),
+                Ok(Some(n)) => {
+                    if let Some(desc) = consumed {
+                        let _ = desc.try_close(token);
+                    }
+                    return Ok(n);
+                }
+                Err(err) => {
+                    if let Some(desc) = consumed {
+                        let _ = desc.try_close(token);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let res = match self {
             ContextHandle::OpenViaDup => {
                 let verb: u8 = (*metadata.first().ok_or(Error::new(EINVAL))?)
                     .try_into()
@@ -1952,7 +1981,7 @@ impl ContextHandle {
                 filetable,
                 binary_format,
                 ..
-            } => {
+            } => (|| -> Result<usize> {
                 let op = syscall::flag::FileTableVerb::try_from_raw(
                     u8::try_from(*metadata.first().ok_or(Error::new(EINVAL))?)
                         .map_err(|_| Error::new(EINVAL))?,
@@ -2047,7 +2076,7 @@ impl ContextHandle {
 
                         let mut handles = HANDLES.write(token.token());
                         handles
-                            .set_filetable_data(fds[0], new_data)
+                            .set_filetable_data(id, new_data)
                             .ok_or(Error::new(EBADF))?;
 
                         Ok(0)
@@ -2081,8 +2110,8 @@ impl ContextHandle {
 
                     _ => Err(Error::new(EOPNOTSUPP)),
                 }
-            }
-            ContextHandle::AddrSpace { addrspace } => {
+            })(),
+            ContextHandle::AddrSpace { addrspace } => (|| -> Result<usize> {
                 let op = syscall::flag::NumaVerb::try_from_raw(
                     *metadata.first().ok_or(Error::new(EINVAL))?,
                 )
@@ -2107,8 +2136,8 @@ impl ContextHandle {
                     payload.copy_from_slice(&mem_policy)?;
                 }
                 Ok(0)
-            }
-            ContextHandle::Attr => {
+            })(),
+            ContextHandle::Attr => (|| -> Result<usize> {
                 let verb = *metadata.first().ok_or(Error::new(EINVAL))?;
                 if verb != ATTR_CALL_SET_RUID {
                     return Err(Error::new(EINVAL));
@@ -2117,10 +2146,59 @@ impl ContextHandle {
                 let ruid = u32::try_from(raw_ruid).map_err(|_| Error::new(EINVAL))?;
                 context.write(token.token()).ruid = ruid;
                 Ok(0)
-            }
+            })(),
             _ => Err(Error::new(EBADF)),
+        };
+
+        if let Some(desc) = consumed {
+            let _ = desc.try_close(token);
+        }
+        res
+    }
+}
+
+fn forcekill_self_unmap(
+    mut args: impl Iterator<Item = Result<usize>>,
+    token: &mut CleanLockToken,
+) -> Result<()> {
+    if let Some(post_unmap) = args.next() {
+        let base = post_unmap?;
+        let size = args.next().ok_or(Error::new(EINVAL))??;
+
+        if size > 0 {
+            let addrsp = AddrSpace::current()?;
+            let res = addrsp.munmap(
+                PageSpan::validate_nonempty(VirtualAddress::new(base), size)
+                    .ok_or(Error::new(EINVAL))?,
+                false,
+                token,
+            )?;
+            handle_notify_files(res, token);
         }
     }
+    Ok(())
+}
+
+fn forcekill_self_exit(
+    id: usize,
+    context: Arc<ContextLock>,
+    flags: CallFlags,
+    consumed: Option<FileDescription>,
+    token: &mut CleanLockToken,
+) -> ! {
+    if let Some(desc) = consumed {
+        assert!(flags.contains(CallFlags::CONSUME));
+        assert!(desc.number == id);
+        assert!(matches!(
+            desc.scheme_ref,
+            KernelSchemeRef::Global(GlobalSchemes::Proc)
+        ));
+        let close_res = desc.try_close(token);
+        assert!(close_res.is_ok());
+        assert!(HANDLES.read(token.token()).get(&id).is_none());
+    }
+    drop(context);
+    crate::syscall::exit_this_context(None, token);
 }
 
 fn write_env_regs(
