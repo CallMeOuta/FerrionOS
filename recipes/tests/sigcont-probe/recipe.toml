@@ -1,0 +1,19 @@
+[package]
+description = "Checks SIGCONT default-ignore delivery, signal controls, sigwait/sigpending informational rows, and stop-continue rows"
+
+[build]
+template = "custom"
+dependencies = [
+    "relibc",
+]
+script = """
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -O2 -Wall -Wextra -DSIGCONT_EXEC_HELPER_ONLY -static \
+    -isystem "${COOKBOOK_SYSROOT}/usr/include" \
+    "${COOKBOOK_RECIPE}/sigcont-probe.c" -L"${COOKBOOK_SYSROOT}/lib" \
+    -o "${COOKBOOK_STAGE}/usr/bin/sigcont-exec-helper"
+
+DYNAMIC_INIT
+${CC} ${CFLAGS} -O2 -Wall -Wextra -o "${COOKBOOK_STAGE}/usr/bin/sigcont-probe" \
+    "${COOKBOOK_RECIPE}/sigcont-probe.c" ${LDFLAGS} -lpthread
+"""

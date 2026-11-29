@@ -3249,6 +3249,197 @@ def test_relibc_signal_wait(vm, args):
     return ok, ", ".join(parts) + f"; {elapsed_s}s; see {vm.out}"
 
 
+SIGCONT_DELIVERY_GATED_CASES = (
+    "initial_readback",
+    "recv_sigcont_dfl",
+    "pipe_read_sigcont_dfl",
+    "poll_sigcont_dfl",
+    "epoll_wait_sigcont_dfl",
+    "nanosleep_sigcont_dfl",
+    "pause_sigcont_then_usr1",
+    "sigsuspend_sigcont_then_usr1",
+    "recv_sigcont_norestart",
+    "recv_sigcont_restart",
+    "poll_sigcont_norestart",
+    "poll_sigcont_restart",
+    "wcontinued",
+    "stopped_resumes",
+    "recv_sigwinch_dfl",
+    "poll_sigwinch_dfl",
+    "recv_sigurg_dfl",
+    "poll_sigurg_dfl",
+    "recv_sigusr1_norestart",
+    "poll_sigusr1_norestart",
+    "recv_sigusr1_restart",
+    "poll_sigusr1_restart",
+    "sigaction_dfl_discard_sigcont",
+    "sigaction_readback",
+    "exec_readback",
+    "stress_sigcont",
+)
+
+SIGCONT_DELIVERY_INFO_CASES = (
+    "exec_readback_dynamic",
+    "sigwait_sigcont_dfl",
+    "sigtimedwait_sigcont_dfl",
+    "sigwaitinfo_sigcont_dfl",
+    "sigpending_sigcont_dfl",
+    "sigtimedwait_sigcont_ign",
+    "sigtimedwait_sigchld_dfl",
+    "sigtimedwait_sigchld_ign",
+    "sigtimedwait_sigwinch_dfl",
+    "sigtimedwait_sigwinch_ign",
+    "twothread_sigwait_sigchld",
+    "threethread_abc_sigchld",
+    "stress_sigchld",
+    "stray_interrupt_after_sigwait",
+    "recv_stop_cont",
+    "pipe_read_stop_cont",
+    "poll_stop_cont",
+    "epoll_wait_stop_cont",
+    "nanosleep_stop_cont",
+    "pause_stop_cont_then_usr1",
+    "sigsuspend_stop_cont_then_usr1",
+)
+
+
+def test_sigcont_delivery(vm, args):
+    """Checks that SIG_DFL SIGCONT does not interrupt blocking syscalls or net-probe, preserves handled SIGCONT, WCONTINUED, sigaction discard, exec readback, and signal controls, and records informational sigwait/sigpending and stop-continue rows."""
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, "no serial login"
+    login_mark = vm.mark()
+    vm.type("root\n")
+    if not vm.wait_serial(r"(?i)password: ", 20):
+        return False, "no root password prompt"
+    vm.type("password\n")
+    if not vm.wait_serial(r"root:.*# ", 20, login_mark):
+        return False, "serial shell did not become ready"
+    bash_mark = vm.mark()
+    vm.type("bash --norc --noprofile --noediting\n")
+    if not vm.wait_serial(r"bash-\d+\.\d+# ", 20, bash_mark):
+        return False, "bash did not become ready"
+
+    seq = 0
+
+    def run(line, timeout):
+        nonlocal seq
+        seq += 1
+        tag = f"SCRC-{seq}"
+        since = vm.mark()
+        vm.type(f"{line}; echo {tag}-$((40+2))=$?\n")
+        found = vm.wait_serial(rf"(?s)\n(.*?){tag}-42=(\d+)\s", timeout, since)
+        if found:
+            return int(found.group(2)), found.group(1)
+        return None, vm.text(since)
+
+    started = time.monotonic()
+    probe_rc, probe_out = run("sigcont-probe", 240)
+    (vm.out / "sigcont-delivery.txt").write_text(probe_out)
+
+    cases = {}
+    for line in probe_out.splitlines():
+        idx = line.find("SIGCONT-CASE ")
+        if idx == -1:
+            continue
+        payload = line[idx + len("SIGCONT-CASE ") :].strip()
+        try:
+            rec = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        name = rec.get("name")
+        if name:
+            cases[name] = rec
+
+    has_netprobe_rc, _ = run("command -v net-probe >/dev/null 2>&1", 15)
+    netprobe_required = getattr(args, "config", "") == "net-test"
+    netprobe_case = None
+    if has_netprobe_rc == 0:
+        np_rounds = 20
+        np_eintr = 0
+        np_passed = 0
+        np_rows = []
+        sink_rc, _ = run("sigcont-probe --udp-sink 19998 45000 >/tmp/sc-sink.out 2>&1 & echo $! >/tmp/sc-sink.pid; sleep 0.3", 15)
+        if sink_rc == 0:
+            for _ in range(np_rounds):
+                rc_i, out_i = run(
+                    "rm -f /tmp/sc-np.out; "
+                    "net-probe udp-send 127.0.0.1:19998 --bytes 64 --count 1 --expect-echo --timeout-ms 1000 >/tmp/sc-np.out 2>&1 & "
+                    "p=$!; sleep 0.25; kill -CONT $p 2>/dev/null || true; wait $p; cat /tmp/sc-np.out",
+                    20,
+                )
+                rec_i = None
+                for ln in reversed(out_i.splitlines()):
+                    s = ln.strip()
+                    li = s.find("{")
+                    ri = s.rfind("}")
+                    if li != -1 and ri > li:
+                        try:
+                            rec_i = json.loads(s[li : ri + 1])
+                            break
+                        except json.JSONDecodeError:
+                            continue
+                if rec_i is None:
+                    rec_i = {"raw": out_i.strip(), "rc": rc_i}
+                np_rows.append(rec_i)
+                err_val = rec_i.get("errno")
+                if err_val == 4:
+                    np_eintr += 1
+                elif err_val in (11, 110):
+                    np_passed += 1
+        run("kill $(cat /tmp/sc-sink.pid 2>/dev/null) 2>/dev/null || true; rm -f /tmp/sc-sink.pid /tmp/sc-sink.out /tmp/sc-np.out", 15)
+        netprobe_case = {
+            "name": "netprobe_udp_sigcont_dfl",
+            "gated": True,
+            "rounds": np_rounds,
+            "passed": np_passed,
+            "eintr": np_eintr,
+            "ok": np_passed == np_rounds and np_eintr == 0,
+            "samples": np_rows[:5],
+        }
+        cases["netprobe_udp_sigcont_dfl"] = netprobe_case
+    elif netprobe_required:
+        netprobe_case = {
+            "name": "netprobe_udp_sigcont_dfl",
+            "gated": True,
+            "rounds": 20,
+            "passed": 0,
+            "eintr": 0,
+            "ok": False,
+            "error": "net-probe binary missing on net-test image",
+        }
+        cases["netprobe_udp_sigcont_dfl"] = netprobe_case
+
+    elapsed_s = round(time.monotonic() - started, 1)
+    expected_gated = list(SIGCONT_DELIVERY_GATED_CASES)
+    if netprobe_case is not None:
+        expected_gated.append("netprobe_udp_sigcont_dfl")
+    missing_gated = [name for name in expected_gated if name not in cases]
+    failed_gated = [name for name in expected_gated if name in cases and not cases[name].get("ok")]
+    missing_info = [name for name in SIGCONT_DELIVERY_INFO_CASES if name not in cases]
+    ok = probe_rc == 0 and not missing_gated and not failed_gated
+
+    results = {
+        "passed": ok,
+        "probe_rc": probe_rc,
+        "gated_expected": expected_gated,
+        "gated_missing": missing_gated,
+        "gated_failed": failed_gated,
+        "info_missing": missing_info,
+        "cases": cases,
+        "elapsed_s": elapsed_s,
+    }
+    (vm.out / "sigcont-delivery.json").write_text(json.dumps(results, indent=2) + "\n")
+
+    gated_passed = len(expected_gated) - len(missing_gated) - len(failed_gated)
+    info_present = len(SIGCONT_DELIVERY_INFO_CASES) - len(missing_info)
+    summary = f"gated={gated_passed}/{len(expected_gated)} info={info_present}/{len(SIGCONT_DELIVERY_INFO_CASES)}"
+    if failed_gated:
+        summary += f" failed={','.join(failed_gated)}"
+    if missing_gated:
+        summary += f" missing={','.join(missing_gated)}"
+    return ok, f"{summary}; {elapsed_s}s; see {vm.out}"
+
+
 def test_fd_primitives(vm, args):
     """Runs the public eventfd/timerfd probe as user: counter and timer I/O, errors, poll/epoll, shared dup/fork state and flags across exec; signalfd is not implemented or tested."""
     if not vm.wait_serial(r"login: ", args.timeout):
@@ -14615,6 +14806,7 @@ def test_exec_path(vm, args):
 TESTS["exec-path"] = test_exec_path
 TESTS["daemon-continue"] = test_daemon_continue
 TESTS["relibc-signal-wait"] = test_relibc_signal_wait
+TESTS["sigcont-delivery"] = test_sigcont_delivery
 TESTS["firefox-js"] = test_firefox_js
 TESTS["fd-primitives"] = test_fd_primitives
 TESTS["foreign-call"] = test_foreign_call
