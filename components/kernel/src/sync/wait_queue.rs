@@ -25,6 +25,12 @@ impl<T> WaitQueue<T> {
     pub fn is_currently_empty(&self, token: &mut CleanLockToken) -> bool {
         self.inner.lock(token.token()).is_empty()
     }
+    pub fn clear(&self, token: &mut CleanLockToken) -> usize {
+        let mut inner = self.inner.lock(token.token());
+        let count = inner.len();
+        inner.clear();
+        count
+    }
     pub fn receive_into_user(
         &self,
         buf: UserSliceWo,

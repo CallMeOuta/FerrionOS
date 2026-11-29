@@ -102,11 +102,21 @@ impl KernelScheme for EventScheme {
         let mut output_remain = output_slice.into_wo()?;
 
         if write_len > 0 {
+            let mut processed = 0usize;
+            let mut subscribe_err = None;
             for chunk in input_slice.in_exact_chunks(size_of::<Event>()) {
-                let event = unsafe { chunk.read_exact::<Event>()? };
+                let event = match unsafe { chunk.read_exact::<Event>() } {
+                    Ok(event) => event,
+                    Err(err) => {
+                        subscribe_err = Some(err);
+                        break;
+                    }
+                };
 
                 match queue.write(&[event], token) {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        processed += 1;
+                    }
                     Err(e) if e.errno == EBADF => {
                         let nval_event = Event {
                             id: event.id,
@@ -114,18 +124,42 @@ impl KernelScheme for EventScheme {
                             data: event.data,
                         };
 
-                        let chunk_wo = output_remain
-                            .limit(size_of::<Event>())
-                            .ok_or(Error::new(EFAULT))?;
-                        unsafe { chunk_wo.copy_from_slice(&nval_event)? };
+                        let Some(chunk_wo) = output_remain.limit(size_of::<Event>()) else {
+                            subscribe_err = Some(Error::new(EFAULT));
+                            break;
+                        };
+                        if let Err(err) = unsafe { chunk_wo.copy_from_slice(&nval_event) } {
+                            subscribe_err = Some(err);
+                            break;
+                        }
 
-                        output_remain = output_remain
-                            .advance(size_of::<Event>())
-                            .ok_or(Error::new(EFAULT))?;
+                        let Some(next_remain) = output_remain.advance(size_of::<Event>()) else {
+                            subscribe_err = Some(Error::new(EFAULT));
+                            break;
+                        };
+                        output_remain = next_remain;
                         nval_count += 1;
+                        processed += 1;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        subscribe_err = Some(e);
+                        break;
+                    }
                 }
+            }
+
+            if let Some(err) = subscribe_err {
+                for chunk in input_slice
+                    .in_exact_chunks(size_of::<Event>())
+                    .take(processed)
+                {
+                    if let Ok(mut event) = unsafe { chunk.read_exact::<Event>() } {
+                        event.flags = EventFlags::empty();
+                        let _ = queue.write(&[event], token);
+                    }
+                }
+                let _ = queue.clear(token);
+                return Err(err);
             }
         }
 
@@ -143,6 +177,7 @@ impl KernelScheme for EventScheme {
                     let _ = queue.write(&[event], token);
                 }
             }
+            let _ = queue.clear(token);
         }
 
         let bytes_read = match read_result {

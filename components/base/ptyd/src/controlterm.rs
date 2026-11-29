@@ -103,9 +103,20 @@ impl Resource for PtyControlTerm {
     }
 
     fn fevent(&mut self) -> Result<EventFlags> {
-        self.notified_read = false; // resend
-        self.notified_write = false;
-        Ok(self.events())
+        let mut events = EventFlags::empty();
+        let pty = self.pty.borrow();
+        if pty.stopped {
+            self.notified_read = false;
+            self.notified_write = false;
+            return Ok(events);
+        }
+        if pty.miso.front().is_some() || pty.hung_up() {
+            events |= syscall::EVENT_READ;
+        } else {
+            self.notified_read = false;
+        }
+        events |= syscall::EVENT_WRITE;
+        Ok(events)
     }
 
     fn events(&mut self) -> EventFlags {

@@ -127,9 +127,18 @@ impl Resource for PtySubTerm {
     }
 
     fn fevent(&mut self) -> Result<EventFlags> {
-        self.notified_read = false; // resend
-        self.notified_write = false;
-        Ok(self.events())
+        let mut events = EventFlags::empty();
+        let readable = self
+            .pty
+            .upgrade()
+            .is_some_and(|pty_lock| pty_lock.borrow().mosi.front().is_some());
+        if readable {
+            events |= syscall::EVENT_READ;
+        } else {
+            self.notified_read = false;
+        }
+        events |= syscall::EVENT_WRITE;
+        Ok(events)
     }
 
     fn events(&mut self) -> EventFlags {

@@ -266,6 +266,12 @@ where
         }
     }
 
+    fn has_error(sock_file: &SocketFile<SocketT::DataT>) -> bool {
+        sock_file.pending_error.is_some()
+            || sock_file.reset_pending
+            || sock_file.abort_pending
+    }
+
     pub fn events(&mut self, socket_set: &mut SocketSet, now_us: i64) -> usize
     where
         SocketT: AnySocket<'static>,
@@ -275,9 +281,7 @@ where
             let socket_handle = sock_file.socket_handle;
             SocketT::sync_state(socket_set, socket_handle, sock_file, now_us);
 
-            let has_err = sock_file.pending_error.is_some()
-                || sock_file.reset_pending
-                || sock_file.abort_pending;
+            let has_err = Self::has_error(sock_file);
             if has_err {
                 if !sock_file.err_notified {
                     sock_file.err_notified = true;
@@ -320,6 +324,58 @@ where
                     sock_file.write_notified = true;
                     revents |= EVENT_WRITE.bits();
                 }
+            } else {
+                sock_file.write_notified = false;
+            }
+        }
+        revents
+    }
+
+    pub fn peek_events(&mut self, socket_set: &mut SocketSet, now_us: i64) -> usize
+    where
+        SocketT: AnySocket<'static>,
+    {
+        let mut revents = 0;
+        if let SchemeFile::Socket(ref mut sock_file) = *self {
+            let socket_handle = sock_file.socket_handle;
+            SocketT::sync_state(socket_set, socket_handle, sock_file, now_us);
+
+            let has_err = Self::has_error(sock_file);
+            if has_err {
+                revents |= EVENT_ERR_BIT;
+                if sock_file.events & syscall::EVENT_WRITE.bits() != 0 {
+                    revents |= EVENT_WRITE.bits();
+                } else {
+                    sock_file.write_notified = false;
+                }
+                if sock_file.events & syscall::EVENT_READ.bits() != 0 {
+                    revents |= EVENT_READ.bits();
+                } else {
+                    sock_file.read_notified = false;
+                }
+                return revents;
+            } else {
+                sock_file.err_notified = false;
+            }
+
+            let can_recv = SocketT::is_readable(socket_set, socket_handle, &sock_file.data);
+            let can_send = {
+                let socket = socket_set.get::<SocketT>(socket_handle);
+                socket.can_send()
+            };
+
+            if sock_file.events & syscall::EVENT_READ.bits() == syscall::EVENT_READ.bits()
+                && can_recv
+            {
+                revents |= EVENT_READ.bits();
+            } else {
+                sock_file.read_notified = false;
+            }
+
+            if sock_file.events & syscall::EVENT_WRITE.bits() == syscall::EVENT_WRITE.bits()
+                && can_send
+            {
+                revents |= EVENT_WRITE.bits();
             } else {
                 sock_file.write_notified = false;
             }
@@ -1327,14 +1383,12 @@ where
             SchemeFile::Setting(_) => return Err(SyscallError::new(syscall::EBADF)),
             SchemeFile::Socket(ref mut file) => {
                 file.events = events.bits();
-                file.read_notified = false;
-                file.write_notified = false;
-                file.err_notified = false;
             }
         }
         let now_us = self.context.now_us();
         let mut socket_set = self.socket_set.borrow_mut();
-        let revents = SyscallEventFlags::from_bits_retain(file.events(&mut socket_set, now_us));
+        let revents =
+            SyscallEventFlags::from_bits_retain(file.peek_events(&mut socket_set, now_us));
         Ok(revents)
     }
 

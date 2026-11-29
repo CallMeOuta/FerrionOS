@@ -66,6 +66,10 @@ impl EventQueue {
         self.queue.is_currently_empty(token)
     }
 
+    pub fn clear(&self, token: &mut CleanLockToken) -> usize {
+        self.queue.clear(token)
+    }
+
     pub fn read(&self, buf: UserSliceWo, block: bool, token: &mut CleanLockToken) -> Result<usize> {
         if block {
             // timeout is one-time hit
@@ -168,20 +172,52 @@ impl EventQueue {
                 return Err(Error::new(EBADF));
             }
 
-            register(
+            let queue_key = QueueKey {
+                queue: self.id,
+                id: event.id,
+                data: event.data,
+            };
+            let prev_flags = register(
                 RegKey { scheme, number },
-                QueueKey {
-                    queue: self.id,
-                    id: event.id,
-                    data: event.data,
-                },
+                queue_key.clone(),
                 event.flags,
                 token,
             )?;
 
-            let flags = sync(RegKey { scheme, number }, token)?;
-            if !flags.is_empty() {
-                trigger(scheme, number, flags, token);
+            let flags = match sync(RegKey { scheme, number }, token) {
+                Ok(flags) => flags,
+                Err(err) => {
+                    if !event.flags.is_empty() {
+                        restore_registration(
+                            &RegKey { scheme, number },
+                            &queue_key,
+                            event.flags,
+                            prev_flags,
+                            token,
+                        );
+                    }
+                    return Err(err);
+                }
+            };
+            if !event.flags.is_empty() {
+                let always_deliver = EventFlags::EVENT_HUP | EventFlags::EVENT_ERR;
+                let common_flags = flags & (event.flags | always_deliver);
+                if !common_flags.is_empty() {
+                    self.queue.send_locked(
+                        Event {
+                            id: event.id,
+                            flags: common_flags,
+                            data: event.data,
+                        },
+                        token.token().downgrade(),
+                    );
+                    trigger(
+                        GlobalSchemes::Event.scheme_id(),
+                        self.id.into(),
+                        EventFlags::EVENT_READ,
+                        token,
+                    );
+                }
             }
         }
 
@@ -255,17 +291,20 @@ pub fn register(
     queue_key: QueueKey,
     flags: EventFlags,
     token: &mut CleanLockToken,
-) -> Result<()> {
+) -> Result<Option<EventFlags>> {
     let mut registry = REGISTRY.write(token.token());
 
     if flags.is_empty() {
-        if let Some(entry) = registry.get_mut(&reg_key) {
-            entry.remove(&queue_key);
+        let prev = if let Some(entry) = registry.get_mut(&reg_key) {
+            let prev = entry.remove(&queue_key);
             if entry.is_empty() {
                 registry.remove(&reg_key);
             }
-        }
-        return Ok(());
+            prev
+        } else {
+            None
+        };
+        return Ok(prev);
     }
 
     if !registry.contains_key(&reg_key) {
@@ -274,7 +313,7 @@ pub fn register(
         }
         crate::percpu::user_charged(|| registry.try_reserve(1)).map_err(|_| Error::new(ENOMEM))?;
     }
-    match registry.entry(reg_key) {
+    let prev = match registry.entry(reg_key) {
         Entry::Occupied(mut occ) => {
             let entry = occ.get_mut();
             if !entry.contains_key(&queue_key) {
@@ -284,16 +323,46 @@ pub fn register(
                 crate::percpu::user_charged(|| entry.try_reserve(1))
                     .map_err(|_| Error::new(ENOMEM))?;
             }
-            entry.insert(queue_key, flags);
+            entry.insert(queue_key, flags)
         }
         Entry::Vacant(vac) => {
             let mut inner = HashMap::default();
             crate::percpu::user_charged(|| inner.try_reserve(1)).map_err(|_| Error::new(ENOMEM))?;
             inner.insert(queue_key, flags);
             vac.insert(inner);
+            None
+        }
+    };
+    Ok(prev)
+}
+
+pub fn restore_registration(
+    reg_key: &RegKey,
+    queue_key: &QueueKey,
+    expected: EventFlags,
+    restore: Option<EventFlags>,
+    token: &mut CleanLockToken,
+) {
+    let mut registry = REGISTRY.write(token.token());
+    let Some(entry) = registry.get_mut(reg_key) else {
+        return;
+    };
+    if entry.get(queue_key) != Some(&expected) {
+        return;
+    }
+    match restore {
+        Some(prev) => {
+            if let Some(slot) = entry.get_mut(queue_key) {
+                *slot = prev;
+            }
+        }
+        None => {
+            entry.remove(queue_key);
+            if entry.is_empty() {
+                registry.remove(reg_key);
+            }
         }
     }
-    Ok(())
 }
 
 pub fn sync(reg_key: RegKey, token: &mut CleanLockToken) -> Result<EventFlags> {
