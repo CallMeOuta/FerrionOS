@@ -343,6 +343,17 @@ impl Context {
             .bulk_insert_files(files_to_insert, handles)
     }
 
+    pub fn bulk_insert_files_or_return(
+        &self,
+        files_to_insert: Vec<FileDescriptor>,
+        handles: &[FileHandle],
+        lock_token: &mut LockToken<L4>,
+    ) -> core::result::Result<(), (Error, Vec<FileDescriptor>)> {
+        self.files
+            .write(lock_token.token())
+            .bulk_insert_files_or_return(files_to_insert, handles)
+    }
+
     /// Get a file
     pub fn get_file(
         &self,
@@ -765,7 +776,11 @@ impl FdTbl {
             if !checked_slots.insert(index) {
                 return Err(Error::new(EINVAL)); // Duplicate slots
             }
-            if self.is_occupied(index) {
+            let (fdtbl, real_index) = self.select_fdtbl(index);
+            let Some(slot) = fdtbl.get_slot(real_index) else {
+                return Err(Error::new(EMFILE));
+            };
+            if slot.is_some() {
                 return Err(Error::new(EEXIST));
             }
         }
@@ -796,20 +811,32 @@ impl FdTbl {
         files_to_insert: Vec<FileDescriptor>,
         handles: &[FileHandle],
     ) -> Result<()> {
+        self.bulk_insert_files_or_return(files_to_insert, handles)
+            .map_err(|(err, _)| err)
+    }
+
+    fn bulk_insert_files_or_return(
+        &mut self,
+        files_to_insert: Vec<FileDescriptor>,
+        handles: &[FileHandle],
+    ) -> core::result::Result<(), (Error, Vec<FileDescriptor>)> {
         if handles.len() != files_to_insert.len() {
-            return Err(Error::new(EINVAL));
+            return Err((Error::new(EINVAL), files_to_insert));
         }
         let count = files_to_insert.len();
         if count == 0 {
             return Ok(());
         }
-        if self.active_count + count > super::CONTEXT_MAX_FILES {
-            return Err(Error::new(EMFILE));
+        if self.active_count.saturating_add(count) > super::CONTEXT_MAX_FILES {
+            return Err((Error::new(EMFILE), files_to_insert));
         }
-        self.validate_free_slots(handles)?;
+        if let Err(err) = self.validate_free_slots(handles) {
+            return Err((err, files_to_insert));
+        }
 
         for (file, &handle) in files_to_insert.into_iter().zip(handles) {
-            self.insert_file(handle, file).ok_or(Error::new(EMFILE))?;
+            let inserted = self.insert_file(handle, file);
+            assert!(inserted.is_some());
         }
         Ok(())
     }
@@ -1019,26 +1046,41 @@ pub fn bulk_insert_fds(
     payload: UserSliceRw,
     token: &mut LockToken<L1>,
 ) -> Result<usize> {
+    bulk_insert_fds_or_return(descriptions, payload, token).map_err(|(err, _)| err)
+}
+
+pub fn bulk_insert_fds_or_return(
+    descriptions: Vec<Arc<LockedFileDescription>>,
+    payload: UserSliceRw,
+    token: &mut LockToken<L1>,
+) -> core::result::Result<usize, (Error, Vec<Arc<LockedFileDescription>>)> {
     let cnt = descriptions.len();
     if payload.len() != cnt * size_of::<usize>() {
-        return Err(Error::new(EINVAL));
+        return Err((Error::new(EINVAL), descriptions));
     }
     if descriptions.is_empty() {
         return Ok(0);
     }
+    let handles: Vec<FileHandle> = match payload
+        .usizes()
+        .map(|res| res.map(FileHandle::from))
+        .collect::<Result<_, _>>()
+    {
+        Ok(handles) => handles,
+        Err(err) => return Err((err, descriptions)),
+    };
     let files = descriptions
         .into_iter()
         .map(|description| FileDescriptor { description })
         .collect::<Vec<_>>();
-    let handles: Vec<FileHandle> = payload
-        .usizes()
-        .map(|res| res.map(FileHandle::from))
-        .collect::<Result<_, _>>()?;
 
     let current_lock = context::current();
     let mut current = current_lock.read(token.token());
     let (current, mut token) = current.token_split();
-    current.bulk_insert_files(files, &handles, &mut token)?;
+    if let Err((err, files)) = current.bulk_insert_files_or_return(files, &handles, &mut token) {
+        let descriptions = files.into_iter().map(|f| f.description).collect();
+        return Err((err, descriptions));
+    }
     Ok(handles.len())
 }
 

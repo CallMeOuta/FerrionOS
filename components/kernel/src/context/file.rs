@@ -16,7 +16,7 @@ use syscall::{schemev2::NewFdFlags, Error, GlobalSchemes, RwFlags, ENODEV, O_APP
 
 static LIVE_FILE_DESCRIPTIONS: AtomicUsize = AtomicUsize::new(0);
 static CREATED_FILE_DESCRIPTIONS: AtomicUsize = AtomicUsize::new(0);
-const MAX_CLOSE_FANOUT: usize = 1;
+const MAX_CLOSE_FANOUT: usize = crate::context::CONTEXT_MAX_FILES;
 
 pub fn live_file_descriptions() -> usize {
     LIVE_FILE_DESCRIPTIONS.load(Ordering::SeqCst)

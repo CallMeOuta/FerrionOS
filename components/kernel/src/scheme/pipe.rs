@@ -7,8 +7,8 @@ use hashbrown::{hash_map::DefaultHashBuilder, HashMap};
 
 use crate::{
     context::{
-        context::bulk_insert_fds,
-        file::{InternalFlags, LockedFileDescription},
+        context::bulk_insert_fds_or_return,
+        file::{close_items, CloseItem, FileDescriptor, InternalFlags, LockedFileDescription},
         memory::AddrSpace,
     },
     event,
@@ -91,7 +91,10 @@ pub fn pipe(token: &mut CleanLockToken) -> Result<(usize, usize)> {
         writer_is_alive: AtomicBool::new(true),
         reader_is_alive: AtomicBool::new(true),
         has_run_dup: AtomicBool::new(false),
-        fd_queue: Mutex::new(VecDeque::new()),
+        fd_queue: Mutex::new(PipeFdQueue {
+            fds: VecDeque::new(),
+            pending_reads: 0,
+        }),
         _owner_slot: slot,
     });
 
@@ -169,6 +172,7 @@ impl KernelScheme for PipeScheme {
         let pipe = Self::get_pipe(key, token)?;
         let scheme_id = GlobalSchemes::Pipe.scheme_id();
 
+        let mut queued_fds = VecDeque::new();
         let can_remove = if is_write_not_read {
             pipe.writer_is_alive.store(false, Ordering::SeqCst);
             event::trigger(scheme_id, key, EVENT_READ | EVENT_HUP, token);
@@ -176,7 +180,11 @@ impl KernelScheme for PipeScheme {
 
             !pipe.reader_is_alive.load(Ordering::SeqCst)
         } else {
-            pipe.reader_is_alive.store(false, Ordering::SeqCst);
+            {
+                let mut q = pipe.fd_queue.lock(token.token());
+                pipe.reader_is_alive.store(false, Ordering::SeqCst);
+                queued_fds = core::mem::take(&mut q.fds);
+            }
             event::trigger(
                 scheme_id,
                 key | WRITE_NOT_READ_BIT,
@@ -193,6 +201,12 @@ impl KernelScheme for PipeScheme {
             if let Some(Handle::Pipe(pipe)) = handle
                 && let Some(pipe) = Arc::into_inner(pipe)
             {
+                let leftover = pipe.fd_queue.into_inner().fds;
+                if queued_fds.is_empty() {
+                    queued_fds = leftover;
+                } else {
+                    queued_fds.extend(leftover);
+                }
                 {
                     pipe.read_condition.into_drop(token);
                 }
@@ -203,12 +217,30 @@ impl KernelScheme for PipeScheme {
         }
 
         if let Some(pipe) = Arc::into_inner(pipe) {
+            let leftover = pipe.fd_queue.into_inner().fds;
+            if queued_fds.is_empty() {
+                queued_fds = leftover;
+            } else {
+                queued_fds.extend(leftover);
+            }
             {
                 pipe.read_condition.into_drop(token);
             }
             {
                 pipe.write_condition.into_drop(token);
             }
+        }
+
+        if !queued_fds.is_empty() {
+            close_items(
+                queued_fds
+                    .into_iter()
+                    .map(|description| CloseItem::Descriptor {
+                        file: FileDescriptor { description },
+                        detach: false,
+                    }),
+                token,
+            );
         }
 
         Ok(())
@@ -468,27 +500,28 @@ impl KernelScheme for PipeScheme {
         };
 
         loop {
-            let vec = pipe.fd_queue.lock(token.token());
-            let (mut vec, mut token) = vec.into_split();
+            let guard = pipe.fd_queue.lock(token.token());
+            let (mut q, mut token) = guard.into_split();
 
-            if !pipe.reader_is_alive.load(Ordering::Relaxed) {
+            if !pipe.reader_is_alive.load(Ordering::Acquire) {
                 return Err(Error::new(EPIPE));
             }
             if descs.is_empty() {
                 return Ok(0);
             }
 
-            let before_len = vec.len();
-            let space = crate::context::CONTEXT_MAX_FILES.saturating_sub(before_len);
+            let before_len = q.fds.len();
+            let used = before_len.saturating_add(q.pending_reads);
+            let space = crate::context::CONTEXT_MAX_FILES.saturating_sub(used);
             let to_push = descs.len().min(space);
-            crate::percpu::user_charged(|| vec.try_reserve(to_push))
+            crate::percpu::user_charged(|| q.fds.try_reserve(to_push))
                 .map_err(|_| Error::new(ENOMEM))?;
 
             for desc in descs.drain(..to_push) {
-                vec.push_back(desc);
+                q.fds.push_back(desc);
             }
 
-            let fds_written = vec.len() - before_len;
+            let fds_written = q.fds.len() - before_len;
 
             if fds_written > 0 {
                 event::trigger_locked(
@@ -502,10 +535,7 @@ impl KernelScheme for PipeScheme {
                 return Ok(fds_written);
             }
 
-            if !pipe
-                .write_condition
-                .wait(vec, "PipeWrite::write", &mut token)
-            {
+            if !pipe.write_condition.wait(q, "PipeWrite::write", &mut token) {
                 return Err(Error::new(EINTR));
             }
         }
@@ -523,53 +553,113 @@ impl KernelScheme for PipeScheme {
         if is_write_not_read {
             return Err(Error::new(EBADF));
         }
-        let pipe = match Self::get_pipe(key, token) {
-            Ok(p) => p,
-            Err(e) => {
-                return Err(e);
-            }
-        };
+        let pipe = Self::get_pipe(key, token)?;
+
+        if !flags.contains(CallFlags::FD_UPPER) || !payload.len().is_multiple_of(size_of::<usize>())
+        {
+            return Err(Error::new(EINVAL));
+        }
 
         if payload.is_empty() {
             return Ok(0);
         }
 
+        let max_fds_read = payload.len() / size_of::<usize>();
+
         loop {
-            let vec = pipe.fd_queue.lock(token.token());
-            let (mut vec, mut token) = vec.into_split();
+            let fds_to_transfer = {
+                let guard = pipe.fd_queue.lock(token.token());
+                let (mut q, mut token) = guard.into_split();
 
-            let fds_available = vec.len();
-            let max_fds_read = payload.len() / size_of::<usize>();
-            let fds_to_read = core::cmp::min(fds_available, max_fds_read);
-            if fds_to_read > 0 {
-                let mut fds_to_transfer = Vec::new();
-                crate::percpu::user_charged(|| fds_to_transfer.try_reserve_exact(fds_to_read))
-                    .map_err(|_| Error::new(ENOMEM))?;
-                fds_to_transfer.extend(vec.drain(..fds_to_read));
-                drop(vec);
-
-                event::trigger_locked(
-                    GlobalSchemes::Pipe.scheme_id(),
-                    key | WRITE_NOT_READ_BIT,
-                    EVENT_WRITE,
-                    token.token(),
-                );
-                pipe.write_condition.notify_locked(token.token());
-
-                if flags.contains(CallFlags::FD_UPPER) {
-                    bulk_insert_fds(fds_to_transfer, payload, &mut token)?;
+                let fds_available = q.fds.len();
+                let fds_to_read = core::cmp::min(fds_available, max_fds_read);
+                if fds_to_read > 0 {
+                    let mut fds = Vec::new();
+                    crate::percpu::user_charged(|| fds.try_reserve_exact(fds_to_read))
+                        .map_err(|_| Error::new(ENOMEM))?;
+                    fds.extend(q.fds.drain(..fds_to_read));
+                    q.pending_reads = q
+                        .pending_reads
+                        .checked_add(fds_to_read)
+                        .expect("pipe pending_reads overflow");
+                    Some(fds)
+                } else if !pipe.writer_is_alive.load(Ordering::SeqCst) {
+                    return Ok(0);
+                } else if !pipe.read_condition.wait(q, "PipeRead::read", &mut token) {
+                    return Err(Error::new(EINTR));
+                } else {
+                    None
                 }
+            };
 
-                return Ok(fds_to_read);
-            }
+            let Some(fds_to_transfer) = fds_to_transfer else {
+                continue;
+            };
+            let fds_to_read = fds_to_transfer.len();
+            let slice = payload
+                .limit(fds_to_read * size_of::<usize>())
+                .expect("fds_to_read <= max_fds_read");
+            let insert_res =
+                bulk_insert_fds_or_return(fds_to_transfer, slice, &mut token.downgrade());
 
-            if !pipe.writer_is_alive.load(Ordering::SeqCst) {
-                return Ok(0);
-            } else if !pipe.read_condition.wait(vec, "PipeRead::read", &mut token) {
-                return Err(Error::new(EINTR));
+            match insert_res {
+                Ok(inserted) => {
+                    let guard = pipe.fd_queue.lock(token.token());
+                    let (mut q, mut token) = guard.into_split();
+                    assert!(q.pending_reads >= fds_to_read);
+                    q.pending_reads -= fds_to_read;
+                    event::trigger_locked(
+                        GlobalSchemes::Pipe.scheme_id(),
+                        key | WRITE_NOT_READ_BIT,
+                        EVENT_WRITE,
+                        token.token(),
+                    );
+                    pipe.write_condition.notify_locked(token.token());
+                    return Ok(inserted);
+                }
+                Err((err, fds_back)) => {
+                    let to_close = {
+                        let guard = pipe.fd_queue.lock(token.token());
+                        let (mut q, mut token) = guard.into_split();
+                        assert!(q.pending_reads >= fds_to_read);
+                        q.pending_reads -= fds_to_read;
+                        if pipe.reader_is_alive.load(Ordering::Acquire) {
+                            let new_total = q
+                                .fds
+                                .len()
+                                .checked_add(fds_back.len())
+                                .expect("pipe fd_queue overflow");
+                            assert!(new_total <= crate::context::CONTEXT_MAX_FILES);
+                            for desc in fds_back.into_iter().rev() {
+                                q.fds.push_front(desc);
+                            }
+                            pipe.read_condition.notify_locked(token.token());
+                            None
+                        } else {
+                            Some(fds_back)
+                        }
+                    };
+                    if let Some(to_close) = to_close {
+                        close_items(
+                            to_close
+                                .into_iter()
+                                .map(|description| CloseItem::Descriptor {
+                                    file: FileDescriptor { description },
+                                    detach: false,
+                                }),
+                            token,
+                        );
+                    }
+                    return Err(err);
+                }
             }
         }
     }
+}
+
+struct PipeFdQueue {
+    fds: VecDeque<Arc<LockedFileDescription>>,
+    pending_reads: usize,
 }
 
 pub struct Pipe {
@@ -579,6 +669,6 @@ pub struct Pipe {
     reader_is_alive: AtomicBool, // starts set, unset when reader closes
     writer_is_alive: AtomicBool, // starts set, unset when writer closes
     has_run_dup: AtomicBool,
-    fd_queue: Mutex<L1, VecDeque<Arc<LockedFileDescription>>>,
+    fd_queue: Mutex<L1, PipeFdQueue>,
     _owner_slot: PipeSlotGuard,
 }
