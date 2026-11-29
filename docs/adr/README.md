@@ -57,3 +57,4 @@ Each record explains a decision a reader would otherwise reverse by mistake: its
 | [0054](0054-app-manifests.md) | App manifests, undeclared means denied, and outside software through the broker |
 | [0055](0055-nw2-netd-leases.md) | NW2 ferrion-netd DHCPv4 lease daemon, read-only netstatus, root-only netctl, driver link state, and net-lease |
 | [0056](0056-aslr-exec-layout.md) | Per-process ASLR in the user-space exec path (`fexec_impl`), non-overlapping layout windows and `AT_REDOX_STACK_BASE` |
+| [0059](0059-native-capability-interface.md) | FerrionOS's own programs use a capability interface (handles, spawn, no signals); POSIX in relibc is the compatibility layer |
