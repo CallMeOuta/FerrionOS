@@ -518,6 +518,7 @@ impl Pal for Sys {
 
         // TODO: Find way to avoid lock.
         let _guard = CLONE_LOCK.write();
+        let tid_guard = crate::pthread::lock_for_fork();
 
         let r = redox_rt::proc::fork_impl(&redox_rt::proc::ForkArgs::Managed);
 
@@ -527,7 +528,10 @@ impl Pal for Sys {
         }
         if matches!(r, Ok(0)) {
             HOLDS_PROCESS_LOCKS.store(false, Ordering::Relaxed);
+            unsafe { crate::pthread::reset_after_fork(tid_guard) };
             poll::reset_after_fork();
+        } else {
+            drop(tid_guard);
         }
 
         Ok(r? as pid_t)

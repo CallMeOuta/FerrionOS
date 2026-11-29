@@ -36,6 +36,8 @@
 #define RACE_THREADS 8
 #define DETACHED_EXIT_ROUNDS 20
 #define DETACHED_EXIT_THREADS 100
+#define FORK_SIBLING_COUNT 2
+#define MAX_SIBLING_LOOPS 2000
 #define MAX_PTHREAD_BATCH 100
 #define BAD_FD_SENTINEL 999999UL
 
@@ -899,6 +901,239 @@ static int run_detached_exit(void)
     return 0;
 }
 
+static volatile sig_atomic_t g_fork_usr1_hits = 0;
+static atomic_int g_fork_sib_ready = 0;
+static atomic_int g_fork_sib_stop = 0;
+static atomic_int g_fork_sib_exited = 0;
+
+static void on_fork_sigusr1(int sig)
+{
+    (void)sig;
+    g_fork_usr1_hits++;
+}
+
+static void *fork_sibling_worker(void *arg)
+{
+    (void)arg;
+    int old_type = 0;
+    (void)pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, &old_type);
+    atomic_fetch_add_explicit(&g_fork_sib_ready, 1, memory_order_release);
+    for (int i = 0; i < MAX_SIBLING_LOOPS; i++) {
+        if (atomic_load_explicit(&g_fork_sib_stop, memory_order_acquire) != 0) {
+            break;
+        }
+        sleep_ns(5000000L);
+    }
+    atomic_fetch_add_explicit(&g_fork_sib_exited, 1, memory_order_release);
+    return (void *)(uintptr_t)0x1234;
+}
+
+static int run_fork_child_checks(const char *label)
+{
+    int ok = 1;
+    sig_atomic_t before_hits = g_fork_usr1_hits;
+
+    int pk_st = -1;
+    pid_t p1 = fork();
+    if (p1 == 0) {
+        g_fork_usr1_hits = 0;
+        int rc = pthread_kill(pthread_self(), SIGUSR1);
+        if (rc != 0) {
+            _exit(10 + (rc & 0x7f));
+        }
+        if (g_fork_usr1_hits != 1) {
+            _exit(2);
+        }
+        _exit(0);
+    } else if (p1 > 0) {
+        if (waitpid(p1, &pk_st, 0) != p1 || !WIFEXITED(pk_st) || WEXITSTATUS(pk_st) != 0) {
+            ok = 0;
+        }
+    } else {
+        ok = 0;
+    }
+
+    int raise_st = -1;
+    pid_t p2 = fork();
+    if (p2 == 0) {
+        g_fork_usr1_hits = 0;
+        int rc = raise(SIGUSR1);
+        if (rc != 0) {
+            _exit(3);
+        }
+        if (g_fork_usr1_hits != 1) {
+            _exit(4);
+        }
+        _exit(0);
+    } else if (p2 > 0) {
+        if (waitpid(p2, &raise_st, 0) != p2 || !WIFEXITED(raise_st) || WEXITSTATUS(raise_st) != 0) {
+            ok = 0;
+        }
+    } else {
+        ok = 0;
+    }
+
+    int abort_st = -1;
+    pid_t p3 = fork();
+    if (p3 == 0) {
+        abort();
+        _exit(99);
+    } else if (p3 > 0) {
+        if (waitpid(p3, &abort_st, 0) != p3 || !WIFSIGNALED(abort_st) || WTERMSIG(abort_st) != SIGABRT) {
+            ok = 0;
+        }
+    } else {
+        ok = 0;
+    }
+
+    int exit_st = -1;
+    pid_t p4 = fork();
+    if (p4 == 0) {
+        exit(0);
+    } else if (p4 > 0) {
+        if (waitpid(p4, &exit_st, 0) != p4 || !WIFEXITED(exit_st) || WEXITSTATUS(exit_st) != 0) {
+            ok = 0;
+        }
+    } else {
+        ok = 0;
+    }
+
+    int parent_delta = (int)(g_fork_usr1_hits - before_hits);
+    if (parent_delta != 0) {
+        ok = 0;
+    }
+    printf("thread-exit-handles-probe: fork-self-signal label=%s pk=0x%x raise=0x%x abort=0x%x exit=0x%x parent_usr1=%d ok=%d\n",
+        label, pk_st, raise_st, abort_st, exit_st, parent_delta, ok);
+    return ok;
+}
+
+typedef struct {
+    const char *label;
+    atomic_int done;
+    atomic_int ok;
+} nonmain_fork_ctx_t;
+
+static void *nonmain_fork_worker(void *arg)
+{
+    nonmain_fork_ctx_t *ctx = (nonmain_fork_ctx_t *)arg;
+    int res = run_fork_child_checks(ctx->label);
+    atomic_store_explicit(&ctx->ok, res, memory_order_relaxed);
+    atomic_store_explicit(&ctx->done, 1, memory_order_release);
+    return NULL;
+}
+
+static int run_fork_self_signal(void)
+{
+    struct sigaction sa;
+    struct sigaction old_sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_fork_sigusr1;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGUSR1, &sa, &old_sa) != 0) {
+        printf("thread-exit-handles-probe: FAIL fork-self-signal sigaction err=%d\n", errno);
+        return 0;
+    }
+    g_fork_usr1_hits = 0;
+
+    int ok = 1;
+    ok &= run_fork_child_checks("main-single");
+
+    atomic_store_explicit(&g_fork_sib_ready, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_fork_sib_stop, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_fork_sib_exited, 0, memory_order_relaxed);
+
+    pthread_t sibs[FORK_SIBLING_COUNT];
+    int sib_created = 0;
+    for (int i = 0; i < FORK_SIBLING_COUNT; i++) {
+        if (pthread_create(&sibs[i], NULL, fork_sibling_worker, NULL) != 0) {
+            ok = 0;
+            break;
+        }
+        sib_created++;
+    }
+    int sib_ready_ok = 0;
+    for (int p = 0; p < MAX_WAIT_POLLS; p++) {
+        if (atomic_load_explicit(&g_fork_sib_ready, memory_order_acquire) == sib_created) {
+            sib_ready_ok = 1;
+            break;
+        }
+        sleep_ns(POLL_STEP_NS);
+    }
+    if (!sib_ready_ok || sib_created != FORK_SIBLING_COUNT) {
+        ok = 0;
+    }
+
+    if (sib_ready_ok) {
+        ok &= run_fork_child_checks("main-multi");
+
+        nonmain_fork_ctx_t jctx;
+        jctx.label = "nonmain-joinable";
+        atomic_store_explicit(&jctx.done, 0, memory_order_relaxed);
+        atomic_store_explicit(&jctx.ok, 0, memory_order_relaxed);
+        pthread_t jtid;
+        if (pthread_create(&jtid, NULL, nonmain_fork_worker, &jctx) != 0) {
+            ok = 0;
+        } else {
+            (void)pthread_join(jtid, NULL);
+            ok &= atomic_load_explicit(&jctx.ok, memory_order_acquire);
+        }
+
+        nonmain_fork_ctx_t dctx;
+        dctx.label = "nonmain-detached";
+        atomic_store_explicit(&dctx.done, 0, memory_order_relaxed);
+        atomic_store_explicit(&dctx.ok, 0, memory_order_relaxed);
+        pthread_attr_t dattr;
+        if (pthread_attr_init(&dattr) == 0
+                && pthread_attr_setdetachstate(&dattr, PTHREAD_CREATE_DETACHED) == 0) {
+            pthread_t dtid;
+            if (pthread_create(&dtid, &dattr, nonmain_fork_worker, &dctx) != 0) {
+                ok = 0;
+            } else {
+                int d_done = 0;
+                for (int p = 0; p < MAX_WAIT_POLLS; p++) {
+                    if (atomic_load_explicit(&dctx.done, memory_order_acquire) != 0) {
+                        d_done = 1;
+                        break;
+                    }
+                    sleep_ns(POLL_STEP_NS);
+                }
+                if (!d_done) {
+                    ok = 0;
+                } else {
+                    ok &= atomic_load_explicit(&dctx.ok, memory_order_acquire);
+                }
+            }
+            (void)pthread_attr_destroy(&dattr);
+        } else {
+            ok = 0;
+        }
+    }
+
+    int exited_early = atomic_load_explicit(&g_fork_sib_exited, memory_order_acquire);
+    if (exited_early != 0) {
+        printf("thread-exit-handles-probe: fork-self-signal siblings exited early=%d\n", exited_early);
+        ok = 0;
+    }
+    atomic_store_explicit(&g_fork_sib_stop, 1, memory_order_release);
+    for (int i = 0; i < sib_created; i++) {
+        void *rv = NULL;
+        int jrc = pthread_join(sibs[i], &rv);
+        if (jrc != 0 || rv != (void *)(uintptr_t)0x1234) {
+            printf("thread-exit-handles-probe: fork-self-signal sibling %d jrc=%d rv=%p\n", i, jrc, rv);
+            ok = 0;
+        }
+    }
+    (void)sigaction(SIGUSR1, &old_sa, NULL);
+
+    if (ok) {
+        printf("thread-exit-handles-probe: pass fork-self-signal\n");
+    } else {
+        printf("thread-exit-handles-probe: FAIL fork-self-signal\n");
+    }
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 4 && strcmp(argv[1], "--hold-consume-multi") == 0) {
@@ -913,6 +1148,7 @@ int main(int argc, char **argv)
     all_ok &= run_pthread_detached();
     all_ok &= run_process_exit_race();
     all_ok &= run_detached_exit();
+    all_ok &= run_fork_self_signal();
 
     if (all_ok) {
         printf("thread-exit-handles-probe: PASS\n");

@@ -66,6 +66,36 @@ pub unsafe fn init() {
 //static NEXT_INDEX: AtomicU32 = AtomicU32::new(FIRST_THREAD_IDX + 1);
 //const FIRST_THREAD_IDX: usize = 1;
 
+pub(crate) struct ForkTidGuard<'a>(
+    crate::sync::MutexGuard<'a, BTreeMap<OsTid, ForceSendSync<*mut Tcb>>>,
+);
+
+pub(crate) fn lock_for_fork() -> ForkTidGuard<'static> {
+    ForkTidGuard(OS_TID_TO_PTHREAD.lock())
+}
+
+pub(crate) unsafe fn reset_after_fork(mut guard: ForkTidGuard<'static>) {
+    let old_map = core::mem::take(&mut *guard.0);
+    assert!(guard.0.is_empty());
+    drop(guard);
+
+    let current_tcb = unsafe { Tcb::current() }.expect("no TCB present after fork");
+    let current_tid = Sys::current_os_tid();
+    unsafe { current_tcb.pthread.os_tid.get().write(current_tid) };
+    assert_eq!(
+        unsafe { current_tcb.pthread.os_tid.get().read() },
+        current_tid
+    );
+
+    #[cfg(target_os = "redox")]
+    for tcb in old_map.into_values() {
+        if !core::ptr::eq(tcb.0, current_tcb) {
+            let thr_fd = unsafe { (&*tcb.0).os_specific.thr_fd.get().replace(None) };
+            drop(thr_fd);
+        }
+    }
+}
+
 pub unsafe fn terminate_from_main_thread() {
     for tcb in OS_TID_TO_PTHREAD.lock().values() {
         let _ = unsafe { cancel(&(*tcb.0).pthread) };
