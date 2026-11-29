@@ -4595,6 +4595,13 @@ def run_display_edid_override(args, out):
     return check(args, out, VM, root_shell, run_status, login, ROOT)
 
 
+def run_display_mode_policy(args, out):
+    """Tests R2 mode policy, outputs.kdl override + live reload + MAX_OUTPUTS bound, IPC mode/off/on, unknown-mode fallback, and 1 modeset per startup/hotplug-on."""
+    from display_mode_policy import run_display_mode_policy as check
+
+    return check(args, out, VM, root_shell, run_status, login, ROOT)
+
+
 def run_gpu_heads(args, out):
     """gpu-heads with head 1 given 1280x800 through its VNC client before boot."""
     from display_modes import run_gpu_heads as check
@@ -14487,6 +14494,7 @@ OWN_IMAGE["display-modes"] = run_display_modes
 OWN_IMAGE["display-heads"] = run_display_heads
 OWN_IMAGE["wm-display-heads"] = run_wm_display_heads
 OWN_IMAGE["display-edid-override"] = run_display_edid_override
+OWN_IMAGE["display-mode-policy"] = run_display_mode_policy
 OWN_IMAGE["gpu-heads"] = run_gpu_heads
 OWN_IMAGE["desktop-gpu"] = run_desktop_gpu
 OWN_IMAGE["mkfs-reuse"] = test_mkfs_reuse

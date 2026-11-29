@@ -1,0 +1,910 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FerrionOS contributors <contributors@ferrion.invalid>
+Date: Sat, 28 Nov 2026 02:00:40 -0800
+Subject: [PATCH] backend: Wire mode policy, outputs.kdl override and IPC
+ modeset (R2)
+
+---
+ niri-config/src/lib.rs |  34 ++-
+ src/backend/ferrion.rs | 596 +++++++++++++++++++++++++++++++++++++----
+ src/backend/mod.rs     |   4 +-
+ src/backend/select.rs  |   8 +-
+ 4 files changed, 581 insertions(+), 61 deletions(-)
+
+diff --git a/niri-config/src/lib.rs b/niri-config/src/lib.rs
+index b76240e4..ee47fcc6 100644
+--- a/niri-config/src/lib.rs
++++ b/niri-config/src/lib.rs
+@@ -1,4 +1,4 @@
+-// ferrion-wm: changed from niri's version on 2026-11-21 (F4). Changes are marked "ferrion-wm".
++// ferrion-wm: changed from niri's version on 2026-11-21 (F4) and 2026-11-25 (R2). Changes are marked "ferrion-wm".
+ //! niri config parsing.
+ //!
+ //! The config can be constructed from multiple files (includes). To support this, many types are
+@@ -66,6 +66,7 @@ pub use crate::window_rule::{
+ pub use crate::workspace::{Workspace, WorkspaceLayoutPart};
+ 
+ const RECURSION_LIMIT: u8 = 10;
++const MAX_OUTPUTS_PER_INCLUDE: usize = 8;
+ 
+ #[derive(Debug, Default, PartialEq)]
+ pub struct Config {
+@@ -131,6 +132,7 @@ struct IncludeErrors(Vec<knuffel::Error>);
+ // We don't *need* it because we have a recursion limit, but it makes for nicer error messages.
+ struct IncludeStack(HashSet<PathBuf>);
+ struct SawMruBinds(Rc<Cell<bool>>);
++struct OutputsIncludeLimit(Rc<Cell<usize>>);
+ 
+ // Rather than listing all fields and deriving knuffel::Decode, we implement
+ // knuffel::DecodeChildren by hand, since we need custom logic for every field anyway: we want to
+@@ -211,6 +213,19 @@ where
+ 
+                 // Multipart sections.
+                 "output" => {
++                    if let Some(limit) = ctx.get::<OutputsIncludeLimit>() {
++                        let seen_outputs = limit.0.get();
++                        if seen_outputs >= MAX_OUTPUTS_PER_INCLUDE {
++                            if seen_outputs == MAX_OUTPUTS_PER_INCLUDE {
++                                warn!(
++                                    "outputs.kdl has more than {MAX_OUTPUTS_PER_INCLUDE} output blocks; ignoring extra blocks"
++                                );
++                                limit.0.set(seen_outputs + 1);
++                            }
++                            continue;
++                        }
++                        limit.0.set(seen_outputs + 1);
++                    }
+                     let part = Output::decode_node(node, ctx)?;
+                     config.borrow_mut().outputs.0.push(part);
+                 }
+@@ -347,13 +362,19 @@ where
+                     // We use DecodeError::Missing throughout this block because it results in the
+                     // least confusing error messages while still allowing to provide a span.
+ 
+-                    let decoded_path = knuffel::traits::DecodeScalar::decode(path_val, ctx)?;
++                    let decoded_path: PathBuf = knuffel::traits::DecodeScalar::decode(path_val, ctx)?;
+ 
+                     // Expand ~ into the home dir
+-                    let path = match expand_home_path(decoded_path, node, ctx) {
++                    let path = match expand_home_path(decoded_path.clone(), node, ctx) {
+                         Ok(p) => p,
+                         Err(e) => {
+-                            ctx.emit_error(e);
++                            if optional && decoded_path.strip_prefix("~").is_ok() {
++                                warn!(
++                                    "optional include skipped (no home directory): {decoded_path:?}"
++                                );
++                            } else {
++                                ctx.emit_error(e);
++                            }
+                             continue;
+                         }
+                     };
+@@ -401,6 +422,8 @@ where
+                             let relative_path = path.strip_prefix(root_base).ok().unwrap_or(&path);
+                             let filename = relative_path.to_str().unwrap_or(filename);
+ 
++                            let limit_outputs =
++                                path.file_name().and_then(OsStr::to_str) == Some("outputs.kdl");
+                             let part = knuffel::parse_with_context::<
+                                 ConfigPart,
+                                 knuffel::span::Span,
+@@ -413,6 +436,9 @@ where
+                                 ctx.set(include_errors.clone());
+                                 ctx.set(IncludeStack(include_stack));
+                                 ctx.set(SawMruBinds(saw_mru_binds.clone()));
++                                if limit_outputs {
++                                    ctx.set(OutputsIncludeLimit(Rc::new(Cell::new(0))));
++                                }
+                                 ctx.set(config.clone());
+                             });
+ 
+diff --git a/src/backend/ferrion.rs b/src/backend/ferrion.rs
+index 1e2a1cc9..b936ee7b 100644
+--- a/src/backend/ferrion.rs
++++ b/src/backend/ferrion.rs
+@@ -1,27 +1,29 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+-// Added for FerrionOS on 2026-11-21, modified 2026-11-22, 2026-11-23, 2026-11-24 and 2026-11-25, to niri's backend interface.
+-// Input adapter follows FerrionOS's MIT ferrion-wm-backend; its notices are
+-// retained in ferrion-vendor/backend/LICENSE.
++// Added for FerrionOS on 2026-11-21, modified 2026-11-22, 2026-11-23, 2026-11-24, 2026-11-25 and
++// 2026-11-27, to niri's backend interface. Input adapter follows FerrionOS's MIT
++// ferrion-wm-backend; its notices are retained in ferrion-vendor/backend/LICENSE.
++use std::cell::RefCell;
+ use std::collections::{HashMap, VecDeque};
+ use std::ffi::{c_char, CStr};
+ use std::fs::{self, File, OpenOptions};
+-use std::io;
+-use std::mem;
+ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+ use std::os::unix::fs::OpenOptionsExt;
+ use std::ptr::NonNull;
++use std::rc::Rc;
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, Instant};
++use std::{io, mem};
+ 
+ use anyhow::Context as _;
+ use calloop::ping::make_ping;
+ use calloop::timer::{TimeoutAction, Timer};
+ use calloop::{LoopHandle, RegistrationToken};
+ use ferrion_wm_backend::{
+-    self as native, BackendEvent, DmabufFb, DmabufFbDesc, FlipCompletion, FrameScheduler, Input,
+-    OutputInfo, PresentMode, PresentPreference, MAX_DMABUF_FBS_PER_HEAD, MAX_IN_FLIGHT_FLIPS,
++    self as native, mode_policy, BackendEvent, DisabledOutputInfo, DmabufFb, DmabufFbDesc,
++    FlipCompletion, FrameScheduler, Input, ModeRequest, ModeResolution, OutputInfo, OutputMode,
++    PresentMode, PresentPreference, RequestedOutput, MAX_DMABUF_FBS_PER_HEAD, MAX_IN_FLIGHT_FLIPS,
+ };
+-use niri_config::OutputName;
++use niri_config::{Config, OutputName};
+ use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
+ use smithay::backend::allocator::{Format, Fourcc, Modifier};
+ use smithay::backend::egl::native::EGLSurfacelessDisplay;
+@@ -521,10 +523,139 @@ fn anyhow_is_flip_busy(err: &anyhow::Error) -> bool {
+         .is_some_and(is_flip_busy)
+ }
+ 
++struct DisabledHeadState {
++    id: u32,
++    ipc_id: OutputId,
++    name: OutputName,
++}
++
++fn modes_to_ipc(modes: &[OutputMode]) -> anyhow::Result<Vec<niri_ipc::Mode>> {
++    let mut out = Vec::with_capacity(modes.len());
++    for mode in modes {
++        out.push(niri_ipc::Mode {
++            width: mode.width.try_into()?,
++            height: mode.height.try_into()?,
++            refresh_rate: mode.refresh_mhz,
++            is_preferred: mode.is_preferred,
++        });
++    }
++    Ok(out)
++}
++
++fn preferred_smithay_mode(modes: &[OutputMode], preferred_idx: usize, fallback: Mode) -> Mode {
++    let Some(mode) = modes.get(preferred_idx) else {
++        return fallback;
++    };
++    let refresh = if mode.refresh_mhz > 0 {
++        mode.refresh_mhz.min(i32::MAX as u32) as i32
++    } else {
++        DEFAULT_REFRESH_MHZ
++    };
++    Mode {
++        size: (mode.width as i32, mode.height as i32).into(),
++        refresh,
++    }
++}
++
++fn output_name_for_connector(connector: &str) -> OutputName {
++    OutputName {
++        connector: connector.to_owned(),
++        make: Some("FerrionOS".into()),
++        model: Some("CPU display".into()),
++        serial: None,
++    }
++}
++
++fn mode_request_from_config(cfg: &niri_config::Output) -> Option<ModeRequest> {
++    let mode = cfg.mode?.mode;
++    let refresh_mhz = mode.refresh.and_then(|hz| {
++        if hz.is_finite() && hz > 0.0 {
++            let scaled = (hz * 1000.0).round();
++            if scaled > 0.0 && scaled <= f64::from(u32::MAX) {
++                Some(scaled as u32)
++            } else {
++                None
++            }
++        } else {
++            None
++        }
++    });
++    Some(ModeRequest {
++        width: u32::from(mode.width),
++        height: u32::from(mode.height),
++        refresh_mhz,
++    })
++}
++
++fn format_mode_request(req: ModeRequest) -> String {
++    match req.refresh_mhz {
++        Some(mhz) => format!(
++            "{}x{}@{:.3}",
++            req.width,
++            req.height,
++            f64::from(mhz) / 1000.0
++        ),
++        None => format!("{}x{}", req.width, req.height),
++    }
++}
++
++fn requested_outputs_from_config(
++    outputs: &niri_config::Outputs,
++) -> HashMap<String, RequestedOutput> {
++    let mut map: HashMap<String, RequestedOutput> = HashMap::new();
++    for output in &outputs.0 {
++        if map.keys().any(|key| key.eq_ignore_ascii_case(&output.name)) {
++            continue;
++        }
++        map.insert(
++            output.name.clone(),
++            RequestedOutput {
++                enabled: !output.off,
++                mode: mode_request_from_config(output),
++            },
++        );
++    }
++    map
++}
++
++fn config_for_connector<'a>(
++    config: &'a Config,
++    connector: &str,
++) -> Option<&'a niri_config::Output> {
++    let output_name = output_name_for_connector(connector);
++    config.outputs.find(&output_name)
++}
++
++fn log_fallback_if_needed(
++    warned: &mut HashMap<String, Option<ModeRequest>>,
++    name: &str,
++    req: Option<ModeRequest>,
++    res: ModeResolution,
++    chosen: OutputMode,
++) {
++    if res.fallback_from_request {
++        if warned.get(name).copied() != Some(req) {
++            if let Some(requested) = req {
++                warn!(
++                    "output {name}: requested mode {} is not listed; falling back to {}x{}@{:.3}",
++                    format_mode_request(requested),
++                    chosen.width,
++                    chosen.height,
++                    f64::from(chosen.refresh_mhz) / 1000.0
++                );
++            }
++            warned.insert(name.to_owned(), req);
++        }
++    } else {
++        warned.remove(name);
++    }
++}
++
+ fn build_head(
+     renderer: &mut GlesRenderer,
+     ipc_outputs: &Arc<Mutex<IpcOutputMap>>,
+     info: &OutputInfo,
++    reuse_ipc_id: Option<OutputId>,
+ ) -> anyhow::Result<HeadState> {
+     let mode = DisplayMode::from_output_info(info);
+     let expected_size: Size<i32, _> = (mode.width as i32, mode.height as i32).into();
+@@ -544,12 +675,9 @@ fn build_head(
+             serial_number: String::new(),
+         },
+     );
+-    output.user_data().insert_if_missing(|| OutputName {
+-        connector: info.name.clone(),
+-        make: Some("FerrionOS".into()),
+-        model: Some("CPU display".into()),
+-        serial: None,
+-    });
++    output
++        .user_data()
++        .insert_if_missing(|| output_name_for_connector(&info.name));
+     let output_mode = mode.output_mode();
+     output.change_current_state(
+         Some(output_mode),
+@@ -557,12 +685,14 @@ fn build_head(
+         None,
+         Some((info.x, info.y).into()),
+     );
+-    output.set_preferred(output_mode);
++    output.set_preferred(preferred_smithay_mode(
++        &info.modes,
++        info.preferred_mode,
++        output_mode,
++    ));
+     let damage = OutputDamageTracker::from_output(&output);
+-    let ipc_id = OutputId::next();
+-    let ipc_width: u16 = mode.width.try_into()?;
+-    let ipc_height: u16 = mode.height.try_into()?;
+-    let ipc_refresh = output_mode.refresh as u32;
++    let ipc_id = reuse_ipc_id.unwrap_or_else(OutputId::next);
++    let ipc_modes = modes_to_ipc(&info.modes)?;
+     let physical_size =
+         (info.mm_width > 0 && info.mm_height > 0).then_some((info.mm_width, info.mm_height));
+     let logical = logical_output(&output);
+@@ -574,14 +704,9 @@ fn build_head(
+             model: "CPU display".into(),
+             serial: None,
+             physical_size,
+-            modes: vec![niri_ipc::Mode {
+-                width: ipc_width,
+-                height: ipc_height,
+-                refresh_rate: ipc_refresh,
+-                is_preferred: true,
+-            }],
+-            current_mode: Some(0),
+-            is_custom_mode: true,
++            modes: ipc_modes,
++            current_mode: Some(info.current_mode),
++            is_custom_mode: false,
+             vrr_supported: false,
+             vrr_enabled: false,
+             logical: Some(logical),
+@@ -606,13 +731,49 @@ fn build_head(
+     })
+ }
+ 
++fn build_disabled_head(
++    ipc_outputs: &Arc<Mutex<IpcOutputMap>>,
++    info: &DisabledOutputInfo,
++    reuse_ipc_id: Option<OutputId>,
++) -> anyhow::Result<DisabledHeadState> {
++    let ipc_id = reuse_ipc_id.unwrap_or_else(OutputId::next);
++    let ipc_modes = modes_to_ipc(&info.modes)?;
++    let physical_size =
++        (info.mm_width > 0 && info.mm_height > 0).then_some((info.mm_width, info.mm_height));
++    ipc_outputs.lock().unwrap().insert(
++        ipc_id,
++        niri_ipc::Output {
++            name: info.name.clone(),
++            make: "FerrionOS".into(),
++            model: "CPU display".into(),
++            serial: None,
++            physical_size,
++            modes: ipc_modes,
++            current_mode: None,
++            is_custom_mode: false,
++            vrr_supported: false,
++            vrr_enabled: false,
++            logical: None,
++            max_bpc: None,
++        },
++    );
++    Ok(DisabledHeadState {
++        id: info.id,
++        ipc_id,
++        name: output_name_for_connector(&info.name),
++    })
++}
++
+ pub struct Ferrion {
++    config: Rc<RefCell<Config>>,
+     native: native::Backend,
+     renderer: GlesRenderer,
+     change_pending: bool,
+     display_generation: u64,
+     swapchain_generation: u64,
+     heads: Vec<HeadState>,
++    disabled_heads: Vec<DisabledHeadState>,
++    warned_fallbacks: HashMap<String, Option<ModeRequest>>,
+     gbm: Option<GbmDevice>,
+     ipc_outputs: Arc<Mutex<IpcOutputMap>>,
+     input_epoch: u64,
+@@ -620,12 +781,17 @@ pub struct Ferrion {
+ }
+ 
+ impl Ferrion {
+-    pub fn new(event_loop: LoopHandle<'static, State>) -> anyhow::Result<Self> {
++    pub fn new(
++        config: Rc<RefCell<Config>>,
++        event_loop: LoopHandle<'static, State>,
++    ) -> anyhow::Result<Self> {
+         let (ping, source) = make_ping()?;
+         let wakeup = ping.clone();
+-        let native = native::Backend::open_with_presenter(
++        let requested = requested_outputs_from_config(&config.borrow().outputs);
++        let native = native::Backend::open_with_config(
+             move || wakeup.ping(),
+             PresentPreference::PageFlip,
++            requested,
+         )?;
+         let input_epoch = get_monotonic_time().as_micros() as u64 - native.now_us();
+         let mut renderer = unsafe {
+@@ -637,22 +803,45 @@ impl Ferrion {
+         let gl_renderer = query_gl_renderer(&mut renderer);
+         let ipc_outputs = Arc::new(Mutex::new(HashMap::new()));
+         let output_infos = native.outputs().to_vec();
+-        assert!(!output_infos.is_empty());
++        let disabled_infos = native.disabled_outputs().to_vec();
+         let mut heads = Vec::with_capacity(output_infos.len());
+-        for info in &output_infos {
+-            heads.push(build_head(&mut renderer, &ipc_outputs, info)?);
++        let mut warned_fallbacks = HashMap::new();
++        {
++            let cfg = config.borrow();
++            for info in &output_infos {
++                let req = config_for_connector(&cfg, &info.name).and_then(mode_request_from_config);
++                if let Some(res) = mode_policy::resolve_mode(&info.modes, req) {
++                    log_fallback_if_needed(
++                        &mut warned_fallbacks,
++                        &info.name,
++                        req,
++                        res,
++                        info.modes[res.index],
++                    );
++                }
++                heads.push(build_head(&mut renderer, &ipc_outputs, info, None)?);
++            }
++        }
++        let mut disabled_heads = Vec::with_capacity(disabled_infos.len());
++        for info in &disabled_infos {
++            disabled_heads.push(build_disabled_head(&ipc_outputs, info, None)?);
+         }
+-        let primary_width = heads[0].mode.width;
+-        let primary_height = heads[0].mode.height;
++        let (primary_width, primary_height) = heads
++            .first()
++            .map(|head| (head.mode.width, head.mode.height))
++            .unwrap_or((0, 0));
+         let output_count = heads.len();
+         let display_generation = native.display_generation();
+         let mut backend = Self {
++            config,
+             native,
+             renderer,
+             change_pending: false,
+             display_generation,
+             swapchain_generation: 0,
+             heads,
++            disabled_heads,
++            warned_fallbacks,
+             gbm: None,
+             ipc_outputs,
+             input_epoch,
+@@ -892,6 +1081,257 @@ impl Ferrion {
+                 entry.logical = Some(logical_output(&head.output));
+             }
+         }
++        for head in &self.disabled_heads {
++            if let Some(entry) = ipc_outputs.get_mut(&head.ipc_id) {
++                entry.current_mode = None;
++                entry.logical = None;
++            }
++        }
++    }
++
++    pub fn disconnected_connector_name_by_name_match(&self, target: &str) -> Option<OutputName> {
++        self.disabled_heads
++            .iter()
++            .find(|head| head.name.matches(target))
++            .map(|head| head.name.clone())
++    }
++
++    fn apply_head_mode(
++        &mut self,
++        niri: &mut Niri,
++        head_idx: usize,
++        info: &OutputInfo,
++    ) -> anyhow::Result<()> {
++        let next_mode = DisplayMode::from_output_info(info);
++        let expected_size: Size<i32, _> = (next_mode.width as i32, next_mode.height as i32).into();
++        let texture: GlesTexture = self
++            .renderer
++            .create_buffer(Fourcc::Argb8888, expected_size)?;
++        assert_eq!(texture.size(), expected_size);
++        let ipc_modes = modes_to_ipc(&info.modes)?;
++        let head = &mut self.heads[head_idx];
++        if let Pacing::Armed(token) = mem::replace(&mut head.pacing, Pacing::Idle) {
++            niri.event_loop.remove(token);
++        }
++        head.consecutive_flip_busy = 0;
++        let output_mode = next_mode.output_mode();
++        head.output
++            .change_current_state(Some(output_mode), None, None, None);
++        head.output.set_preferred(preferred_smithay_mode(
++            &info.modes,
++            info.preferred_mode,
++            output_mode,
++        ));
++        head.damage = OutputDamageTracker::from_output(&head.output);
++        head.texture = texture;
++        head.swapchain = None;
++        head.buffer_valid = false;
++        head.cursor = CursorPlane::Unknown;
++        head.scheduler = FrameScheduler::new(next_mode.scheduler_period(), FRAME_MARGIN);
++        head.mode = next_mode;
++        {
++            let mut ipc_outputs = self.ipc_outputs.lock().unwrap();
++            if let Some(entry) = ipc_outputs.get_mut(&head.ipc_id) {
++                entry.modes = ipc_modes;
++                entry.current_mode = Some(info.current_mode);
++                entry.is_custom_mode = false;
++            }
++        }
++        if let Some(output_state) = niri.output_state.get_mut(&head.output) {
++            let vrr = output_state.frame_clock.vrr();
++            output_state.frame_clock = FrameClock::new(next_mode.refresh_interval, vrr);
++        }
++        niri.output_resized(&head.output);
++        Ok(())
++    }
++
++    pub fn on_output_config_changed(&mut self, niri: &mut Niri) {
++        let requested = requested_outputs_from_config(&self.config.borrow().outputs);
++        self.native.set_requested_outputs(requested);
++        if self.change_pending {
++            return;
++        }
++
++        let (active_plans, disabled_plans) = {
++            let cfg = self.config.borrow();
++            let active_plans: Vec<(u32, String, bool, Option<ModeRequest>)> = self
++                .heads
++                .iter()
++                .map(|head| {
++                    let name = head.output.name();
++                    let entry = config_for_connector(&cfg, &name);
++                    let want_off = entry.is_some_and(|c| c.off);
++                    let want_mode = entry.and_then(mode_request_from_config);
++                    (head.id, name, want_off, want_mode)
++                })
++                .collect();
++            let disabled_plans: Vec<(u32, String, bool, Option<ModeRequest>)> = self
++                .disabled_heads
++                .iter()
++                .map(|head| {
++                    let name = head.name.connector.clone();
++                    let entry = config_for_connector(&cfg, &name);
++                    let want_on = !entry.is_some_and(|c| c.off);
++                    let want_mode = entry.and_then(mode_request_from_config);
++                    (head.id, name, want_on, want_mode)
++                })
++                .collect();
++            (active_plans, disabled_plans)
++        };
++
++        let mut changed = false;
++
++        for (id, name, want_off, _) in &active_plans {
++            if !want_off {
++                continue;
++            }
++            if let Err(err) = self.native.set_output_enabled(*id, false) {
++                warn!("failed to disable output {name}: {err}");
++                if !self.native.flip_in_flight_for(*id) {
++                    if let Some(head) = self.heads.iter_mut().find(|head| head.id == *id) {
++                        if matches!(head.pacing, Pacing::FlipPending(_)) {
++                            if let Pacing::FlipPending(pending) =
++                                mem::replace(&mut head.pacing, Pacing::Idle)
++                            {
++                                if let Some((swapchain_gen, slot_idx)) = pending.swapchain_slot {
++                                    if let Some(swapchain) = head.swapchain.as_mut() {
++                                        if swapchain.generation == swapchain_gen {
++                                            swapchain.on_flip_complete(slot_idx);
++                                        }
++                                    }
++                                }
++                            }
++                            niri.queue_redraw(&head.output);
++                        }
++                    }
++                }
++                continue;
++            }
++            if let Some(pos) = self.heads.iter().position(|head| head.id == *id) {
++                let mut head = self.heads.remove(pos);
++                if let Pacing::Armed(token) = mem::replace(&mut head.pacing, Pacing::Idle) {
++                    niri.event_loop.remove(token);
++                }
++                niri.remove_output(&head.output);
++                if let Some(entry) = self.ipc_outputs.lock().unwrap().get_mut(&head.ipc_id) {
++                    entry.current_mode = None;
++                    entry.logical = None;
++                }
++                self.disabled_heads.push(DisabledHeadState {
++                    id: head.id,
++                    ipc_id: head.ipc_id,
++                    name: output_name_for_connector(&name),
++                });
++                changed = true;
++            }
++        }
++
++        for (id, name, want_on, want_mode) in &disabled_plans {
++            if !want_on {
++                continue;
++            }
++            match self.native.set_output_enabled(*id, true) {
++                Ok(Some(info)) => {
++                    let reuse_ipc = self
++                        .disabled_heads
++                        .iter()
++                        .position(|head| head.id == *id)
++                        .map(|pos| self.disabled_heads.remove(pos).ipc_id);
++                    if let Some(res) = mode_policy::resolve_mode(&info.modes, *want_mode) {
++                        log_fallback_if_needed(
++                            &mut self.warned_fallbacks,
++                            &info.name,
++                            *want_mode,
++                            res,
++                            info.modes[res.index],
++                        );
++                    }
++                    match build_head(&mut self.renderer, &self.ipc_outputs, &info, reuse_ipc) {
++                        Ok(head) => {
++                            niri.add_output(head.output.clone(), head.mode.refresh_interval, false);
++                            self.heads.push(head);
++                            changed = true;
++                        }
++                        Err(err) => {
++                            warn!("failed to initialize enabled output {name}: {err:#}");
++                        }
++                    }
++                }
++                Ok(None) => {}
++                Err(err) => {
++                    warn!("failed to enable output {name}: {err}");
++                }
++            }
++        }
++
++        for (id, name, want_off, want_mode) in active_plans {
++            if want_off {
++                continue;
++            }
++            let Some(head_idx) = self.heads.iter().position(|head| head.id == id) else {
++                continue;
++            };
++            let Some(info) = self
++                .native
++                .outputs()
++                .iter()
++                .find(|info| info.id == id)
++                .cloned()
++            else {
++                continue;
++            };
++            let Some(res) = mode_policy::resolve_mode(&info.modes, want_mode) else {
++                continue;
++            };
++            log_fallback_if_needed(
++                &mut self.warned_fallbacks,
++                &name,
++                want_mode,
++                res,
++                info.modes[res.index],
++            );
++            if res.index == info.current_mode {
++                continue;
++            }
++            match self.native.set_output_mode(id, res.index) {
++                Ok(updated) => {
++                    if let Err(err) = self.apply_head_mode(niri, head_idx, &updated) {
++                        warn!("failed to update renderer for output {name}: {err:#}");
++                    } else {
++                        changed = true;
++                    }
++                }
++                Err(err) => {
++                    warn!("failed to switch mode on output {name}: {err}");
++                    if !self.native.flip_in_flight_for(id)
++                        && matches!(self.heads[head_idx].pacing, Pacing::FlipPending(_))
++                    {
++                        let head = &mut self.heads[head_idx];
++                        if let Pacing::FlipPending(pending) =
++                            mem::replace(&mut head.pacing, Pacing::Idle)
++                        {
++                            if let Some((swapchain_gen, slot_idx)) = pending.swapchain_slot {
++                                if let Some(swapchain) = head.swapchain.as_mut() {
++                                    if swapchain.generation == swapchain_gen {
++                                        swapchain.on_flip_complete(slot_idx);
++                                    }
++                                }
++                            }
++                        }
++                        niri.queue_redraw(&head.output);
++                    }
++                }
++            }
++        }
++
++        if changed {
++            if self.gbm.is_some() {
++                self.try_enable_swapchains();
++            }
++            self.sync_ipc_logical();
++            niri.ipc_outputs_changed = true;
++            niri.queue_redraw_all();
++        }
+     }
+ 
+     fn head_index(&self, output: &Output) -> Option<usize> {
+@@ -949,10 +1389,17 @@ impl Ferrion {
+         let reset_all = generation != self.display_generation;
+         self.display_generation = generation;
+         let new_infos = self.native.outputs().to_vec();
++        let new_disabled_infos = self.native.disabled_outputs().to_vec();
+         let mut old_by_id: HashMap<u32, HeadState> =
+             self.heads.drain(..).map(|head| (head.id, head)).collect();
++        let mut old_disabled_by_id: HashMap<u32, DisabledHeadState> = self
++            .disabled_heads
++            .drain(..)
++            .map(|head| (head.id, head))
++            .collect();
+ 
+         let new_ids: Vec<u32> = new_infos.iter().map(|info| info.id).collect();
++        let new_disabled_ids: Vec<u32> = new_disabled_infos.iter().map(|info| info.id).collect();
+         let removed_ids: Vec<u32> = old_by_id
+             .keys()
+             .copied()
+@@ -963,17 +1410,60 @@ impl Ferrion {
+                 if let Pacing::Armed(token) = mem::replace(&mut head.pacing, Pacing::Idle) {
+                     niri.event_loop.remove(token);
+                 }
+-                self.ipc_outputs.lock().unwrap().remove(&head.ipc_id);
++                if new_disabled_ids.contains(&removed_id) {
++                    old_disabled_by_id.insert(
++                        removed_id,
++                        DisabledHeadState {
++                            id: head.id,
++                            ipc_id: head.ipc_id,
++                            name: output_name_for_connector(&head.output.name()),
++                        },
++                    );
++                } else {
++                    self.ipc_outputs.lock().unwrap().remove(&head.ipc_id);
++                }
+                 niri.remove_output(&head.output);
+             }
+         }
++        let removed_disabled: Vec<u32> = old_disabled_by_id
++            .keys()
++            .copied()
++            .filter(|id| !new_disabled_ids.contains(id) && !new_ids.contains(id))
++            .collect();
++        for removed_id in removed_disabled {
++            if let Some(head) = old_disabled_by_id.remove(&removed_id) {
++                self.ipc_outputs.lock().unwrap().remove(&head.ipc_id);
++            }
++        }
+ 
+         let mut next_heads = Vec::with_capacity(new_infos.len());
+         for info in &new_infos {
++            let req = {
++                let cfg = self.config.borrow();
++                config_for_connector(&cfg, &info.name).and_then(mode_request_from_config)
++            };
++            if let Some(res) = mode_policy::resolve_mode(&info.modes, req) {
++                log_fallback_if_needed(
++                    &mut self.warned_fallbacks,
++                    &info.name,
++                    req,
++                    res,
++                    info.modes[res.index],
++                );
++            }
+             if let Some(mut head) = old_by_id.remove(&info.id) {
+                 let next_mode = DisplayMode::from_output_info(info);
+                 head.crtc = info.crtc;
++                let ipc_modes = modes_to_ipc(&info.modes)?;
+                 if head.mode == next_mode && head.output.name() == info.name {
++                    {
++                        let mut ipc_outputs = self.ipc_outputs.lock().unwrap();
++                        if let Some(entry) = ipc_outputs.get_mut(&head.ipc_id) {
++                            entry.modes = ipc_modes;
++                            entry.current_mode = Some(info.current_mode);
++                            entry.is_custom_mode = false;
++                        }
++                    }
+                     if reset_all {
+                         if let Pacing::Armed(token) = mem::replace(&mut head.pacing, Pacing::Idle) {
+                             niri.event_loop.remove(token);
+@@ -997,32 +1487,25 @@ impl Ferrion {
+                     .create_buffer(Fourcc::Argb8888, expected_size)?;
+                 assert_eq!(texture.size(), expected_size);
+                 let output_mode = next_mode.output_mode();
+-                head.output.change_current_state(
+-                    Some(output_mode),
+-                    Some(Transform::Normal),
+-                    None,
+-                    None,
+-                );
+-                head.output.set_preferred(output_mode);
++                head.output
++                    .change_current_state(Some(output_mode), None, None, None);
++                head.output.set_preferred(preferred_smithay_mode(
++                    &info.modes,
++                    info.preferred_mode,
++                    output_mode,
++                ));
+                 head.damage = OutputDamageTracker::from_output(&head.output);
+                 head.texture = texture;
+                 head.buffer_valid = false;
+                 head.cursor = CursorPlane::Unknown;
+                 head.scheduler = FrameScheduler::new(next_mode.scheduler_period(), FRAME_MARGIN);
+                 head.mode = next_mode;
+-                let ipc_width: u16 = next_mode.width.try_into()?;
+-                let ipc_height: u16 = next_mode.height.try_into()?;
+-                let ipc_refresh = output_mode.refresh as u32;
+                 {
+                     let mut ipc_outputs = self.ipc_outputs.lock().unwrap();
+                     if let Some(entry) = ipc_outputs.get_mut(&head.ipc_id) {
+-                        entry.modes[0] = niri_ipc::Mode {
+-                            width: ipc_width,
+-                            height: ipc_height,
+-                            refresh_rate: ipc_refresh,
+-                            is_preferred: true,
+-                        };
+-                        entry.current_mode = Some(0);
++                        entry.modes = ipc_modes;
++                        entry.current_mode = Some(info.current_mode);
++                        entry.is_custom_mode = false;
+                     }
+                 }
+                 if let Some(output_state) = niri.output_state.get_mut(&head.output) {
+@@ -1032,12 +1515,19 @@ impl Ferrion {
+                 niri.output_resized(&head.output);
+                 next_heads.push(head);
+             } else {
+-                let head = build_head(&mut self.renderer, &self.ipc_outputs, info)?;
++                let reuse_ipc = old_disabled_by_id.remove(&info.id).map(|h| h.ipc_id);
++                let head = build_head(&mut self.renderer, &self.ipc_outputs, info, reuse_ipc)?;
+                 niri.add_output(head.output.clone(), head.mode.refresh_interval, false);
+                 next_heads.push(head);
+             }
+         }
++        let mut next_disabled = Vec::with_capacity(new_disabled_infos.len());
++        for info in &new_disabled_infos {
++            let reuse_ipc = old_disabled_by_id.remove(&info.id).map(|h| h.ipc_id);
++            next_disabled.push(build_disabled_head(&self.ipc_outputs, info, reuse_ipc)?);
++        }
+         self.heads = next_heads;
++        self.disabled_heads = next_disabled;
+         self.change_pending = false;
+         self.try_enable_swapchains();
+         self.sync_ipc_logical();
+diff --git a/src/backend/mod.rs b/src/backend/mod.rs
+index b4339e66..5ddc9e91 100644
+--- a/src/backend/mod.rs
++++ b/src/backend/mod.rs
+@@ -1,4 +1,4 @@
+-// Modified for FerrionOS on 2026-11-21; GPL-3.0-or-later (niri).
++// Modified for FerrionOS on 2026-11-21 and 2026-11-25; GPL-3.0-or-later (niri).
+ use std::collections::HashMap;
+ use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+@@ -294,7 +294,7 @@ impl Backend {
+             #[cfg(feature = "winit")]
+             Backend::Winit(_) => (),
+             #[cfg(feature = "ferrion")]
+-            Backend::Ferrion(_) => (),
++            Backend::Ferrion(ferrion) => ferrion.on_output_config_changed(niri),
+             Backend::Headless(_) => (),
+         }
+     }
+diff --git a/src/backend/select.rs b/src/backend/select.rs
+index 065071f3..4dc59e06 100644
+--- a/src/backend/select.rs
++++ b/src/backend/select.rs
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+-// Added for FerrionOS on 2026-11-21, alongside niri's backend dispatch.
++// Added for FerrionOS on 2026-11-21, modified 2026-11-25, alongside niri's backend dispatch.
+ use std::cell::RefCell;
+ use std::rc::Rc;
+ 
+@@ -20,7 +20,7 @@ impl Backend {
+             return Ok(Self::Headless(Headless::new()));
+         }
+         #[cfg(feature = "ferrion")]
+-        return Ok(Self::Ferrion(super::Ferrion::new(event_loop)?));
++        return Ok(Self::Ferrion(super::Ferrion::new(config, event_loop)?));
+         #[cfg(feature = "winit")]
+         if ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"]
+             .iter()
+@@ -61,6 +61,10 @@ impl Backend {
+     }
+ 
+     pub fn disconnected_connector_name(&mut self, name: &str) -> Option<OutputName> {
++        #[cfg(feature = "ferrion")]
++        if let Self::Ferrion(backend) = self {
++            return backend.disconnected_connector_name_by_name_match(name);
++        }
+         #[cfg(feature = "tty")]
+         if let Some(tty) = self.tty_checked() {
+             return tty.disconnected_connector_name_by_name_match(name);
