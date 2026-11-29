@@ -14258,6 +14258,53 @@ def run_rune_chooser_check(args, out):
 
 
 OWN_IMAGE["rune-chooser"] = run_rune_chooser_check
+
+
+def run_rune_files_check(args, out):
+    """RU12b check: FerrionOS freedesktop app_icon_rgba (PNG+SVG exact blake3 + bounds), rune-files listing/sort/tie-break/symlink/filter/breadcrumbs/history, and live QMP drag-out to rune-dnd-demo under user-owned ferrion-wm (use --config wm-session-rune)."""
+    import rune_files
+    with tempfile.TemporaryDirectory(prefix="ferrion-rune-files-qmp-") as directory:
+        path = Path(directory) / "qmp.sock"
+        vm = None
+        try:
+            vm = VM(args, out, qemu_flags=f"-qmp unix:{path},server=on,wait=off")
+            with socket.socket(socket.AF_UNIX) as connection:
+                connection.settimeout(args.timeout)
+                connection.connect(str(path))
+                with connection.makefile("rwb") as stream:
+                    greeting = json.loads(stream.readline())
+                    if "QMP" not in greeting:
+                        raise RuntimeError("QEMU sent no QMP greeting")
+
+                    def qmp(command, arguments=None):
+                        stream.write(json.dumps({"execute": command, "arguments": arguments or {}}).encode() + b"\n")
+                        stream.flush()
+                        while True:
+                            reply = json.loads(stream.readline())
+                            if "error" in reply:
+                                raise RuntimeError(f"QMP {command}: {reply['error']}")
+                            if "return" in reply:
+                                return reply["return"]
+
+                    qmp("qmp_capabilities")
+                    return rune_files.run_rune_files(
+                        vm,
+                        args,
+                        {
+                            "Blocked": Blocked,
+                            "root_shell": root_shell,
+                            "run_status": run_status,
+                            "sendkeys": sendkeys,
+                            "settle": settle,
+                            "qmp": qmp,
+                        },
+                    )
+        finally:
+            if vm is not None:
+                vm.close()
+
+
+OWN_IMAGE["rune-files"] = run_rune_files_check
 def test_gtk4_window(args, out):
     """Checks GTK 4 + libadwaita Wayland window (CPU Cairo), key input, AdwAboutDialog, and libappstream under ferrion-run --no-network (use --config wm-session)."""
     import gtk4_window
