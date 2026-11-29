@@ -19,8 +19,8 @@ use crate::{
 use super::{CallerCtx, KernelScheme, OpenResult, StrOrBytes};
 
 const SCHEME_ROOT_ID: usize = usize::MAX;
-const MAX_EVENT_QUEUES_PER_PROCESS: usize = 256;
-const MAX_EVENT_QUEUES_TOTAL: usize = 8192;
+const MAX_EVENT_QUEUES_PER_PROCESS: usize = 4096;
+const MAX_EVENT_QUEUES_TOTAL: usize = 65_536;
 
 fn acquire_event_queue_slot() -> Result<EventQueueSlot> {
     let Ok(addrsp) = AddrSpace::current() else {
