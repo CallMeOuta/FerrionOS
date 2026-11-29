@@ -194,6 +194,12 @@ impl EventQueue {
                     return Err(err);
                 }
             };
+            if event.flags.is_empty() || prev.is_some() {
+                self.queue.retain(
+                    |queued| queued.id == syscall::EVENT_TIMEOUT_ID || queued.id != event.id,
+                    token,
+                );
+            }
             if !event.flags.is_empty() {
                 let always_deliver = EventFlags::EVENT_HUP | EventFlags::EVENT_ERR;
                 let common_flags = flags & (event.flags | always_deliver);

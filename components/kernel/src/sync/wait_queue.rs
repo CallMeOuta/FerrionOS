@@ -31,6 +31,9 @@ impl<T> WaitQueue<T> {
         inner.clear();
         count
     }
+    pub fn retain(&self, f: impl FnMut(&T) -> bool, token: &mut CleanLockToken) {
+        self.inner.lock(token.token()).retain(f);
+    }
     pub fn receive_into_user(
         &self,
         buf: UserSliceWo,
