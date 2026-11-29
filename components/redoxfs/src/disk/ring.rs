@@ -103,6 +103,7 @@ impl<'a> RingOps<'a> for DiskRingOps<'a> {
     }
 
     fn notify_if_waiting(&mut self) {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         if self.sq.inner.header.is_wait_head() {
             self.pipe.notify_on_tail();
         }
