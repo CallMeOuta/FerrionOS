@@ -26,6 +26,11 @@
 #define BLOB_BYTES 65536U
 #define PAGE_BYTES 4096U
 #define MAX_IPC_FDS 4U
+#define VK_IMG_W 64U
+#define VK_IMG_H 64U
+#define VK_IMG_PIXELS (VK_IMG_W * VK_IMG_H)
+#define VK_IMG_BYTES (VK_IMG_PIXELS * 4U)
+#define VK_IMG_MAGIC_BASE 0xCAFE0001U
 
 #define DRM_IOC(dir, nr, size) \
     ((unsigned long)(((unsigned long)(dir) << 30) | ((unsigned long)(size) << 16) | (0x64UL << 8) | (nr)))
@@ -328,7 +333,11 @@ struct vk_alloc {
     VkInstance inst;
     VkPhysicalDevice pdev;
     VkDevice dev;
+    uint32_t qfam;
+    VkQueue queue;
+    VkCommandPool cmd_pool;
     PFN_vkGetMemoryFdKHR get_fd;
+    PFN_vkGetMemoryFdPropertiesKHR get_fd_props;
 };
 
 struct vk_buf_blob {
@@ -337,6 +346,28 @@ struct vk_buf_blob {
     int fd;
     uint32_t size;
 };
+
+struct vk_img_blob {
+    VkImage img;
+    VkDeviceMemory mem;
+    int fd;
+    uint64_t alloc_size;
+};
+
+struct vk_img_msg {
+    uint64_t alloc_size;
+};
+
+static void vk_alloc_cleanup(struct vk_alloc *vk)
+{
+    if (vk->dev != VK_NULL_HANDLE) {
+        if (vk->cmd_pool != VK_NULL_HANDLE)
+            vkDestroyCommandPool(vk->dev, vk->cmd_pool, NULL);
+        vkDestroyDevice(vk->dev, NULL);
+    }
+    if (vk->inst != VK_NULL_HANDLE)
+        vkDestroyInstance(vk->inst, NULL);
+}
 
 static int vk_alloc_init(struct vk_alloc *vk)
 {
@@ -403,6 +434,7 @@ static int vk_alloc_init(struct vk_alloc *vk)
     }
     if (qfam == UINT32_MAX)
         return -1;
+    vk->qfam = qfam;
 
     const char *en[2] = {
         VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
@@ -424,8 +456,446 @@ static int vk_alloc_init(struct vk_alloc *vk)
     };
     if (vkCreateDevice(vk->pdev, &dci, NULL, &vk->dev) != VK_SUCCESS)
         return -1;
+    vkGetDeviceQueue(vk->dev, qfam, 0, &vk->queue);
+    VkCommandPoolCreateInfo cpci = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = qfam,
+    };
+    if (vkCreateCommandPool(vk->dev, &cpci, NULL, &vk->cmd_pool) != VK_SUCCESS)
+        return -1;
     vk->get_fd = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(vk->dev, "vkGetMemoryFdKHR");
-    return vk->get_fd ? 0 : -1;
+    vk->get_fd_props = (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(
+        vk->dev, "vkGetMemoryFdPropertiesKHR");
+    return (vk->get_fd && vk->get_fd_props) ? 0 : -1;
+}
+
+static uint32_t vk_pick_mem_type(VkPhysicalDevice pdev, uint32_t type_bits, VkMemoryPropertyFlags want)
+{
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(pdev, &mp);
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+        if ((type_bits & (1U << i)) && ((mp.memoryTypes[i].propertyFlags & want) == want))
+            return i;
+    }
+    return UINT32_MAX;
+}
+
+static int vk_create_host_buf(struct vk_alloc *vk, uint32_t bytes, VkBufferUsageFlags usage,
+                              VkBuffer *out_buf, VkDeviceMemory *out_mem)
+{
+    *out_buf = VK_NULL_HANDLE;
+    *out_mem = VK_NULL_HANDLE;
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = bytes,
+        .usage = usage,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    if (vkCreateBuffer(vk->dev, &bci, NULL, out_buf) != VK_SUCCESS)
+        return -1;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(vk->dev, *out_buf, &req);
+    uint32_t mtype = vk_pick_mem_type(
+        vk->pdev, req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mtype == UINT32_MAX) {
+        vkDestroyBuffer(vk->dev, *out_buf, NULL);
+        *out_buf = VK_NULL_HANDLE;
+        return -1;
+    }
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size,
+        .memoryTypeIndex = mtype,
+    };
+    if (vkAllocateMemory(vk->dev, &mai, NULL, out_mem) != VK_SUCCESS) {
+        vkDestroyBuffer(vk->dev, *out_buf, NULL);
+        *out_buf = VK_NULL_HANDLE;
+        return -1;
+    }
+    if (vkBindBufferMemory(vk->dev, *out_buf, *out_mem, 0) != VK_SUCCESS) {
+        vkFreeMemory(vk->dev, *out_mem, NULL);
+        vkDestroyBuffer(vk->dev, *out_buf, NULL);
+        *out_buf = VK_NULL_HANDLE;
+        *out_mem = VK_NULL_HANDLE;
+        return -1;
+    }
+    return 0;
+}
+
+static int vk_create_shareable_image(struct vk_alloc *vk, struct vk_img_blob *out)
+{
+    memset(out, 0, sizeof *out);
+    out->fd = -1;
+    VkExternalMemoryImageCreateInfo emici = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    };
+    VkImageCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext = &emici,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = {VK_IMG_W, VK_IMG_H, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_LINEAR,
+        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    if (vkCreateImage(vk->dev, &ici, NULL, &out->img) != VK_SUCCESS)
+        return -1;
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(vk->dev, out->img, &req);
+    uint32_t mtype = vk_pick_mem_type(
+        vk->pdev, req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mtype == UINT32_MAX)
+        mtype = vk_pick_mem_type(vk->pdev, req.memoryTypeBits, 0);
+    if (mtype == UINT32_MAX)
+        return -1;
+    VkMemoryDedicatedAllocateInfo ded = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .image = out->img,
+    };
+    VkExportMemoryAllocateInfo exp_ai = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+        .pNext = &ded,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    };
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &exp_ai,
+        .allocationSize = req.size,
+        .memoryTypeIndex = mtype,
+    };
+    if (vkAllocateMemory(vk->dev, &mai, NULL, &out->mem) != VK_SUCCESS)
+        return -1;
+    if (vkBindImageMemory(vk->dev, out->img, out->mem, 0) != VK_SUCCESS)
+        return -1;
+
+    VkBuffer stage_buf = VK_NULL_HANDLE;
+    VkDeviceMemory stage_mem = VK_NULL_HANDLE;
+    if (vk_create_host_buf(vk, VK_IMG_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &stage_buf,
+                           &stage_mem) != 0)
+        return -1;
+    void *mapped = NULL;
+    if (vkMapMemory(vk->dev, stage_mem, 0, VK_IMG_BYTES, 0, &mapped) != VK_SUCCESS || !mapped) {
+        vkFreeMemory(vk->dev, stage_mem, NULL);
+        vkDestroyBuffer(vk->dev, stage_buf, NULL);
+        return -1;
+    }
+    uint32_t *pix = (uint32_t *)mapped;
+    for (uint32_t i = 0; i < VK_IMG_PIXELS; i++)
+        pix[i] = VK_IMG_MAGIC_BASE + i;
+    vkUnmapMemory(vk->dev, stage_mem);
+
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = vk->cmd_pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(vk->dev, &cbai, &cmd) != VK_SUCCESS) {
+        vkFreeMemory(vk->dev, stage_mem, NULL);
+        vkDestroyBuffer(vk->dev, stage_buf, NULL);
+        return -1;
+    }
+    VkCommandBufferBeginInfo cbbi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    int rc = -1;
+    if (vkBeginCommandBuffer(cmd, &cbbi) == VK_SUCCESS) {
+        VkImageMemoryBarrier to_dst = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = 0,
+            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = out->img,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        };
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 0, NULL, 1, &to_dst);
+        VkBufferImageCopy region = {
+            .bufferOffset = 0,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {VK_IMG_W, VK_IMG_H, 1},
+        };
+        vkCmdCopyBufferToImage(cmd, stage_buf, out->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                               &region);
+        VkImageMemoryBarrier to_gen = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = out->img,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        };
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &to_gen);
+        if (vkEndCommandBuffer(cmd) == VK_SUCCESS) {
+            VkSubmitInfo si = {
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                .commandBufferCount = 1,
+                .pCommandBuffers = &cmd,
+            };
+            if (vkQueueSubmit(vk->queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS &&
+                vkQueueWaitIdle(vk->queue) == VK_SUCCESS) {
+                rc = 0;
+            }
+        }
+    }
+    vkFreeCommandBuffers(vk->dev, vk->cmd_pool, 1, &cmd);
+    vkFreeMemory(vk->dev, stage_mem, NULL);
+    vkDestroyBuffer(vk->dev, stage_buf, NULL);
+    if (rc != 0)
+        return -1;
+
+    VkMemoryGetFdInfoKHR gfi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+        .memory = out->mem,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    };
+    if (vk->get_fd(vk->dev, &gfi, &out->fd) != VK_SUCCESS || out->fd < 0)
+        return -1;
+    out->alloc_size = req.size;
+    return 0;
+}
+
+static int run_vk_consumer(int img_fd, uint64_t alloc_size)
+{
+    struct vk_alloc vk;
+    if (vk_alloc_init(&vk) != 0)
+        return 2;
+    int status = 0;
+    for (int round = 0; round < 2; round++) {
+        int dup_fd = dup(img_fd);
+        if (dup_fd < 0) {
+            status = 10 + round;
+            break;
+        }
+        VkExternalMemoryImageCreateInfo emici = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+        };
+        VkImageCreateInfo ici = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = &emici,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = {VK_IMG_W, VK_IMG_H, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_LINEAR,
+            .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        VkImage img = VK_NULL_HANDLE;
+        if (vkCreateImage(vk.dev, &ici, NULL, &img) != VK_SUCCESS) {
+            close(dup_fd);
+            status = 20 + round;
+            break;
+        }
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(vk.dev, img, &req);
+        VkMemoryFdPropertiesKHR fdp = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+        };
+        if (vk.get_fd_props(vk.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dup_fd, &fdp) !=
+            VK_SUCCESS) {
+            vkDestroyImage(vk.dev, img, NULL);
+            close(dup_fd);
+            status = 30 + round;
+            break;
+        }
+        uint32_t mtype = vk_pick_mem_type(vk.pdev, req.memoryTypeBits & fdp.memoryTypeBits, 0);
+        if (mtype == UINT32_MAX) {
+            vkDestroyImage(vk.dev, img, NULL);
+            close(dup_fd);
+            status = 40 + round;
+            break;
+        }
+        VkMemoryDedicatedAllocateInfo ded = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            .image = img,
+        };
+        VkImportMemoryFdInfoKHR imp = {
+            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+            .pNext = &ded,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+            .fd = dup_fd,
+        };
+        VkMemoryAllocateInfo mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &imp,
+            .allocationSize = alloc_size > req.size ? alloc_size : req.size,
+            .memoryTypeIndex = mtype,
+        };
+        VkDeviceMemory imp_mem = VK_NULL_HANDLE;
+        if (vkAllocateMemory(vk.dev, &mai, NULL, &imp_mem) != VK_SUCCESS) {
+            vkDestroyImage(vk.dev, img, NULL);
+            close(dup_fd);
+            status = 50 + round;
+            break;
+        }
+        if (vkBindImageMemory(vk.dev, img, imp_mem, 0) != VK_SUCCESS) {
+            vkFreeMemory(vk.dev, imp_mem, NULL);
+            vkDestroyImage(vk.dev, img, NULL);
+            status = 60 + round;
+            break;
+        }
+        VkBuffer dst_buf = VK_NULL_HANDLE;
+        VkDeviceMemory dst_mem = VK_NULL_HANDLE;
+        if (vk_create_host_buf(&vk, VK_IMG_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &dst_buf,
+                               &dst_mem) != 0) {
+            vkFreeMemory(vk.dev, imp_mem, NULL);
+            vkDestroyImage(vk.dev, img, NULL);
+            status = 70 + round;
+            break;
+        }
+        void *mapped = NULL;
+        if (vkMapMemory(vk.dev, dst_mem, 0, VK_IMG_BYTES, 0, &mapped) != VK_SUCCESS || !mapped) {
+            vkFreeMemory(vk.dev, dst_mem, NULL);
+            vkDestroyBuffer(vk.dev, dst_buf, NULL);
+            vkFreeMemory(vk.dev, imp_mem, NULL);
+            vkDestroyImage(vk.dev, img, NULL);
+            status = 80 + round;
+            break;
+        }
+        memset(mapped, 0, VK_IMG_BYTES);
+        vkUnmapMemory(vk.dev, dst_mem);
+
+        VkCommandBufferAllocateInfo cbai = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = vk.cmd_pool,
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1,
+        };
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        if (vkAllocateCommandBuffers(vk.dev, &cbai, &cmd) != VK_SUCCESS) {
+            vkFreeMemory(vk.dev, dst_mem, NULL);
+            vkDestroyBuffer(vk.dev, dst_buf, NULL);
+            vkFreeMemory(vk.dev, imp_mem, NULL);
+            vkDestroyImage(vk.dev, img, NULL);
+            status = 90 + round;
+            break;
+        }
+        VkCommandBufferBeginInfo cbbi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        };
+        int copy_ok = 0;
+        if (vkBeginCommandBuffer(cmd, &cbbi) == VK_SUCCESS) {
+            VkImageMemoryBarrier to_src = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = img,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            };
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_src);
+            VkBufferImageCopy region = {
+                .bufferOffset = 0,
+                .bufferRowLength = 0,
+                .bufferImageHeight = 0,
+                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                .imageOffset = {0, 0, 0},
+                .imageExtent = {VK_IMG_W, VK_IMG_H, 1},
+            };
+            vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_buf, 1,
+                                   &region);
+            VkImageMemoryBarrier back_gen = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = img,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            };
+            VkBufferMemoryBarrier to_host = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = dst_buf,
+                .offset = 0,
+                .size = VK_IMG_BYTES,
+            };
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 0, 0, NULL, 1, &to_host, 1, &back_gen);
+            if (vkEndCommandBuffer(cmd) == VK_SUCCESS) {
+                VkSubmitInfo si = {
+                    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                    .commandBufferCount = 1,
+                    .pCommandBuffers = &cmd,
+                };
+                if (vkQueueSubmit(vk.queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS &&
+                    vkQueueWaitIdle(vk.queue) == VK_SUCCESS) {
+                    copy_ok = 1;
+                }
+            }
+        }
+        vkFreeCommandBuffers(vk.dev, vk.cmd_pool, 1, &cmd);
+        if (!copy_ok) {
+            vkFreeMemory(vk.dev, dst_mem, NULL);
+            vkDestroyBuffer(vk.dev, dst_buf, NULL);
+            vkFreeMemory(vk.dev, imp_mem, NULL);
+            vkDestroyImage(vk.dev, img, NULL);
+            status = 100 + round;
+            break;
+        }
+        mapped = NULL;
+        if (vkMapMemory(vk.dev, dst_mem, 0, VK_IMG_BYTES, 0, &mapped) != VK_SUCCESS || !mapped) {
+            vkFreeMemory(vk.dev, dst_mem, NULL);
+            vkDestroyBuffer(vk.dev, dst_buf, NULL);
+            vkFreeMemory(vk.dev, imp_mem, NULL);
+            vkDestroyImage(vk.dev, img, NULL);
+            status = 110 + round;
+            break;
+        }
+        const uint32_t *got = (const uint32_t *)mapped;
+        for (uint32_t i = 0; i < VK_IMG_PIXELS; i++) {
+            if (got[i] != VK_IMG_MAGIC_BASE + i) {
+                status = 120 + round;
+                break;
+            }
+        }
+        vkUnmapMemory(vk.dev, dst_mem);
+        vkFreeMemory(vk.dev, dst_mem, NULL);
+        vkDestroyBuffer(vk.dev, dst_buf, NULL);
+        vkDestroyImage(vk.dev, img, NULL);
+        vkFreeMemory(vk.dev, imp_mem, NULL);
+        if (status != 0)
+            break;
+    }
+    vk_alloc_cleanup(&vk);
+    return status;
 }
 
 static int vk_create_shareable_blob(struct vk_alloc *vk, uint32_t bytes, struct vk_buf_blob *out)
@@ -779,6 +1249,16 @@ static int run_producer(const char *render_path, int sock)
             return 36;
     }
 
+    struct vk_img_blob vb_img;
+    if (vk_create_shareable_image(&vk, &vb_img) != 0)
+        return 39;
+    struct vk_img_msg img_msg = {.alloc_size = vb_img.alloc_size};
+    if (send_msg_fds(sock, &img_msg, sizeof img_msg, &vb_img.fd, 1) != 0)
+        return 40;
+    close(vb_img.fd);
+    if (recv_msg_fds(sock, &ack, sizeof ack, dummy_fds, &nfds) != 0 || ack != 0x600DU)
+        return 41;
+
     for (unsigned wait = 0; wait < 600; wait++) {
         struct timespec ts = {.tv_sec = 0, .tv_nsec = 50000000};
         nanosleep(&ts, NULL);
@@ -1034,6 +1514,57 @@ int main(void)
     } else {
         snprintf(detail, sizeof detail, "counters=%u unsignaled=%u", counters_ok, unsignaled_on_arrival);
         fail("counters-1000", detail);
+    }
+
+    struct vk_img_msg img_msg;
+    int img_fds[MAX_IPC_FDS];
+    size_t img_nfds = 0;
+    if (recv_msg_fds(sv[0], &img_msg, sizeof img_msg, img_fds, &img_nfds) != 0 || img_nfds != 1) {
+        fail("cross-process-vk-dmabuf-import", "did not receive producer Venus image dmabuf fd");
+    } else {
+        int img_fd = img_fds[0];
+        int pre_fd = open(path, O_RDWR | O_CLOEXEC);
+        if (pre_fd < 0) {
+            fail("import-before-context-init", strerror(errno));
+        } else {
+            struct drm_prime_handle pre_imp = {.handle = 0, .flags = 0, .fd = img_fd};
+            if (ioctl(pre_fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &pre_imp) != 0 || pre_imp.handle == 0) {
+                fail("import-before-context-init", "PRIME_FD_TO_HANDLE before CONTEXT_INIT failed");
+            } else if (init_venus_context(pre_fd, TAG "-pre-init") != 0) {
+                fail("import-before-context-init", "CONTEXT_INIT after PRIME_FD_TO_HANDLE failed");
+            } else {
+                struct drm_gem_close pre_cl = {.handle = pre_imp.handle};
+                if (ioctl(pre_fd, DRM_IOCTL_GEM_CLOSE, &pre_cl) == 0)
+                    pass("import-before-context-init", "PRIME import before CONTEXT_INIT attached and closed cleanly");
+                else
+                    fail("import-before-context-init", "GEM_CLOSE after pre-init attach failed");
+            }
+            close(pre_fd);
+        }
+
+        pid_t vkc = fork();
+        if (vkc < 0) {
+            fail("cross-process-vk-dmabuf-import", strerror(errno));
+        } else if (vkc == 0) {
+            _exit(run_vk_consumer(img_fd, img_msg.alloc_size));
+        } else {
+            int vk_st = 0;
+            waitpid(vkc, &vk_st, 0);
+            if (WIFEXITED(vk_st) && WEXITSTATUS(vk_st) == 0) {
+                pass("cross-process-vk-dmabuf-import",
+                     "consumer Venus context imported, GPU-copied 4096 pixels, detached, and re-imported");
+            } else if (WIFSIGNALED(vk_st)) {
+                snprintf(detail, sizeof detail, "consumer killed by signal %d", WTERMSIG(vk_st));
+                fail("cross-process-vk-dmabuf-import", detail);
+            } else {
+                snprintf(detail, sizeof detail, "consumer exited with code %d",
+                         WIFEXITED(vk_st) ? WEXITSTATUS(vk_st) : -1);
+                fail("cross-process-vk-dmabuf-import", detail);
+            }
+        }
+        close(img_fd);
+        uint32_t gpu_ack = 0x600DU;
+        send_msg_fds(sv[0], &gpu_ack, sizeof gpu_ack, NULL, 0);
     }
 
     kill(prod, SIGKILL);
