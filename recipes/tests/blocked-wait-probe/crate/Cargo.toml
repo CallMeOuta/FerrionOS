@@ -1,0 +1,21 @@
+[package]
+name = "blocked-wait-raw"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Raw kernel syscall helper for blocked-wait-probe"
+publish = false
+
+[lib]
+name = "blocked_wait_raw"
+crate-type = ["staticlib"]
+
+[dependencies]
+redox_protocols = { package = "libredox", version = "0.1.25", default-features = false, features = ["protocol"] }
+redox_syscall = "0.9.5"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

@@ -2564,7 +2564,7 @@ BLOCKED_WAIT_MIN_ARMED_SHARE_IDLE = 0.25
 
 
 def test_blocked_wait(vm, args):
-    """Logs in as root, identifies the unmounted second NVMe disk, runs blocked-wait-probe to verify that a blocked wait returns only when its condition is signalled or a signal is pending and that system daemons stay alive, then runs `ls /` afterwards (use --config firefox)."""
+    """Logs in as root, identifies the unmounted second NVMe disk, runs blocked-wait-probe to verify that a blocked wait returns only when its condition is signalled or a signal is pending, except that a stop and continue may return EINTR with none pending (kernel issue 31), and so may a wait reached by a coalesced signal's late wake-up (kernel issue 40; reported in stale_eintr without failing), and that system daemons stay alive, then runs `ls /` afterwards (use --config firefox)."""
     if not vm.wait_serial(r"login: ", args.timeout):
         return False, "no serial login"
     login_mark = vm.mark()
@@ -2607,6 +2607,59 @@ def test_blocked_wait(vm, args):
 
     tsc_match = re.search(r"BLOCKED-WAIT-TSC ticks_per_us=([0-9.]+)", probe_text)
     ticks_per_us = float(tsc_match.group(1)) if tsc_match else None
+
+    raw_smoke_match = re.search(
+        r"(?m)^BLOCKED-WAIT-RAW-SMOKE ok=(\d+) raw_pid_ok=(\d+) raw_status=(-?\d+) "
+        r"libc_status=(-?\d+) raw_err=(\d+)$",
+        probe_text,
+    )
+    raw_smoke = (
+        {
+            "ok": int(raw_smoke_match.group(1)),
+            "raw_pid_ok": int(raw_smoke_match.group(2)),
+            "raw_status": int(raw_smoke_match.group(3)),
+            "libc_status": int(raw_smoke_match.group(4)),
+            "raw_err": int(raw_smoke_match.group(5)),
+        }
+        if raw_smoke_match
+        else None
+    )
+
+    ctrl_sig_match = re.search(
+        r"(?m)^BLOCKED-WAIT-CTRL-SIG rounds=(\d+) raw_eintr=(\d+) handler_ran=(\d+) "
+        r"data=(\d+) other=(\d+)$",
+        probe_text,
+    )
+    ctrl_sig = (
+        {
+            "rounds": int(ctrl_sig_match.group(1)),
+            "raw_eintr": int(ctrl_sig_match.group(2)),
+            "handler_ran": int(ctrl_sig_match.group(3)),
+            "data": int(ctrl_sig_match.group(4)),
+            "other": int(ctrl_sig_match.group(5)),
+        }
+        if ctrl_sig_match
+        else None
+    )
+
+    ctrl_stop_match = re.search(
+        r"(?m)^BLOCKED-WAIT-CTRL-STOP rounds=(\d+) raw_eintr=(\d+) raw_data=(\d+) "
+        r"raw_other=(\d+) libc_eintr=(\d+) libc_data=(\d+) libc_other=(\d+)$",
+        probe_text,
+    )
+    ctrl_stop = (
+        {
+            "rounds": int(ctrl_stop_match.group(1)),
+            "raw_eintr": int(ctrl_stop_match.group(2)),
+            "raw_data": int(ctrl_stop_match.group(3)),
+            "raw_other": int(ctrl_stop_match.group(4)),
+            "libc_eintr": int(ctrl_stop_match.group(5)),
+            "libc_data": int(ctrl_stop_match.group(6)),
+            "libc_other": int(ctrl_stop_match.group(7)),
+        }
+        if ctrl_stop_match
+        else None
+    )
 
     part_a_match = re.search(
         r"(?m)^BLOCKED-WAIT-PARTA early_rounds=(\d+) early_ok=(\d+) early_eintr=(\d+) "
@@ -2687,7 +2740,7 @@ def test_blocked_wait(vm, args):
     def parse_sweep_part(tag):
         pat = (
             rf"(?m)^BLOCKED-WAIT-PART{tag} rounds=(\d+) armed_ok=(\d+) eintr=(\d+) "
-            rf"fb_eintr=(\d+) fallbacks=(\d+) ok=(\d+) err=(\d+) forks=(\d+)"
+            rf"fb_eintr=(\d+) stale_eintr=(\d+) fallbacks=(\d+) ok=(\d+) err=(\d+) forks=(\d+)"
             rf"(?: w0=(\d+)/(\d+) wto=(\d+)/(\d+) woth=(\d+)/(\d+)/(-?\d+))? elapsed_ms=(\d+)$"
         )
         m = re.search(pat, probe_text)
@@ -2698,17 +2751,18 @@ def test_blocked_wait(vm, args):
             "armed_ok": int(m.group(2)),
             "eintr": int(m.group(3)),
             "fb_eintr": int(m.group(4)),
-            "fallbacks": int(m.group(5)),
-            "ok": int(m.group(6)),
-            "err": int(m.group(7)),
-            "forks": int(m.group(8)),
-            "elapsed_ms": int(m.group(16)),
+            "stale_eintr": int(m.group(5)),
+            "fallbacks": int(m.group(6)),
+            "ok": int(m.group(7)),
+            "err": int(m.group(8)),
+            "forks": int(m.group(9)),
+            "elapsed_ms": int(m.group(17)),
         }
-        if m.group(9) is not None:
+        if m.group(10) is not None:
             info["by_wait_rc"] = {
-                "ok": {"rounds": int(m.group(9)), "eintr": int(m.group(10))},
-                "etimedout": {"rounds": int(m.group(11)), "eintr": int(m.group(12))},
-                "other": {"rounds": int(m.group(13)), "eintr": int(m.group(14)), "last_rc": int(m.group(15))},
+                "ok": {"rounds": int(m.group(10)), "eintr": int(m.group(11))},
+                "etimedout": {"rounds": int(m.group(12)), "eintr": int(m.group(13))},
+                "other": {"rounds": int(m.group(14)), "eintr": int(m.group(15)), "last_rc": int(m.group(16))},
             }
         return info
 
@@ -2752,6 +2806,27 @@ def test_blocked_wait(vm, args):
         )
 
     any_death = any(v > 0 for v in deaths.values())
+    raw_smoke_ok = (
+        raw_smoke is not None
+        and raw_smoke["ok"] == 1
+        and raw_smoke["raw_pid_ok"] == 1
+        and raw_smoke["raw_status"] == raw_smoke["libc_status"]
+        and raw_smoke["raw_err"] == 0
+    )
+    ctrl_sig_ok = (
+        ctrl_sig is not None
+        and ctrl_sig["rounds"] == 10
+        and ctrl_sig["raw_eintr"] > 0
+        and ctrl_sig["handler_ran"] > 0
+        and ctrl_sig["other"] == 0
+    )
+    ctrl_stop_ok = (
+        ctrl_stop is not None
+        and ctrl_stop["rounds"] == 10
+        and ctrl_stop["raw_eintr"] > 0
+        and ctrl_stop["raw_other"] == 0
+        and ctrl_stop["libc_other"] == 0
+    )
     part_a_ok = (
         part_a is not None
         and part_a["early_rounds"] == 50
@@ -2793,7 +2868,18 @@ def test_blocked_wait(vm, args):
         and part_c2["rounds"] > 0
         and part_c2["eintr"] == 0
     )
-    ok = not any_death and part_a_ok and part_a2_ok and part_b_ok and part_c_ok and probe_exit == 0 and post_spawn_ok
+    ok = (
+        not any_death
+        and raw_smoke_ok
+        and ctrl_sig_ok
+        and ctrl_stop_ok
+        and part_a_ok
+        and part_a2_ok
+        and part_b_ok
+        and part_c_ok
+        and probe_exit == 0
+        and post_spawn_ok
+    )
 
     results = {
         "passed": ok,
@@ -2803,6 +2889,9 @@ def test_blocked_wait(vm, args):
         "deaths": deaths,
         "other_daemon_exceptions": other_exceptions,
         "warnings": warnings,
+        "raw_smoke": raw_smoke,
+        "ctrl_sig": ctrl_sig,
+        "ctrl_stop": ctrl_stop,
         "part_a": part_a,
         "part_a2": part_a2,
         "part_c1": part_c1,
@@ -2819,18 +2908,22 @@ def test_blocked_wait(vm, args):
     (vm.out / "blocked-wait.json").write_text(json.dumps(results, indent=2) + "\n")
     if not ok:
         return False, (
-            f"deaths={deaths} part_a={part_a} part_a2={part_a2} c1={part_c1} c2={part_c2} "
+            f"deaths={deaths} raw_smoke={raw_smoke} ctrl_sig={ctrl_sig} ctrl_stop={ctrl_stop} "
+            f"part_a={part_a} part_a2={part_a2} c1={part_c1} c2={part_c2} "
             f"bctrl={part_bctrl} b={part_b} bidle={part_bidle} bpump={part_bpump} "
             f"warnings={warnings} exit={probe_exit} post_spawn_ok={post_spawn_ok}; see {vm.out}"
         )
     return True, (
+        f"raw_smoke=ok ctrl_sig={ctrl_sig['raw_eintr']}/{ctrl_sig['rounds']} "
+        f"ctrl_stop=raw:{ctrl_stop['raw_eintr']}/{ctrl_stop['rounds']},libc:{ctrl_stop['libc_eintr']}/{ctrl_stop['rounds']}; "
         f"part_a early_eintr=0/50 early_data=50/50 ctrl_eintr=0/10; "
         f"part_a2 bcast_eintr=0/50 bcast_data=50/50 ctrl_eintr=0/10; bctrl=0/200; 0 deaths, 0 spurious EINTR "
-        f"(c1={part_c1['armed_ok']}/{part_c1['rounds']} eintr=0 fb={part_c1['fb_eintr']}; "
-        f"c2={part_c2['rounds']}; "
-        f"b={part_b['armed_ok']}/{part_b['rounds']} eintr=0 fb={part_b['fb_eintr']}; "
-        f"bidle={part_bidle['armed_ok']}/{part_bidle['rounds']} eintr=0 fb={part_bidle['fb_eintr']}; "
-        f"bpump={part_bpump['armed_ok']}/{part_bpump['rounds']} eintr=0 fb={part_bpump['fb_eintr']}); "
+        f"(c1={part_c1['armed_ok']}/{part_c1['rounds']} eintr=0 fb={part_c1['fb_eintr']} stale={part_c1['stale_eintr']}; "
+        f"c2={part_c2['rounds']} stale={part_c2['stale_eintr']}; "
+        f"b={part_b['armed_ok']}/{part_b['rounds']} eintr=0 fb={part_b['fb_eintr']} stale={part_b['stale_eintr']}; "
+        f"bidle={part_bidle['armed_ok']}/{part_bidle['rounds']} eintr=0 fb={part_bidle['fb_eintr']} stale={part_bidle['stale_eintr']}; "
+        f"bpump={part_bpump['armed_ok']}/{part_bpump['rounds']} eintr=0 fb={part_bpump['fb_eintr']} stale={part_bpump['stale_eintr']}); "
+        f"stale_eintr tracks kernel issue 40 (reported, not failing); "
         f"warnings={warnings}; {elapsed_s}s; see {vm.out}"
     )
 

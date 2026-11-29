@@ -6,5 +6,12 @@ template = "custom"
 script = """
 DYNAMIC_INIT
 mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
-${CC} ${CFLAGS} -O2 -Wall -Wextra -pthread -o "${COOKBOOK_STAGE}/usr/bin/blocked-wait-probe" "${COOKBOOK_RECIPE}/blocked-wait-probe.c" ${LDFLAGS} -lpthread
+"${COOKBOOK_CARGO}" build \
+    --manifest-path "${COOKBOOK_RECIPE}/crate/Cargo.toml" \
+    ${build_flags} -j "${COOKBOOK_MAKE_JOBS}" ${COOKBOOK_CARGO_FLAGS[@]}
+${CC} ${CFLAGS} -O2 -Wall -Wextra -pthread \
+    -o "${COOKBOOK_STAGE}/usr/bin/blocked-wait-probe" \
+    "${COOKBOOK_RECIPE}/blocked-wait-probe.c" \
+    "${CARGO_TARGET_DIR}/${TARGET}/${build_type}/libblocked_wait_raw.a" \
+    ${LDFLAGS} -lpthread
 """

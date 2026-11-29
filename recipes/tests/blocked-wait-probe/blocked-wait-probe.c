@@ -19,7 +19,23 @@
 #include <time.h>
 #include <unistd.h>
 
+ssize_t bw_raw_read(int fd, void *buf, size_t len, int *err_out);
+ssize_t bw_raw_pread(int fd, void *buf, size_t len, int64_t offset, int *err_out);
+pid_t bw_raw_waitpid(pid_t pid, int *status_out, int options, int *err_out);
+
 enum {
+    RAW_SMOKE_EXIT_CODE = 42,
+    RAW_SMOKE_WATCHDOG_S = 15,
+    CTRL_SIG_ROUNDS = 10,
+    CTRL_SIG_SEND_DELAY_MS = 30,
+    CTRL_SIG_FALLBACK_MS = 500,
+    CTRL_SIG_WATCHDOG_S = 20,
+    CTRL_STOP_ROUNDS = 10,
+    CTRL_STOP_SEND_DELAY_MS = 30,
+    CTRL_STOP_HOLD_MS = 30,
+    CTRL_STOP_FALLBACK_MS = 500,
+    CTRL_STOP_DONE_WAIT_MS = 1000,
+    CTRL_STOP_WATCHDOG_S = 30,
     PARTA_ROUNDS = 50,
     PARTA_CONTROL_ROUNDS = 10,
     PARTA_EARLY_WAIT_MS = 200,
@@ -303,8 +319,8 @@ static int run_part_a(void) {
         (void)pthread_mutex_unlock(&st.mtx);
 
         char buf = 0;
-        ssize_t n = read(st.pfd[0], &buf, 1);
-        int saved_errno = errno;
+        int saved_errno = 0;
+        ssize_t n = bw_raw_read(st.pfd[0], &buf, 1, &saved_errno);
         int64_t elapsed_ms = (monotonic_ns() - arm_ns) / NS_PER_MS;
         atomic_store(&st.read_done, 1);
 
@@ -484,8 +500,8 @@ static int run_part_a2(void) {
         atomic_store(&st.round_req, id);
 
         char buf = 0;
-        ssize_t n = read(st.pfd[0], &buf, 1);
-        int saved_errno = errno;
+        int saved_errno = 0;
+        ssize_t n = bw_raw_read(st.pfd[0], &buf, 1, &saved_errno);
         int64_t elapsed_ms = (monotonic_ns() - read_start_ns) / NS_PER_MS;
         atomic_store(&st.read_done, 1);
 
@@ -581,11 +597,14 @@ typedef struct {
     atomic_int arm_state[MAX_SWEEP_WORKERS];
     atomic_uint_fast64_t enter_tsc[MAX_SWEEP_WORKERS];
     atomic_int fallback_fired[MAX_SWEEP_WORKERS];
+    atomic_uint_fast64_t send_started[MAX_SWEEP_WORKERS];
+    atomic_uint_fast64_t send_done[MAX_SWEEP_WORKERS];
     atomic_int stop;
     uint64_t rounds[MAX_SWEEP_WORKERS];
     uint64_t armed_ok[MAX_SWEEP_WORKERS];
     uint64_t eintr[MAX_SWEEP_WORKERS];
     uint64_t fallback_eintr[MAX_SWEEP_WORKERS];
+    uint64_t stale_eintr[MAX_SWEEP_WORKERS];
     uint64_t ok[MAX_SWEEP_WORKERS];
     uint64_t err[MAX_SWEEP_WORKERS];
     uint64_t w0_rounds[MAX_SWEEP_WORKERS];
@@ -680,6 +699,7 @@ static void *sweep_unblocker_thread(void *arg) {
             uint64_t ref = (last_send[i] != 0) ? last_send[i] : ent;
             if (now > ref && (now - ref) >= thresh_ticks) {
                 last_send[i] = now;
+                atomic_fetch_add(&st->send_started[i], 1);
                 atomic_store(&st->fallback_fired[i], 1);
                 atomic_fetch_add(&st->fallbacks_sent, 1);
                 if (st->target == SWEEP_TARGET_UDS) {
@@ -688,6 +708,7 @@ static void *sweep_unblocker_thread(void *arg) {
                 } else if (st->target == SWEEP_TARGET_PROCMGR) {
                     (void)pthread_kill(st->worker_tids[i], worker_signal_for(i));
                 }
+                atomic_fetch_add(&st->send_done[i], 1);
             }
         }
         struct timespec ts = {0, 2 * NS_PER_MS};
@@ -758,14 +779,20 @@ static void *sweep_worker_thread(void *arg) {
 
         sig_atomic_t sig_before = g_worker_sig_count[idx];
         atomic_store(&st->enter_tsc[idx], read_tsc());
+        uint64_t started_at_entry = atomic_load(&st->send_started[idx]);
+        uint64_t done_at_entry = atomic_load(&st->send_done[idx]);
+        uint64_t inflight = (started_at_entry > done_at_entry)
+            ? (started_at_entry - done_at_entry)
+            : 0;
         int is_eintr = 0;
         int is_ok = 0;
         if (st->target == SWEEP_TARGET_UDS) {
             char b = 0;
-            ssize_t n = recv(st->sv[idx][0], &b, 1, 0);
+            int saved_errno = 0;
+            ssize_t n = bw_raw_read(st->sv[idx][0], &b, 1, &saved_errno);
             if (n > 0) {
                 is_ok = 1;
-            } else if (n == -1 && errno == EINTR) {
+            } else if (n == -1 && saved_errno == EINTR) {
                 is_eintr = 1;
             } else if (n == 0 && atomic_load(&st->stop)) {
                 atomic_store(&st->enter_tsc[idx], 0);
@@ -773,16 +800,18 @@ static void *sweep_worker_thread(void *arg) {
             }
         } else if (st->target == SWEEP_TARGET_NVME) {
             off_t off = (off_t)(round % NVME_LBA_SPAN) * (off_t)NVME_BLOCK_BYTES;
-            ssize_t n = pread(st->disk_fd, block_buf, NVME_BLOCK_BYTES, off);
+            int saved_errno = 0;
+            ssize_t n = bw_raw_pread(st->disk_fd, block_buf, NVME_BLOCK_BYTES, (int64_t)off, &saved_errno);
             if (n == NVME_BLOCK_BYTES) {
                 is_ok = 1;
-            } else if (n == -1 && errno == EINTR) {
+            } else if (n == -1 && saved_errno == EINTR) {
                 is_eintr = 1;
             }
         } else if (st->target == SWEEP_TARGET_PROCMGR) {
             int status = 0;
-            pid_t rc = waitpid(st->live_child, &status, 0);
-            if (rc == -1 && errno == EINTR) {
+            int saved_errno = 0;
+            pid_t rc = bw_raw_waitpid(st->live_child, &status, 0, &saved_errno);
+            if (rc == -1 && saved_errno == EINTR) {
                 is_eintr = 1;
             } else if (rc > 0) {
                 is_ok = 1;
@@ -791,6 +820,7 @@ static void *sweep_worker_thread(void *arg) {
         atomic_store(&st->enter_tsc[idx], 0);
         int fb = atomic_exchange(&st->fallback_fired[idx], 0);
         int got_sig = (g_worker_sig_count[idx] != sig_before);
+        uint64_t done_at_exit = atomic_load(&st->send_done[idx]);
         if (atomic_load(&st->stop)) {
             break;
         }
@@ -801,7 +831,8 @@ static void *sweep_worker_thread(void *arg) {
         }
         st->buckets[idx][bucket]++;
         int is_fb = (fb || got_sig);
-        int spont_eintr = (is_eintr && !is_fb);
+        int is_stale_eintr = (is_eintr && !is_fb && inflight > 0 && done_at_exit > done_at_entry);
+        int spont_eintr = (is_eintr && !is_fb && !is_stale_eintr);
         if (wrc == 0) {
             st->w0_rounds[idx]++;
             if (spont_eintr) {
@@ -822,6 +853,8 @@ static void *sweep_worker_thread(void *arg) {
         if (is_eintr) {
             if (is_fb) {
                 st->fallback_eintr[idx]++;
+            } else if (is_stale_eintr) {
+                st->stale_eintr[idx]++;
             } else {
                 st->eintr[idx]++;
             }
@@ -860,6 +893,8 @@ static int run_sweep_part(int target, const char *part_tag, const char *disk_pat
         atomic_init(&st.arm_state[i], 0);
         atomic_init(&st.enter_tsc[i], 0);
         atomic_init(&st.fallback_fired[i], 0);
+        atomic_init(&st.send_started[i], 0);
+        atomic_init(&st.send_done[i], 0);
     }
 
     if (target == SWEEP_TARGET_UDS) {
@@ -997,6 +1032,7 @@ static int run_sweep_part(int target, const char *part_tag, const char *disk_pat
     uint64_t total_armed = 0;
     uint64_t total_eintr = 0;
     uint64_t total_fb_eintr = 0;
+    uint64_t total_stale_eintr = 0;
     uint64_t total_ok = 0;
     uint64_t total_err = 0;
     uint64_t total_w0_r = 0;
@@ -1013,6 +1049,7 @@ static int run_sweep_part(int target, const char *part_tag, const char *disk_pat
         total_armed += st.armed_ok[i];
         total_eintr += st.eintr[i];
         total_fb_eintr += st.fallback_eintr[i];
+        total_stale_eintr += st.stale_eintr[i];
         total_ok += st.ok[i];
         total_err += st.err[i];
         total_w0_r += st.w0_rounds[i];
@@ -1030,12 +1067,13 @@ static int run_sweep_part(int target, const char *part_tag, const char *disk_pat
     }
     int64_t elapsed_ms = (monotonic_ns() - start_ns) / NS_PER_MS;
 
-    printf("BLOCKED-WAIT-PART%s rounds=%llu armed_ok=%llu eintr=%llu fb_eintr=%llu fallbacks=%llu ok=%llu err=%llu forks=%llu w0=%llu/%llu wto=%llu/%llu woth=%llu/%llu/%d elapsed_ms=%lld\n",
+    printf("BLOCKED-WAIT-PART%s rounds=%llu armed_ok=%llu eintr=%llu fb_eintr=%llu stale_eintr=%llu fallbacks=%llu ok=%llu err=%llu forks=%llu w0=%llu/%llu wto=%llu/%llu woth=%llu/%llu/%d elapsed_ms=%lld\n",
            part_tag,
            (unsigned long long)total_rounds,
            (unsigned long long)total_armed,
            (unsigned long long)total_eintr,
            (unsigned long long)total_fb_eintr,
+           (unsigned long long)total_stale_eintr,
            (unsigned long long)atomic_load(&st.fallbacks_sent),
            (unsigned long long)total_ok,
            (unsigned long long)total_err,
@@ -1100,13 +1138,14 @@ static int run_part_b_control(void) {
         (void)pthread_mutex_unlock(&mtx);
 
         int status = 0;
-        pid_t w = waitpid(child, &status, 0);
+        int saved_errno = 0;
+        pid_t w = bw_raw_waitpid(child, &status, 0, &saved_errno);
         if (wrc == ETIMEDOUT) {
             timedout++;
         }
         if (w == child) {
             ok++;
-        } else if (w == -1 && errno == EINTR) {
+        } else if (w == -1 && saved_errno == EINTR) {
             eintr++;
             for (int k = 0; k < 64; k++) {
                 if (waitpid(child, &status, 0) == child) {
@@ -1723,6 +1762,391 @@ static int run_signal_wait(void) {
     return all_ok ? 0 : 1;
 }
 
+static int write_one_byte(int fd, char b) {
+    for (int i = 0; i < MAX_PROBE_IO_RETRIES; i++) {
+        ssize_t n = write(fd, &b, 1);
+        if (n == 1) {
+            return 0;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+static int read_one_byte(int fd, char *out) {
+    for (int i = 0; i < MAX_PROBE_IO_RETRIES; i++) {
+        ssize_t n = read(fd, out, 1);
+        if (n == 1) {
+            return 0;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+static void drain_pipe_nonblock(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) {
+        (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        char drain[16];
+        for (int d = 0; d < 16; d++) {
+            if (read(fd, drain, sizeof(drain)) <= 0) {
+                break;
+            }
+        }
+        (void)fcntl(fd, F_SETFL, fl);
+    }
+}
+
+static int poll_readable_ms(int fd, int timeout_ms) {
+    int64_t deadline_ns = monotonic_ns() + (int64_t)timeout_ms * NS_PER_MS;
+    for (int i = 0; i < MAX_PROBE_IO_RETRIES; i++) {
+        int64_t rem_ns = deadline_ns - monotonic_ns();
+        if (rem_ns <= 0) {
+            return 0;
+        }
+        int rem_ms = (int)((rem_ns + NS_PER_MS - 1) / NS_PER_MS);
+        struct pollfd pf;
+        pf.fd = fd;
+        pf.events = POLLIN;
+        pf.revents = 0;
+        int rc = poll(&pf, 1, rem_ms);
+        if (rc > 0) {
+            return (pf.revents & POLLIN) ? 1 : -1;
+        }
+        if (rc == 0) {
+            return 0;
+        }
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int run_raw_smoke(void) {
+    pid_t c1 = fork();
+    if (c1 < 0) {
+        printf("BLOCKED-WAIT-RAW-SMOKE ok=0 raw_pid_ok=0 raw_status=-1 libc_status=-1 raw_err=%d\n", errno);
+        fflush(stdout);
+        return 1;
+    }
+    if (c1 == 0) {
+        _exit(RAW_SMOKE_EXIT_CODE);
+    }
+    int raw_status = -1;
+    int raw_err = 0;
+    pid_t raw_pid = -1;
+    for (int i = 0; i < MAX_PROBE_IO_RETRIES; i++) {
+        raw_err = 0;
+        raw_pid = bw_raw_waitpid(c1, &raw_status, 0, &raw_err);
+        if (raw_pid >= 0 || raw_err != EINTR) {
+            break;
+        }
+    }
+
+    pid_t c2 = fork();
+    if (c2 < 0) {
+        printf("BLOCKED-WAIT-RAW-SMOKE ok=0 raw_pid_ok=%d raw_status=%d libc_status=-1 raw_err=%d\n",
+               raw_pid == c1 ? 1 : 0, raw_status, raw_err);
+        fflush(stdout);
+        return 1;
+    }
+    if (c2 == 0) {
+        _exit(RAW_SMOKE_EXIT_CODE);
+    }
+    int libc_status = -1;
+    pid_t libc_pid = -1;
+    for (int i = 0; i < MAX_PROBE_IO_RETRIES; i++) {
+        libc_pid = waitpid(c2, &libc_status, 0);
+        if (libc_pid >= 0 || errno != EINTR) {
+            break;
+        }
+    }
+
+    int raw_pid_ok = (raw_pid == c1 && raw_err == 0);
+    int ok = (raw_pid_ok
+              && libc_pid == c2
+              && raw_status == libc_status
+              && WIFEXITED(raw_status)
+              && WEXITSTATUS(raw_status) == RAW_SMOKE_EXIT_CODE);
+    printf("BLOCKED-WAIT-RAW-SMOKE ok=%d raw_pid_ok=%d raw_status=%d libc_status=%d raw_err=%d\n",
+           ok ? 1 : 0, raw_pid_ok ? 1 : 0, raw_status, libc_status, raw_err);
+    fflush(stdout);
+    return ok ? 0 : 1;
+}
+
+static int raw_smoke_entry(const char *arg) {
+    (void)arg;
+    return run_raw_smoke();
+}
+
+static volatile sig_atomic_t g_ctrl_sig_count = 0;
+
+static void ctrl_sig_handler(int sig) {
+    (void)sig;
+    g_ctrl_sig_count++;
+}
+
+static int run_raw_ctrl_sig(void) {
+    g_ctrl_sig_count = 0;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = ctrl_sig_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    if (sigaction(SIGUSR1, &sa, NULL) != 0) {
+        fprintf(stderr, "BLOCKED-WAIT-ERROR ctrl_sig sigaction failed errno=%d\n", errno);
+        return 2;
+    }
+
+    int data_pfd[2] = {-1, -1};
+    int sync_pfd[2] = {-1, -1};
+    int done_pfd[2] = {-1, -1};
+    int ack_pfd[2] = {-1, -1};
+    if (pipe(data_pfd) != 0 || pipe(sync_pfd) != 0 || pipe(done_pfd) != 0 || pipe(ack_pfd) != 0) {
+        fprintf(stderr, "BLOCKED-WAIT-ERROR ctrl_sig pipe failed errno=%d\n", errno);
+        return 2;
+    }
+
+    pid_t parent = getpid();
+    pid_t ctrl = fork();
+    if (ctrl < 0) {
+        fprintf(stderr, "BLOCKED-WAIT-ERROR ctrl_sig fork failed errno=%d\n", errno);
+        return 2;
+    }
+    if (ctrl == 0) {
+        (void)close(data_pfd[0]);
+        (void)close(sync_pfd[1]);
+        (void)close(done_pfd[1]);
+        (void)close(ack_pfd[0]);
+        for (int r = 0; r < CTRL_SIG_ROUNDS; r++) {
+            char tok = 0;
+            if (read_one_byte(sync_pfd[0], &tok) != 0) {
+                _exit(1);
+            }
+            sw_sleep_ms(CTRL_SIG_SEND_DELAY_MS);
+            if (kill(parent, SIGUSR1) != 0) {
+                _exit(1);
+            }
+            int ready = poll_readable_ms(done_pfd[0], CTRL_SIG_FALLBACK_MS);
+            if (ready == 0) {
+                if (write_one_byte(data_pfd[1], 1) != 0) {
+                    _exit(1);
+                }
+                ready = poll_readable_ms(done_pfd[0], CTRL_STOP_DONE_WAIT_MS);
+            }
+            if (ready <= 0) {
+                _exit(1);
+            }
+            if (read_one_byte(done_pfd[0], &tok) != 0) {
+                _exit(1);
+            }
+            if (write_one_byte(ack_pfd[1], 'A') != 0) {
+                _exit(1);
+            }
+        }
+        (void)close(data_pfd[1]);
+        (void)close(sync_pfd[0]);
+        (void)close(done_pfd[0]);
+        (void)close(ack_pfd[1]);
+        _exit(0);
+    }
+
+    (void)close(data_pfd[1]);
+    (void)close(sync_pfd[0]);
+    (void)close(done_pfd[0]);
+    (void)close(ack_pfd[1]);
+
+    int raw_eintr = 0;
+    int data = 0;
+    int other = 0;
+    int sync_err = 0;
+    for (int r = 0; r < CTRL_SIG_ROUNDS; r++) {
+        if (write_one_byte(sync_pfd[1], 'R') != 0) {
+            sync_err = 1;
+            break;
+        }
+        char buf = 0;
+        int saved_errno = 0;
+        ssize_t n = bw_raw_read(data_pfd[0], &buf, 1, &saved_errno);
+        if (write_one_byte(done_pfd[1], '1') != 0) {
+            sync_err = 1;
+            break;
+        }
+        char ack = 0;
+        if (read_one_byte(ack_pfd[0], &ack) != 0) {
+            sync_err = 1;
+            break;
+        }
+        if (n == -1 && saved_errno == EINTR) {
+            raw_eintr++;
+        } else if (n == 1) {
+            data++;
+        } else {
+            other++;
+        }
+        drain_pipe_nonblock(data_pfd[0]);
+    }
+
+    (void)close(data_pfd[0]);
+    (void)close(sync_pfd[1]);
+    (void)close(done_pfd[1]);
+    (void)close(ack_pfd[0]);
+    int ctrl_rc = sw_reap_child(ctrl);
+
+    int handler_ran = (int)g_ctrl_sig_count;
+    printf("BLOCKED-WAIT-CTRL-SIG rounds=%d raw_eintr=%d handler_ran=%d data=%d other=%d\n",
+           CTRL_SIG_ROUNDS, raw_eintr, handler_ran, data, other);
+    fflush(stdout);
+    return (!sync_err && ctrl_rc == 0 && raw_eintr > 0 && handler_ran > 0 && other == 0) ? 0 : 1;
+}
+
+static int raw_ctrl_sig_entry(const char *arg) {
+    (void)arg;
+    return run_raw_ctrl_sig();
+}
+
+static int run_raw_ctrl_stop(void) {
+    int data_pfd[2] = {-1, -1};
+    int sync_pfd[2] = {-1, -1};
+    int done_pfd[2] = {-1, -1};
+    int ack_pfd[2] = {-1, -1};
+    if (pipe(data_pfd) != 0 || pipe(sync_pfd) != 0 || pipe(done_pfd) != 0 || pipe(ack_pfd) != 0) {
+        fprintf(stderr, "BLOCKED-WAIT-ERROR ctrl_stop pipe failed errno=%d\n", errno);
+        return 2;
+    }
+
+    pid_t parent = getpid();
+    pid_t ctrl = fork();
+    if (ctrl < 0) {
+        fprintf(stderr, "BLOCKED-WAIT-ERROR ctrl_stop fork failed errno=%d\n", errno);
+        return 2;
+    }
+    if (ctrl == 0) {
+        (void)close(data_pfd[0]);
+        (void)close(sync_pfd[1]);
+        (void)close(done_pfd[1]);
+        (void)close(ack_pfd[0]);
+        int total = CTRL_STOP_ROUNDS * 2;
+        for (int r = 0; r < total; r++) {
+            char tok = 0;
+            if (read_one_byte(sync_pfd[0], &tok) != 0) {
+                _exit(1);
+            }
+            sw_sleep_ms(CTRL_STOP_SEND_DELAY_MS);
+            if (kill(parent, SIGSTOP) != 0) {
+                _exit(1);
+            }
+            sw_sleep_ms(CTRL_STOP_HOLD_MS);
+            if (kill(parent, SIGCONT) != 0) {
+                _exit(1);
+            }
+            int ready = poll_readable_ms(done_pfd[0], CTRL_STOP_FALLBACK_MS);
+            if (ready == 0) {
+                if (write_one_byte(data_pfd[1], 1) != 0) {
+                    _exit(1);
+                }
+                ready = poll_readable_ms(done_pfd[0], CTRL_STOP_DONE_WAIT_MS);
+            }
+            if (ready <= 0) {
+                _exit(1);
+            }
+            if (read_one_byte(done_pfd[0], &tok) != 0) {
+                _exit(1);
+            }
+            if (write_one_byte(ack_pfd[1], 'A') != 0) {
+                _exit(1);
+            }
+        }
+        (void)close(data_pfd[1]);
+        (void)close(sync_pfd[0]);
+        (void)close(done_pfd[0]);
+        (void)close(ack_pfd[1]);
+        _exit(0);
+    }
+
+    (void)close(data_pfd[1]);
+    (void)close(sync_pfd[0]);
+    (void)close(done_pfd[0]);
+    (void)close(ack_pfd[1]);
+
+    int raw_eintr = 0;
+    int raw_data = 0;
+    int raw_other = 0;
+    int libc_eintr = 0;
+    int libc_data = 0;
+    int libc_other = 0;
+    int total = CTRL_STOP_ROUNDS * 2;
+    int sync_err = 0;
+
+    for (int r = 0; r < total; r++) {
+        int is_raw = (r < CTRL_STOP_ROUNDS);
+        if (write_one_byte(sync_pfd[1], 'R') != 0) {
+            sync_err = 1;
+            break;
+        }
+        char buf = 0;
+        int saved_errno = 0;
+        ssize_t n = -1;
+        if (is_raw) {
+            n = bw_raw_read(data_pfd[0], &buf, 1, &saved_errno);
+        } else {
+            n = read(data_pfd[0], &buf, 1);
+            saved_errno = errno;
+        }
+        if (write_one_byte(done_pfd[1], '1') != 0) {
+            sync_err = 1;
+            break;
+        }
+        char ack = 0;
+        if (read_one_byte(ack_pfd[0], &ack) != 0) {
+            sync_err = 1;
+            break;
+        }
+        if (is_raw) {
+            if (n == -1 && saved_errno == EINTR) {
+                raw_eintr++;
+            } else if (n == 1) {
+                raw_data++;
+            } else {
+                raw_other++;
+            }
+        } else {
+            if (n == -1 && saved_errno == EINTR) {
+                libc_eintr++;
+            } else if (n == 1) {
+                libc_data++;
+            } else {
+                libc_other++;
+            }
+        }
+        drain_pipe_nonblock(data_pfd[0]);
+    }
+
+    (void)close(data_pfd[0]);
+    (void)close(sync_pfd[1]);
+    (void)close(done_pfd[1]);
+    (void)close(ack_pfd[0]);
+    int ctrl_rc = sw_reap_child(ctrl);
+
+    printf("BLOCKED-WAIT-CTRL-STOP rounds=%d raw_eintr=%d raw_data=%d raw_other=%d libc_eintr=%d libc_data=%d libc_other=%d\n",
+           CTRL_STOP_ROUNDS, raw_eintr, raw_data, raw_other, libc_eintr, libc_data, libc_other);
+    fflush(stdout);
+    return (!sync_err && ctrl_rc == 0 && raw_eintr > 0 && raw_other == 0 && libc_other == 0) ? 0 : 1;
+}
+
+static int raw_ctrl_stop_entry(const char *arg) {
+    (void)arg;
+    return run_raw_ctrl_stop();
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "BLOCKED-WAIT-ERROR usage: blocked-wait-probe [--zero-dev|--zero-read|--rand-read|--uds-ping|--disk-read <path>|--stop-cont <pid>|--signal-wait|<disk-path>]\n");
@@ -1768,6 +2192,15 @@ int main(int argc, char **argv) {
     printf("BLOCKED-WAIT-TSC ticks_per_us=%.2f\n", g_ticks_per_us);
     fflush(stdout);
 
+    int rc_smoke = run_in_child("SMOKE", RAW_SMOKE_WATCHDOG_S, raw_smoke_entry, NULL);
+    if (rc_smoke != 0) {
+        printf("BLOCKED-WAIT-DONE rc_smoke=%d\n", rc_smoke);
+        fflush(stdout);
+        return 1;
+    }
+
+    int rc_ctrl_sig = run_in_child("CTRLSIG", CTRL_SIG_WATCHDOG_S, raw_ctrl_sig_entry, NULL);
+    int rc_ctrl_stop = run_in_child("CTRLSTOP", CTRL_STOP_WATCHDOG_S, raw_ctrl_stop_entry, NULL);
     int rc_a = run_in_child("A", PARTA_WATCHDOG_S, part_a_entry, NULL);
     int rc_a2 = run_in_child("A2", PARTA2_WATCHDOG_S, part_a2_entry, NULL);
     int rc_c1 = run_in_child("C1", PART_WATCHDOG_S, part_c1_entry, NULL);
@@ -1777,8 +2210,10 @@ int main(int argc, char **argv) {
     int rc_bidle = run_in_child("BIDLE", PART_WATCHDOG_S, part_bidle_entry, NULL);
     int rc_bpump = run_in_child("BPUMP", PART_WATCHDOG_S, part_bpump_entry, NULL);
 
-    printf("BLOCKED-WAIT-DONE rc_a=%d rc_a2=%d rc_c1=%d rc_c2=%d rc_bctrl=%d rc_b=%d rc_bidle=%d rc_bpump=%d\n",
-           rc_a, rc_a2, rc_c1, rc_c2, rc_bctrl, rc_b, rc_bidle, rc_bpump);
+    printf("BLOCKED-WAIT-DONE rc_smoke=%d rc_ctrl_sig=%d rc_ctrl_stop=%d rc_a=%d rc_a2=%d rc_c1=%d rc_c2=%d rc_bctrl=%d rc_b=%d rc_bidle=%d rc_bpump=%d\n",
+           rc_smoke, rc_ctrl_sig, rc_ctrl_stop, rc_a, rc_a2, rc_c1, rc_c2, rc_bctrl, rc_b, rc_bidle, rc_bpump);
     fflush(stdout);
-    return (rc_a == 0 && rc_a2 == 0 && rc_c1 == 0 && rc_c2 == 0 && rc_bctrl == 0 && rc_b == 0 && rc_bidle == 0 && rc_bpump == 0) ? 0 : 1;
+    return (rc_smoke == 0 && rc_ctrl_sig == 0 && rc_ctrl_stop == 0
+            && rc_a == 0 && rc_a2 == 0 && rc_c1 == 0 && rc_c2 == 0
+            && rc_bctrl == 0 && rc_b == 0 && rc_bidle == 0 && rc_bpump == 0) ? 0 : 1;
 }
