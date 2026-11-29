@@ -96,6 +96,7 @@ forcekill-wakeup-probe = {}
 sigkill-exit-probe = {}
 spawn-failure-probe = {}
 tiocsctty-probe = {}
+thread-exit-handles-probe = {}
 ffmpeg = {}
 
 # A ferrion-run profile, one per program: ferrion-run-probe is the test helper the

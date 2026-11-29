@@ -320,7 +320,7 @@ pub unsafe fn exit_current_thread(retval: Retval) -> ! {
     // dealloc_thread() or waitval.post() might unmaps the tcb so extract the thread_fd now
     #[cfg(target_os = "redox")]
     let status_fd = {
-        let _guard = redox_rt::signal::tmp_disable_signals();
+        core::mem::forget(redox_rt::signal::tmp_disable_signals());
         let thread_fd = RtTcb::current().thread_fd();
         redox_rt::thread::open_thread_status_for_exit(thread_fd)
     };
@@ -350,6 +350,8 @@ unsafe fn dealloc_thread(thread: &Pthread) {
     unsafe {
         let tcb = thread.tcb_selfref.get().read();
         if !tcb.is_null() {
+            let thr_fd = (&*tcb).os_specific.thr_fd.get().replace(None);
+            drop(thr_fd);
             const MAX_FUNMAP_EINTR_RETRIES: usize = 64;
             let mut finished = false;
             for _ in 0..MAX_FUNMAP_EINTR_RETRIES {

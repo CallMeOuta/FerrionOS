@@ -86,11 +86,9 @@ pub fn open_thread_status_for_exit(thread_fd: &FdGuardUpper) -> FdGuardUpper {
 }
 
 pub unsafe fn exit_this_thread(stack_base: *mut (), stack_size: usize) -> ! {
-    let _guard = crate::signal::tmp_disable_signals();
-    let thread_fd = RtTcb::current().thread_fd();
-
-    // TODO: modify interface so it writes directly to the thread fd?
-    let status_fd = open_thread_status_for_exit(thread_fd);
+    core::mem::forget(crate::signal::tmp_disable_signals());
+    let status_fd = open_thread_status_for_exit(RtTcb::current().thread_fd());
+    drop(unsafe { (*RtTcb::current().thr_fd.get()).take() });
     unsafe { exit_this_thread_inner(stack_base, stack_size, status_fd) }
 }
 
@@ -104,11 +102,13 @@ pub unsafe fn exit_this_thread_inner(
     plain::slice_from_mut_bytes(&mut buf)
         .unwrap()
         .copy_from_slice(&[usize::MAX, stack_base as usize, stack_size]);
-    // TODO: SYS_CALL w/CONSUME
-    if let Err(err) = status_fd.write(&buf) {
+    let raw_status_fd = status_fd.take();
+    crate::current_filetable().retire_consumed_upper(raw_status_fd);
+    if let Err(err) = crate::sys::sys_call_wo(raw_status_fd, &buf, syscall::CallFlags::CONSUME, &[])
+    {
         match classify_thread_exit_error(err) {
-            ThreadExitError::Teardown => wait_for_teardown("write(status)", err),
-            ThreadExitError::Fatal => panic!("thread exit write(status) failed: {err:?}"),
+            ThreadExitError::Teardown => wait_for_teardown("call(status)", err),
+            ThreadExitError::Fatal => panic!("thread exit call(status) failed: {err:?}"),
         }
     }
     unreachable!()

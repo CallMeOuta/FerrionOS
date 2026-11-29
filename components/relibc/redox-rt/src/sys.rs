@@ -770,6 +770,7 @@ pub fn fdcntl(
                 }
                 nfd
             } else {
+                fdtbl_guard.reclaim_retired_upper();
                 fdtbl_guard.get_lowest_available_slot(target)?
             };
 
@@ -782,6 +783,7 @@ pub fn fdcntl(
             let target_fd = if let Some(nfd) = new_fd {
                 nfd
             } else {
+                fdtbl_guard.reclaim_retired_upper();
                 fdtbl_guard.get_lowest_available_slot(target)?
             };
             let _ = fdtbl_guard.get_fd_flags(target_fd)?;
@@ -1147,12 +1149,33 @@ impl FdTbl {
         let mut fd = self.fd.lock();
         fd.take()
     }
+
+    pub fn retire_consumed_upper(&self, fd: usize) {
+        assert!(FdTblInner::is_upper(fd));
+        for _ in 0..=MAX_RETIRE_RECLAIM_YIELDS {
+            {
+                let mut inner = self.inner.lock();
+                if inner.try_retire_consumed_upper(fd) {
+                    return;
+                }
+            }
+            let _ = syscall::sched_yield();
+        }
+        panic!(
+            "retired upper fd table full ({MAX_RETIRED_UPPER_FDS} pending) after {MAX_RETIRE_RECLAIM_YIELDS} yields"
+        );
+    }
 }
+
+const MAX_RETIRED_UPPER_FDS: usize = 256;
+const MAX_RETIRE_RECLAIM_YIELDS: usize = 64;
 
 pub struct FdTblInner {
     posix_fdtbl: PosixFdTbl,
     upper_fdtbl: UpperFdTbl,
     active_count: usize,
+    retired_upper: [usize; MAX_RETIRED_UPPER_FDS],
+    retired_upper_len: usize,
 }
 
 impl FdTblInner {
@@ -1168,7 +1191,39 @@ impl FdTblInner {
             posix_fdtbl: PosixFdTbl::new(),
             upper_fdtbl: UpperFdTbl::new(),
             active_count: 0,
+            retired_upper: [0; MAX_RETIRED_UPPER_FDS],
+            retired_upper_len: 0,
         }
+    }
+
+    pub fn reclaim_retired_upper(&mut self) {
+        let mut i = 0;
+        while i < self.retired_upper_len {
+            let fd = self.retired_upper[i];
+            let probe =
+                unsafe { syscall::syscall3(syscall::SYS_FCNTL, fd, syscall::F_GET_SCHEMEID, 0) };
+            if matches!(probe, Err(Error { errno: EBADF })) {
+                let _ = self.remove(fd);
+                self.retired_upper_len -= 1;
+                self.retired_upper[i] = self.retired_upper[self.retired_upper_len];
+                self.retired_upper[self.retired_upper_len] = 0;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub fn try_retire_consumed_upper(&mut self, fd: usize) -> bool {
+        assert!(Self::is_upper(fd));
+        if self.retired_upper_len > 0 {
+            self.reclaim_retired_upper();
+        }
+        if self.retired_upper_len < MAX_RETIRED_UPPER_FDS {
+            self.retired_upper[self.retired_upper_len] = fd;
+            self.retired_upper_len += 1;
+            return true;
+        }
+        false
     }
 
     pub fn resize(&mut self, size: usize) {
@@ -1313,6 +1368,9 @@ impl FdTblInner {
     }
 
     pub fn add_posix(&mut self, entry: usize, sync_fd: Option<&FdGuardUpper>) -> Result<usize> {
+        if self.active_count >= Self::CONTEXT_MAX_FILES as usize && self.retired_upper_len > 0 {
+            self.reclaim_retired_upper();
+        }
         if self.active_count >= Self::CONTEXT_MAX_FILES as usize {
             return Err(Error::new(EMFILE));
         }
@@ -1326,6 +1384,9 @@ impl FdTblInner {
     }
 
     pub fn insert_upper(&mut self, entry: usize, sync_fd: Option<&FdGuardUpper>) -> Result<usize> {
+        if self.retired_upper_len > 0 {
+            self.reclaim_retired_upper();
+        }
         if self.active_count >= Self::CONTEXT_MAX_FILES as usize {
             return Err(Error::new(EMFILE));
         }
@@ -1353,6 +1414,8 @@ impl FdTblInner {
     ) -> Result<()> {
         const FAST_FD_LIMIT: usize = 4096;
         const FAST_FD_WORDS: usize = FAST_FD_LIMIT / 64;
+
+        self.retired_upper_len = 0;
 
         kernel_filetable_fd.call_wo(&[], CallFlags::empty(), &[FileTableVerb::Refresh as u64])?;
         let _ = kernel_filetable_fd.lseek(0, syscall::SEEK_SET)?;

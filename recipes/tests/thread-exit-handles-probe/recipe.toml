@@ -1,0 +1,10 @@
+[package]
+description = "Checks thread exit and CONSUME call handle cleanup"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -O2 -Wall -Wextra -o "${COOKBOOK_STAGE}/usr/bin/thread-exit-handles-probe" "${COOKBOOK_RECIPE}/thread-exit-handles-probe.c" ${LDFLAGS} -lpthread
+"""

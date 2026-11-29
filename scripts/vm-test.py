@@ -1577,6 +1577,73 @@ def test_fork_filetable(vm, args):
     return True, "multithreaded fork+exec and posix_spawn under descriptor, mmap and malloc churn passed with positive control and zero leftover or KB contexts"
 
 
+def test_thread_exit_handles(vm, args):
+    """Checks that CONSUME calls validate before removing descriptors, that proc status CONSUME exits close the handle without leaking, and that joined and detached pthreads leave zero upper kernel.proc or proc handles behind (use --config desktop)."""
+    passes = (
+        "consume-multi-fd",
+        "consume-status-exit",
+        "consume-status-shared",
+        "pthread-join",
+        "pthread-detached",
+        "process-exit-race",
+    )
+    ok, note = user_probe(vm, args, "thread-exit-handles-probe", passes, timeout=180)
+    problems = []
+    if not ok:
+        problems.append(note)
+
+    since = vm.mark()
+    hold_script = (
+        "rm -f /tmp/teh-go1 /tmp/teh-go2 /tmp/teh-hold.out /tmp/teh-iostat-before.txt /tmp/teh-iostat-after.txt; "
+        "thread-exit-handles-probe --hold-consume-multi /tmp/teh-go1 /tmp/teh-go2 >/tmp/teh-hold.out 2>&1 & "
+        "p=$!; "
+        "sudo sh -c \""
+        "for i in \\$(seq 1 100); do grep -q HOLD_READY /tmp/teh-hold.out && break; sleep 0.1; done; "
+        "cat /scheme/sys/iostat > /tmp/teh-iostat-before.txt; "
+        "touch /tmp/teh-go1; "
+        "for i in \\$(seq 1 100); do grep -q HOLD_AFTER /tmp/teh-hold.out && break; sleep 0.1; done; "
+        "cat /scheme/sys/iostat > /tmp/teh-iostat-after.txt; "
+        "touch /tmp/teh-go2"
+        "\"; "
+        "wait $p; "
+        "echo ===HOLD===; cat /tmp/teh-hold.out; "
+        "echo ===BEFORE===; awk -v pid=$p \"/^[0-9]+: /{f=(\\$1==pid\\\":\\\")} f{print}\" /tmp/teh-iostat-before.txt; "
+        "echo ===AFTER===; awk -v pid=$p \"/^[0-9]+: /{f=(\\$1==pid\\\":\\\")} f{print}\" /tmp/teh-iostat-after.txt; "
+        "echo teh-iostat-end-$?"
+    )
+    vm.type(f"bash -c '{hold_script}'\n")
+    if vm.wait_serial(r"\[sudo\] password|teh-iostat-end-\d", 60, since):
+        if not re.search(r"teh-iostat-end-\d", vm.text(since)):
+            vm.type("\n")
+    found = vm.wait_serial(r"(?s)\n(.*?)teh-iostat-end-(\d+)\s", 90, since)
+    iostat_out = found.group(1) if found else vm.text(since)
+    (vm.out / "thread-exit-handles-iostat.txt").write_text(iostat_out)
+    m_ready = re.search(r"HOLD_READY pid=(\d+) pipe_r=(\d+) pipe_w=(\d+) null_fd=(\d+)", iostat_out)
+    m_after = re.search(r"HOLD_AFTER err=(\d+) pw_open=(\d+) null_open=(\d+) pipe_r=(-?\d+) pipe_r_err=(\d+)", iostat_out)
+    m_sections = re.search(r"(?s)===BEFORE===\r?\n(.*?)===AFTER===\r?\n(.*)", iostat_out)
+    if not m_ready or not m_after or not m_sections:
+        problems.append(f"iostat hold check incomplete; see {vm.out / 'thread-exit-handles-iostat.txt'}")
+    else:
+        pipe_w = m_ready.group(3)
+        null_fd = m_ready.group(4)
+        before_sec, after_sec = m_sections.group(1), m_sections.group(2)
+        before_has_pw = re.search(rf"(?m)^\s+{pipe_w}:\s+", before_sec) is not None
+        after_has_pw = re.search(rf"(?m)^\s+{pipe_w}:\s+", after_sec) is not None
+        after_has_null = re.search(rf"(?m)^\s+{null_fd}:\s+", after_sec) is not None
+        if m_after.group(1) != "22" or m_after.group(2) != "1" or m_after.group(3) != "1":
+            problems.append(
+                f"multi-fd CONSUME hold mismatch (err={m_after.group(1)}, pw_open={m_after.group(2)}, null_open={m_after.group(3)}, pipe_r={m_after.group(4)}/{m_after.group(5)}); see {vm.out / 'thread-exit-handles-iostat.txt'}"
+            )
+        if not before_has_pw or not after_has_pw or not after_has_null:
+            problems.append(
+                f"iostat missing fd across multi-fd CONSUME (before_pw={before_has_pw}, after_pw={after_has_pw}, after_null={after_has_null}); see {vm.out / 'thread-exit-handles-iostat.txt'}"
+            )
+
+    if problems:
+        return False, "; ".join(problems)
+    return True, "CONSUME validation, proc status CONSUME exit, and joined/detached pthread handle cleanup all passed with iostat verification"
+
+
 def test_exec_handles(vm, args):
     """Checks that an exec'd or spawned program from a single-threaded or multithreaded parent, or through ferrion-run and ferrion-scoped, holds only the runtime handles exec gives it and that exec ends sibling threads before the new program runs (use --config desktop)."""
     passes = (
@@ -12936,6 +13003,7 @@ TESTS["jit-signal"] = test_jit_signal
 TESTS["fdtable-race"] = test_fdtable_race
 TESTS["fork-filetable"] = test_fork_filetable
 TESTS["exec-handles"] = test_exec_handles
+TESTS["thread-exit-handles"] = test_thread_exit_handles
 TESTS["forcekill-wakeup"] = test_forcekill_wakeup
 TESTS["sigkill-exit"] = test_sigkill_exit
 TESTS["spawn-failure"] = test_spawn_failure
