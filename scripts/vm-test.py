@@ -4617,6 +4617,13 @@ def run_desktop_gpu(args, out):
     return check(args, out, VM, root_shell, run_status)
 
 
+def run_gpu_dmabuf_client(args, out):
+    """Checks zwp_linux_dmabuf_v1 and wp_linux_drm_syncobj_v1 client import, explicit sync, bounds and disconnect cleanup on Venus; use --config wm-columns."""
+    from gpu_dmabuf_client import run_gpu_dmabuf_client as check
+
+    return check(args, out, VM, root_shell, run_status)
+
+
 def test_shm_read_back(vm, args):
     """Reads through a descriptor what a shared mapping wrote, while mapped and after munmap; size must stay."""
     if not root_shell(vm, args.timeout):
@@ -14498,6 +14505,7 @@ OWN_IMAGE["display-edid-override"] = run_display_edid_override
 OWN_IMAGE["display-mode-policy"] = run_display_mode_policy
 OWN_IMAGE["gpu-heads"] = run_gpu_heads
 OWN_IMAGE["desktop-gpu"] = run_desktop_gpu
+OWN_IMAGE["gpu-dmabuf-client"] = run_gpu_dmabuf_client
 OWN_IMAGE["mkfs-reuse"] = test_mkfs_reuse
 OWN_IMAGE["boot-gc-generation"] = test_boot_gc_generation
 OWN_IMAGE["x2apic-cpus"] = test_x2apic_cpus

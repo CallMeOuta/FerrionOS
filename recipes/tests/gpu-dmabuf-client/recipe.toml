@@ -1,0 +1,14 @@
+[package]
+description = "Wayland client probe for zwp_linux_dmabuf_v1 and wp_linux_drm_syncobj_v1 on Virtio-GPU Venus"
+dependencies = ["mesa", "libglvnd"]
+
+[build]
+template = "custom"
+dependencies = ["mesa", "libglvnd", "libdrm"]
+script = """
+DYNAMIC_INIT
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror "${COOKBOOK_RECIPE}/main.c" \
+    ${LDFLAGS} $("${PKG_CONFIG}" --cflags --libs gbm libdrm egl glesv2) -o gpu-dmabuf-client
+mkdir -p "${COOKBOOK_STAGE}/usr/bin"
+cp gpu-dmabuf-client "${COOKBOOK_STAGE}/usr/bin/"
+"""
