@@ -9,7 +9,7 @@ use std::process::{Child, Command};
 use std::str;
 use std::time::{Duration, Instant};
 
-use libc::{EAGAIN, O_NOCTTY, O_NONBLOCK, grantpt, ptsname, unlockpt};
+use libc::{grantpt, ptsname, unlockpt, EAGAIN, O_NOCTTY, O_NONBLOCK};
 
 const _MAN_PAGE: &str = /* @MANSTART{getty} */
     r#"
@@ -294,8 +294,6 @@ fn daemon(tty: &mut File, clear: bool, contain: bool, stderr: &mut Stderr) {
                     return Err(io::Error::last_os_error());
                 }
 
-                // FIXME enable this once redox supports controlling ttys
-                #[cfg(not(target_os = "redox"))]
                 if libc::ioctl(0, libc::TIOCSCTTY, 1) != 0 {
                     return Err(io::Error::last_os_error());
                 }

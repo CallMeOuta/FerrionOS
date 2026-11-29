@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use libredox::protocol::{ProcCall, ProcKillTarget};
+use libredox::protocol::PidfdCall;
 use redox_termios::*;
 use scheme_utils::FpathWriter;
 use syscall::error::Result;
@@ -168,56 +168,17 @@ impl Pty {
 
             if isig {
                 if is_cc(b, VINTR) && !is_vdisable(VINTR) {
-                    if let Some(fd) = &self.pgrp_handle {
-                        let _ = Pty::kill(
-                            fd,
-                            ProcKillTarget::ThisGroup,
-                            libredox::flag::SIGINT as usize,
-                        );
-                    } else if self.pgrp != 0 {
-                        // TODO remove fallback after cap-based migration complete
-                        let _ = libredox::call::kill(
-                            -(self.pgrp as isize) as usize,
-                            libredox::flag::SIGINT as _,
-                        );
-                    }
-
+                    self.signal_foreground(libredox::flag::SIGINT as u32);
                     b = 0;
                 }
 
                 if is_cc(b, VQUIT) && !is_vdisable(VQUIT) {
-                    if let Some(fd) = &self.pgrp_handle {
-                        let _ = Pty::kill(
-                            fd,
-                            ProcKillTarget::ThisGroup,
-                            libredox::flag::SIGQUIT as usize,
-                        );
-                    } else if self.pgrp != 0 {
-                        // TODO remove fallback after cap-based migration complete
-                        let _ = libredox::call::kill(
-                            -(self.pgrp as isize) as usize,
-                            libredox::flag::SIGQUIT as _,
-                        );
-                    }
-
+                    self.signal_foreground(libredox::flag::SIGQUIT as u32);
                     b = 0;
                 }
 
                 if is_cc(b, VSUSP) && !is_vdisable(VSUSP) {
-                    if let Some(fd) = &self.pgrp_handle {
-                        let _ = Pty::kill(
-                            fd,
-                            ProcKillTarget::ThisGroup,
-                            libredox::flag::SIGTSTP as usize,
-                        );
-                    } else if self.pgrp != 0 {
-                        // TODO remove fallback after cap-based migration complete
-                        let _ = libredox::call::kill(
-                            -(self.pgrp as isize) as usize,
-                            libredox::flag::SIGTSTP as _,
-                        );
-                    }
-
+                    self.signal_foreground(libredox::flag::SIGTSTP as u32);
                     b = 0;
                 }
             }
@@ -355,18 +316,16 @@ impl Pty {
 
     pub fn signal_foreground(&self, sig: u32) {
         if let Some(fd) = &self.pgrp_handle {
-            let _ = Pty::kill(fd, ProcKillTarget::ThisGroup, sig as usize);
-        } else if self.pgrp != 0 {
-            let _ = libredox::call::kill(-(self.pgrp as isize) as usize, sig);
+            let _ = Pty::kill(fd, sig as usize);
         }
     }
 
-    fn kill(fd: &libredox::Fd, target: ProcKillTarget, sig: usize) -> Result<()> {
+    fn kill(fd: &libredox::Fd, sig: usize) -> Result<()> {
         Ok(fd
             .call_wo(
                 &[],
                 CallFlags::empty(),
-                &[ProcCall::Kill as u64, target.raw() as u64, sig as u64],
+                &[PidfdCall::SendSignal as u64, sig as u64],
             )
             .map(|_| ())?)
     }

@@ -524,9 +524,17 @@ struct Pgrp {
     processes: Vec<Weak<RefCell<Process>>>,
 }
 
+#[derive(Debug)]
+struct ControllingTerm {
+    _fd: FdGuard,
+    dev: u64,
+    ino: u64,
+    pty_id: Option<usize>,
+}
+
 struct Session {
     process_count: usize,
-    controlling_term: Option<FdGuard>,
+    controlling_term: Option<ControllingTerm>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -574,10 +582,20 @@ enum Handle {
     Proc(ProcessId),
 
     // An object handle representing what a caller can do to a process.
-    ProcObj(ProcessId),
+    ProcObj {
+        pid: ProcessId,
+        creator_sid: ProcessId,
+        creator_euid: u32,
+        creator_ruid: u32,
+    },
 
     // An object handle representing what a caller can do to a process group.
-    PgrpObj(ProcessId),
+    PgrpObj {
+        pgid: ProcessId,
+        creator_sid: ProcessId,
+        creator_euid: u32,
+        creator_ruid: u32,
+    },
 
     // Needs to be weak so the thread is owned only by the process. Otherwise there would be a
     // cyclic reference since the underlying context's file table almost certainly contains the
@@ -668,6 +686,33 @@ impl<'a> ProcScheme<'a> {
         self.next_id.0 += 1;
         id
     }
+    fn parse_pty_id(fd: &FdGuard) -> Option<usize> {
+        let mut path_buf = [0u8; 64];
+        let len = syscall::fpath(fd.as_raw_fd(), &mut path_buf).ok()?;
+        let path = core::str::from_utf8(&path_buf[..len]).ok()?;
+        let id_str = path.strip_prefix("/scheme/pty/")?;
+        id_str.parse::<usize>().ok()
+    }
+    fn session_signal_allowed(
+        &self,
+        creator_sid: ProcessId,
+        creator_euid: u32,
+        creator_ruid: u32,
+        target: &Process,
+    ) -> Result<()> {
+        if target.sid != creator_sid {
+            return Err(Error::new(EPERM));
+        }
+        if creator_euid != 0
+            && target.ruid != creator_ruid
+            && target.ruid != creator_euid
+            && target.suid != creator_ruid
+            && target.suid != creator_euid
+        {
+            return Err(Error::new(EPERM));
+        }
+        Ok(())
+    }
     fn on_sendfd(
         &mut self,
         socket: &Socket,
@@ -750,19 +795,26 @@ impl<'a> ProcScheme<'a> {
                 *st = Handle::Proc(INIT_PID);
                 Response::ok(0, req)
             }
-            Handle::ProcObj(pid) => {
+            Handle::ProcObj { pid, .. } => {
                 let metadata = req.metadata();
-                match ProcCall::try_from_raw(metadata[0] as usize) {
+                let raw_meta = metadata.first().copied().unwrap_or(0);
+                let verb_raw = (raw_meta & 0xffff_ffff) as usize;
+                match ProcCall::try_from_raw(verb_raw) {
                     Some(ProcCall::ControlTerm) => {
-                        let Some(caller_proc_rc) = self.processes.get(&pid) else {
-                            return Response::new(Err(Error::new(EINVAL)), req);
-                        };
-                        let caller_proc = caller_proc_rc.borrow_mut();
-                        // Only a session leader should be able to acquire a controlling terminal
-                        if caller_proc.pgid != caller_proc.pid && caller_proc.sid != caller_proc.pid
-                        {
+                        if ProcessId(req.caller().pid) != pid {
                             return Response::new(Err(Error::new(EPERM)), req);
                         }
+                        let caller_euid = {
+                            let Some(caller_proc_rc) = self.processes.get(&pid) else {
+                                return Response::new(Err(Error::new(EINVAL)), req);
+                            };
+                            let caller_proc = caller_proc_rc.borrow();
+                            // Only a session leader should be able to acquire a controlling terminal
+                            if caller_proc.sid != caller_proc.pid {
+                                return Response::new(Err(Error::new(EPERM)), req);
+                            }
+                            caller_proc.euid
+                        };
                         let mut fd_out = usize::MAX;
                         if let Err(e) = req.obtain_fd(
                             socket,
@@ -771,34 +823,50 @@ impl<'a> ProcScheme<'a> {
                         ) {
                             return Response::new(Err(e), req);
                         };
+                        let cont_term_fd = FdGuard::new(fd_out);
                         // Only 0 and 1 are valid values for `arg` in `ioctl(fd, TIOCSCTTY, arg)`
-                        let should_steal = match req.num_fds() {
+                        let should_steal = match raw_meta >> 32 {
                             0 => false,
                             1 => true,
                             _ => return Response::new(Err(Error::new(EINVAL)), req),
                         };
+                        let mut stat = syscall::Stat::default();
+                        if cont_term_fd.fstat(&mut stat).is_err() {
+                            return Response::new(Err(Error::new(ENOTTY)), req);
+                        }
+                        let dev = stat.st_dev;
+                        let ino = stat.st_ino;
+                        let pty_id = Self::parse_pty_id(&cont_term_fd);
                         // Can only assign a controlling terminal if the calling session doesn't have one
                         if let Some(session) = self.sessions.get(&pid)
-                            && session.controlling_term.is_some()
+                            && let Some(term) = &session.controlling_term
                         {
-                            return Response::new(Err(Error::new(EINVAL)), req);
+                            if term.dev == dev && term.ino == ino {
+                                return Response::ok(0, req);
+                            }
+                            return Response::new(Err(Error::new(EPERM)), req);
                         }
                         // Search through all sessions to see if the terminal already belongs to a different one
-                        for (sid, session) in &mut self.sessions {
-                            // Found a session that already has `fd_out` as its controlling terminal
-                            if let Some(term) = &session.controlling_term
-                                && term.as_raw_fd() == fd_out
-                            {
-                                if should_steal {
-                                    // Remove controlling terminal from the session we are stealing from
+                        let existing_sid = self.sessions.iter().find_map(|(sid, session)| {
+                            session
+                                .controlling_term
+                                .as_ref()
+                                .filter(|term| term.dev == dev && term.ino == ino)
+                                .map(|_| *sid)
+                        });
+                        if let Some(other_sid) = existing_sid {
+                            if should_steal && caller_euid == 0 {
+                                // Remove controlling terminal from the session we are stealing from
+                                if let Some(session) = self.sessions.get_mut(&other_sid) {
                                     session.controlling_term = None;
-                                    let other_proc_rc = self.processes.get(sid).expect("exists");
-                                    let other_proc = other_proc_rc.borrow_mut();
+                                }
+                                if let Some(other_proc_rc) = self.processes.get(&other_sid) {
+                                    let other_pid = other_proc_rc.borrow().pid;
                                     // Send signals to the session leader we are stealing from
                                     for signal in [SIGCONT, SIGHUP] {
                                         let _ = self.on_send_sig(
-                                            other_proc.pid,
-                                            KillTarget::Proc(other_proc.pid),
+                                            other_pid,
+                                            KillTarget::Proc(other_pid),
                                             signal as u8,
                                             &mut false,
                                             KillMode::Idempotent,
@@ -807,18 +875,21 @@ impl<'a> ProcScheme<'a> {
                                             awoken,
                                         );
                                     }
-                                } else {
-                                    // `arg` was 0 so not allowed to steal
-                                    return Response::new(Err(Error::new(EPERM)), req);
                                 }
-                                // no need to keep searching
-                                // a terminal can only belong to one session as controlling terminal
-                                break;
+                            } else {
+                                // `arg` was 0 so not allowed to steal
+                                return Response::new(Err(Error::new(EPERM)), req);
                             }
                         }
-                        let cont_term = FdGuard::new(fd_out);
-                        let session = self.sessions.get_mut(&pid).expect("exists");
-                        session.controlling_term = Some(cont_term);
+                        let Some(session) = self.sessions.get_mut(&pid) else {
+                            return Response::new(Err(Error::new(ESRCH)), req);
+                        };
+                        session.controlling_term = Some(ControllingTerm {
+                            _fd: cont_term_fd,
+                            dev,
+                            ino,
+                            pty_id,
+                        });
                         Response::ok(0, req)
                     }
                     _ => Response::err(EINVAL, req),
@@ -1036,13 +1107,93 @@ impl<'a> ProcScheme<'a> {
                 if ProcessId(ctx.pid) != pid {
                     return Err(Error::new(EACCES));
                 }
-                // The process needs to exist
-                let Some(caller_proc_rc) = self.processes.get(&pid) else {
-                    return Err(Error::new(EINVAL));
+                let (caller_sid, caller_euid, caller_ruid) = {
+                    // The process needs to exist
+                    let Some(caller_proc_rc) = self.processes.get(&pid) else {
+                        return Err(Error::new(EINVAL));
+                    };
+                    let caller_proc = caller_proc_rc.borrow();
+                    (caller_proc.sid, caller_proc.euid, caller_proc.ruid)
                 };
-                let caller_proc = caller_proc_rc.borrow();
+                if let Some(rest) = path.strip_prefix("pgrp-for/") {
+                    if caller_euid != 0 {
+                        return Err(Error::new(EACCES));
+                    }
+                    let mut parts = rest.split('/');
+                    let Some(setter_str) = parts.next() else {
+                        return Err(Error::new(EINVAL));
+                    };
+                    let Some(pgid_str) = parts.next() else {
+                        return Err(Error::new(EINVAL));
+                    };
+                    let Some(pty_str) = parts.next() else {
+                        return Err(Error::new(EINVAL));
+                    };
+                    if parts.next().is_some() {
+                        return Err(Error::new(EINVAL));
+                    }
+                    let setter_pid = ProcessId(
+                        setter_str
+                            .parse::<usize>()
+                            .map_err(|_| Error::new(EINVAL))?,
+                    );
+                    let target_pgid =
+                        ProcessId(pgid_str.parse::<usize>().map_err(|_| Error::new(EINVAL))?);
+                    let pty_id = pty_str.parse::<usize>().map_err(|_| Error::new(EINVAL))?;
+                    let (setter_sid, setter_euid, setter_ruid) = {
+                        let setter_rc = self.processes.get(&setter_pid).ok_or(Error::new(ESRCH))?;
+                        let setter = setter_rc.borrow();
+                        (setter.sid, setter.euid, setter.ruid)
+                    };
+                    let owns_pty = self
+                        .sessions
+                        .get(&setter_sid)
+                        .and_then(|s| s.controlling_term.as_ref())
+                        .is_some_and(|term| term.pty_id == Some(pty_id));
+                    if !owns_pty {
+                        return Err(Error::new(ENOTTY));
+                    }
+                    let pgrp_rc = self.groups.get(&target_pgid).ok_or(Error::new(ESRCH))?;
+                    let pgrp = pgrp_rc.borrow();
+                    let mut saw_member = false;
+                    let mut allowed = false;
+                    let mut last_err = Error::new(EPERM);
+                    for weak in &pgrp.processes {
+                        let Some(member_rc) = weak.upgrade() else {
+                            continue;
+                        };
+                        saw_member = true;
+                        match self.session_signal_allowed(
+                            setter_sid,
+                            setter_euid,
+                            setter_ruid,
+                            &member_rc.borrow(),
+                        ) {
+                            Ok(()) => {
+                                allowed = true;
+                                break;
+                            }
+                            Err(err) => last_err = err,
+                        }
+                    }
+                    if !saw_member {
+                        return Err(Error::new(ESRCH));
+                    }
+                    if !allowed {
+                        return Err(last_err);
+                    }
+                    return Ok(OpenResult::ThisScheme {
+                        number: self.handles.insert(Handle::PgrpObj {
+                            pgid: target_pgid,
+                            creator_sid: setter_sid,
+                            creator_euid: setter_euid,
+                            creator_ruid: setter_ruid,
+                        }),
+                        flags: NewFdFlags::empty(),
+                    });
+                }
                 // Only a session leader should be able to create a new handle
-                if caller_proc.sid != caller_proc.pid {
+                if caller_sid != pid {
                     return Err(Error::new(EPERM));
                 }
                 if let Some(rest) = path.strip_prefix("child/")
@@ -1054,11 +1205,16 @@ impl<'a> ProcScheme<'a> {
                     {
                         let proc = proc_rc.borrow();
                         // Target process needs to be in the same session
-                        if caller_proc.sid != proc.sid {
+                        if caller_sid != proc.sid {
                             return Err(Error::new(EPERM));
                         }
                         Ok(OpenResult::ThisScheme {
-                            number: self.handles.insert(Handle::ProcObj(ProcessId(number))),
+                            number: self.handles.insert(Handle::ProcObj {
+                                pid: ProcessId(number),
+                                creator_sid: caller_sid,
+                                creator_euid: caller_euid,
+                                creator_ruid: caller_ruid,
+                            }),
                             flags: NewFdFlags::empty(),
                         })
                     } else {
@@ -1071,23 +1227,25 @@ impl<'a> ProcScheme<'a> {
                         && let Some(pgrp_rc) = self.groups.get(&ProcessId(number))
                     {
                         let pgrp = pgrp_rc.borrow();
-                        let first = &pgrp
-                            .processes
-                            .first()
-                            .expect("not empty")
-                            .upgrade()
-                            .expect("exists");
+                        let Some(first) = pgrp.processes.iter().find_map(Weak::upgrade) else {
+                            return Err(Error::new(ESRCH));
+                        };
                         // Target process group needs to be in the same session
-                        if caller_proc.sid != first.borrow().sid {
+                        if caller_sid != first.borrow().sid {
                             return Err(Error::new(EPERM));
                         }
-                        if let Some(session) = self.sessions.get(&caller_proc.sid)
+                        if let Some(session) = self.sessions.get(&caller_sid)
                             && session.controlling_term.is_none()
                         {
                             return Err(Error::new(ENOTTY));
                         }
                         Ok(OpenResult::ThisScheme {
-                            number: self.handles.insert(Handle::PgrpObj(ProcessId(number))),
+                            number: self.handles.insert(Handle::PgrpObj {
+                                pgid: ProcessId(number),
+                                creator_sid: caller_sid,
+                                creator_euid: caller_euid,
+                                creator_ruid: caller_ruid,
+                            }),
                             flags: NewFdFlags::empty(),
                         })
                     } else {
@@ -1133,7 +1291,7 @@ impl<'a> ProcScheme<'a> {
                 buf[..len].copy_from_slice(&src_buf[..len]);
                 Ok(len)
             }
-            Handle::ProcObj(pid) | Handle::PgrpObj(pid) => {
+            Handle::ProcObj { pid, .. } | Handle::PgrpObj { pgid: pid, .. } => {
                 let dst_buf = buf
                     .get_mut(..size_of::<usize>())
                     .and_then(|b| <&mut [u8; size_of::<usize>()]>::try_from(b).ok())
@@ -1158,14 +1316,36 @@ impl<'a> ProcScheme<'a> {
                         flags: NewFdFlags::empty(),
                     })
                 }
-                b"proc-obj" => Ok(OpenResult::ThisScheme {
-                    number: self.handles.insert(Handle::ProcObj(pid)),
-                    flags: NewFdFlags::empty(),
-                }),
-                b"pgrp-obj" => Ok(OpenResult::ThisScheme {
-                    number: self.handles.insert(Handle::PgrpObj(pid)),
-                    flags: NewFdFlags::empty(),
-                }),
+                b"proc-obj" => {
+                    let (creator_sid, creator_euid, creator_ruid) = {
+                        let proc = self.processes.get(&pid).ok_or(Error::new(ESRCH))?.borrow();
+                        (proc.sid, proc.euid, proc.ruid)
+                    };
+                    Ok(OpenResult::ThisScheme {
+                        number: self.handles.insert(Handle::ProcObj {
+                            pid,
+                            creator_sid,
+                            creator_euid,
+                            creator_ruid,
+                        }),
+                        flags: NewFdFlags::empty(),
+                    })
+                }
+                b"pgrp-obj" => {
+                    let (pgid, creator_sid, creator_euid, creator_ruid) = {
+                        let proc = self.processes.get(&pid).ok_or(Error::new(ESRCH))?.borrow();
+                        (proc.pgid, proc.sid, proc.euid, proc.ruid)
+                    };
+                    Ok(OpenResult::ThisScheme {
+                        number: self.handles.insert(Handle::PgrpObj {
+                            pgid,
+                            creator_sid,
+                            creator_euid,
+                            creator_ruid,
+                        }),
+                        flags: NewFdFlags::empty(),
+                    })
+                }
                 b"new-thread" => {
                     let thread = self.new_thread(pid)?;
                     Ok(OpenResult::ThisScheme {
@@ -1202,8 +1382,8 @@ impl<'a> ProcScheme<'a> {
             | Handle::Ps(_)
             | Handle::ProcCredsCapability
             | Handle::SchemeRoot
-            | Handle::ProcObj(_)
-            | Handle::PgrpObj(_) => Err(Error::new(EBADF)),
+            | Handle::ProcObj { .. }
+            | Handle::PgrpObj { .. } => Err(Error::new(EBADF)),
         }
     }
     fn on_call(
@@ -1421,7 +1601,12 @@ impl<'a> ProcScheme<'a> {
                     ProcCall::ControlTerm => Response::ready_err(EINVAL, op),
                 }
             }
-            Handle::ProcObj(fd_pid) => {
+            Handle::ProcObj {
+                pid: fd_pid,
+                creator_sid,
+                creator_euid,
+                creator_ruid,
+            } => {
                 let Some(verb) = PidfdCall::try_from_raw(metadata[0] as usize) else {
                     log::trace!("Invalid proc call: {metadata:?}");
                     return Response::ready_err(EINVAL, op);
@@ -1433,6 +1618,17 @@ impl<'a> ProcScheme<'a> {
                         else {
                             return Response::ready_err(EINVAL, op);
                         };
+                        let Some(target_rc) = self.processes.get(&fd_pid) else {
+                            return Response::ready_err(ESRCH, op);
+                        };
+                        if let Err(err) = self.session_signal_allowed(
+                            creator_sid,
+                            creator_euid,
+                            creator_ruid,
+                            &target_rc.borrow(),
+                        ) {
+                            return Response::ready_err(err.errno, op);
+                        }
                         // FerrionOS: the process that sends through the handle is the sender, so
                         // kill()'s permission check applies to its credentials.
                         Ready(Response::new(
@@ -1452,7 +1648,12 @@ impl<'a> ProcScheme<'a> {
                     }
                 }
             }
-            Handle::PgrpObj(fd_pgid) => {
+            Handle::PgrpObj {
+                pgid: fd_pgid,
+                creator_sid,
+                creator_euid,
+                creator_ruid,
+            } => {
                 let Some(verb) = PidfdCall::try_from_raw(metadata[0] as usize) else {
                     log::trace!("Invalid proc call: {metadata:?}");
                     return Response::ready_err(EINVAL, op);
@@ -1478,7 +1679,20 @@ impl<'a> ProcScheme<'a> {
                                 // TODO remove process if they have been dropped
                                 continue;
                             };
-                            let target = KillTarget::Proc(proc_rc.borrow().pid);
+                            let member_pid = {
+                                let member = proc_rc.borrow();
+                                if let Err(err) = self.session_signal_allowed(
+                                    creator_sid,
+                                    creator_euid,
+                                    creator_ruid,
+                                    &member,
+                                ) {
+                                    err_opt = Some(err);
+                                    continue;
+                                }
+                                member.pid
+                            };
+                            let target = KillTarget::Proc(member_pid);
                             match self.on_send_sig(
                                 ProcessId(caller.pid),
                                 target,

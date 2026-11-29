@@ -1,13 +1,17 @@
 //! "pgrp" resource for the `pty` scheme.
 //! Allows the process group (pgrp) to be changed.
 use std::cell::RefCell;
-use std::rc::Weak;
+use std::rc::{Rc, Weak};
 
-use syscall::error::{Error, Result, EBADF, EINVAL, EPIPE};
+use syscall::error::{Error, Result, EBADF, EINVAL, EPERM, EPIPE};
 use syscall::flag::{EventFlags, F_GETFL, F_SETFL, O_ACCMODE};
 
 use crate::pty::Pty;
 use crate::resource::Resource;
+
+extern "C" {
+    fn redox_cur_procfd_v0() -> usize;
+}
 
 /// Read side of a pipe
 pub struct PtyPgrp {
@@ -18,6 +22,38 @@ pub struct PtyPgrp {
 impl PtyPgrp {
     pub fn new(pty: Weak<RefCell<Pty>>, flags: usize) -> Self {
         PtyPgrp { pty, flags }
+    }
+
+    pub fn set_pgrp_for_caller(
+        pty_lock: &Rc<RefCell<Pty>>,
+        caller_pid: usize,
+        new_pgrp: usize,
+    ) -> Result<()> {
+        if new_pgrp == 0 {
+            return Err(Error::new(EINVAL));
+        }
+        let pty_id = pty_lock.borrow().id;
+        let procfd = unsafe { redox_cur_procfd_v0() };
+        let path = format!("pgrp-for/{caller_pid}/{new_pgrp}/{pty_id}");
+        let handle_fd = libredox::call::openat(procfd, &path, libredox::flag::O_CLOEXEC, 0)
+            .map_err(|e| Error::new(e.errno()))?;
+        let mut pty = pty_lock.borrow_mut();
+        pty.pgrp_handle = Some(libredox::Fd::new(handle_fd));
+        pty.pgrp = new_pgrp;
+        Ok(())
+    }
+
+    pub fn write_for_caller(&mut self, buf: &[u8], caller_pid: usize) -> Result<usize> {
+        let Some(pty_lock) = self.pty.upgrade() else {
+            return Err(Error::new(EPIPE));
+        };
+        let new_pgrp = u32::from_ne_bytes(
+            buf.get(..4)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                .ok_or(Error::new(EBADF))?,
+        ) as usize;
+        Self::set_pgrp_for_caller(&pty_lock, caller_pid, new_pgrp)?;
+        Ok(4)
     }
 }
 
@@ -56,23 +92,12 @@ impl Resource for PtyPgrp {
         }
     }
 
-    // TODO should no longer be used after removal of pty.pgrp
-    // sendfd should be used instead
-    fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        if let Some(pty_lock) = self.pty.upgrade() {
-            let mut pty = pty_lock.borrow_mut();
+    fn write(&mut self, _buf: &[u8]) -> Result<usize> {
+        Err(Error::new(EPERM))
+    }
 
-            let new_pgrp = u32::from_ne_bytes(
-                buf.get(..4)
-                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
-                    .ok_or(Error::new(EBADF))?,
-            );
-            pty.pgrp = new_pgrp as usize;
-
-            Ok(4)
-        } else {
-            Err(Error::new(EPIPE))
-        }
+    fn write_with_caller(&mut self, buf: &[u8], caller_pid: usize) -> Result<usize> {
+        self.write_for_caller(buf, caller_pid)
     }
 
     fn sync(&mut self) -> Result<()> {

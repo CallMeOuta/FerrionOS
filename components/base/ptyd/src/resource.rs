@@ -13,6 +13,9 @@ pub trait Resource {
     fn path(&mut self, buf: &mut [u8]) -> Result<usize>;
     fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
     fn write(&mut self, buf: &[u8]) -> Result<usize>;
+    fn write_with_caller(&mut self, buf: &[u8], _caller_pid: usize) -> Result<usize> {
+        self.write(buf)
+    }
     fn sync(&mut self) -> Result<()>;
     fn fcntl(&mut self, cmd: usize, arg: usize) -> Result<usize>;
     fn fevent(&mut self) -> Result<EventFlags>;

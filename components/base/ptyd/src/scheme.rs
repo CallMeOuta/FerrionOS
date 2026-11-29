@@ -1,4 +1,4 @@
-use std::cell::{RefCell, RefMut};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::str;
@@ -7,7 +7,7 @@ use libredox::protocol::TtyCall;
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult, Socket};
 use syscall::data::Stat;
-use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, ENOENT};
+use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, ENOENT, EPIPE};
 use syscall::flag::{EventFlags, MODE_CHR};
 use syscall::schemev2::NewFdFlags;
 use syscall::FobtainFdFlags;
@@ -177,10 +177,10 @@ impl SchemeSync for PtyScheme {
         buf: &[u8],
         _offset: u64,
         _fcntl_flags: u32,
-        _ctx: &CallerCtx,
+        ctx: &CallerCtx,
     ) -> Result<usize> {
         let handle = self.get_resource_mut(id)?;
-        handle.write(buf)
+        handle.write_with_caller(buf, ctx.pid)
     }
 
     fn fcntl(&mut self, id: usize, cmd: usize, arg: usize, _ctx: &CallerCtx) -> Result<usize> {
@@ -203,9 +203,11 @@ impl SchemeSync for PtyScheme {
 
         match handle {
             Handle::SchemeRoot => return Err(Error::new(EBADF)),
-            Handle::Resource(_res) => {
+            Handle::Resource(res) => {
+                let ino = res.pty().upgrade().map_or(0, |pty| pty.borrow().id as u64);
                 *stat = Stat {
                     st_mode: MODE_CHR | 0o666,
+                    st_ino: ino,
                     ..Default::default()
                 };
             }
@@ -228,7 +230,7 @@ impl SchemeSync for PtyScheme {
         id: usize,
         payload: &mut [u8],
         metadata: &[u64],
-        _ctx: &CallerCtx, // Only pid and id are correct here, uid/gid are not used
+        ctx: &CallerCtx, // Only pid and id are correct here, uid/gid are not used
     ) -> Result<usize> {
         const REQ_READ: u64 = 0;
         const REQ_WRITE: u64 = 1;
@@ -297,7 +299,7 @@ impl SchemeSync for PtyScheme {
                 let mut pgrp = PtyPgrp::new(old_resource.pty(), old_resource.flags());
                 match request {
                     REQ_READ => pgrp.read(payload),
-                    REQ_WRITE => pgrp.write(payload),
+                    REQ_WRITE => pgrp.write_for_caller(payload, ctx.pid),
                     _ => Err(Error::new(EINVAL)),
                 }
             }
@@ -312,6 +314,7 @@ impl SchemeSync for PtyScheme {
         }
     }
     fn on_sendfd(&mut self, sendfd_request: &redox_scheme::SendFdRequest) -> Result<usize> {
+        let caller = sendfd_request.caller();
         let handle = self
             .handles
             .get(&sendfd_request.id())
@@ -320,10 +323,9 @@ impl SchemeSync for PtyScheme {
             Handle::Resource(resource) => {
                 let mut new_fds = [usize::MAX];
                 sendfd_request.obtain_fd(&self.socket, FobtainFdFlags::empty(), &mut new_fds)?;
-                let object_handle = libredox::Fd::new(new_fds[0]);
-                let pty_lock = resource.pty().upgrade().expect("all resources have a pty");
-                let mut pty: RefMut<Pty> = pty_lock.borrow_mut();
-                pty.pgrp_handle = Some(object_handle);
+                let _sent_handle = libredox::Fd::new(new_fds[0]);
+                let pty_lock = resource.pty().upgrade().ok_or(Error::new(EPIPE))?;
+                PtyPgrp::set_pgrp_for_caller(&pty_lock, caller.pid, caller.pid)?;
                 Ok(new_fds.len())
             }
             Handle::SchemeRoot => Err(Error::new(EBADF)),

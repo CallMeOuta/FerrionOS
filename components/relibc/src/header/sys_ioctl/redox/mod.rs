@@ -161,7 +161,7 @@ pub unsafe fn ioctl_inner(fd: c_int, request: c_ulong, out: *mut c_void) -> Resu
                         proc_obj,
                         &(fd as usize).to_ne_bytes(),
                         CallFlags::FD | CallFlags::FD_CLONE,
-                        &[ProcCall::ControlTerm as u64, should_steal],
+                        &[(ProcCall::ControlTerm as u64) | (should_steal << 32)],
                     );
                     let _ = redox_rt::sys::close(proc_obj);
                     ctrl_res?;
