@@ -26,7 +26,9 @@ use crate::{
     syscall::usercopy::UserSliceRw,
 };
 
-use crate::syscall::error::{Error, Result, EAGAIN, EBADF, EEXIST, EINVAL, EMFILE, ENOMEM, ESRCH};
+use crate::syscall::error::{
+    Error, Result, EAGAIN, EBADF, EBUSY, EEXIST, EINVAL, EMFILE, ENOMEM, ESRCH,
+};
 
 use super::{
     empty_cr3,
@@ -175,6 +177,8 @@ pub struct Context {
     /// The open files in the scheme
     pub files: Arc<LockedFdTbl>,
     pub files_closed: bool,
+    pub(crate) deferred_closes: alloc::collections::VecDeque<super::file::CloseItem>,
+    pub(crate) draining_closes: bool,
     /// All contexts except kmain will primarily live in userspace, and enter the kernel only when
     /// interrupts or syscalls occur. This flag is set for all contexts but kmain.
     pub userspace: bool,
@@ -262,6 +266,8 @@ impl Context {
             name: ArrayString::new(),
             files: Arc::new(RwLock::new(FdTbl::new())),
             files_closed: false,
+            deferred_closes: alloc::collections::VecDeque::new(),
+            draining_closes: false,
             userspace: false,
             fmap_ret: None,
             prio: 20,
@@ -890,6 +896,71 @@ impl FdTbl {
         Ok(files)
     }
 
+    pub fn bulk_remove_files_checked(
+        &mut self,
+        handles: &[FileHandle],
+        exclusive: bool,
+    ) -> Result<Vec<FileDescriptor>> {
+        self.validate_handles(handles)?;
+        if exclusive {
+            for &i in handles {
+                let file = self.get_file(i).expect("File should exist");
+                if Arc::strong_count(&file.description) > 1 {
+                    return Err(Error::new(EBUSY));
+                }
+            }
+        }
+
+        let mut files = Vec::new();
+        crate::percpu::user_charged(|| files.try_reserve_exact(handles.len()))
+            .map_err(|_| Error::new(ENOMEM))?;
+        for &i in handles {
+            files.push(self.remove_file(i).expect("File should exist"));
+        }
+
+        Ok(files)
+    }
+
+    pub fn replace_file(
+        &mut self,
+        i: FileHandle,
+        file: FileDescriptor,
+    ) -> core::result::Result<Option<FileDescriptor>, FileDescriptor> {
+        let index = i.get();
+        let is_occupied = self.is_occupied(index);
+        if !is_occupied && self.active_count >= super::CONTEXT_MAX_FILES {
+            return Err(file);
+        }
+        let (fdtbl, real_index) = self.select_fdtbl_mut(index);
+        let Some(slot) = fdtbl.get_slot_mut(real_index) else {
+            return Err(file);
+        };
+        let old = slot.replace(file);
+        if old.is_none() {
+            self.active_count += 1;
+        }
+        Ok(old)
+    }
+
+    pub fn try_insert_free_file(
+        &mut self,
+        i: FileHandle,
+        file: FileDescriptor,
+    ) -> core::result::Result<(), FileDescriptor> {
+        let index = i.get();
+        if self.is_occupied(index) || self.active_count >= super::CONTEXT_MAX_FILES {
+            return Err(file);
+        }
+        let (fdtbl, real_index) = self.select_fdtbl_mut(index);
+        let Some(slot) = fdtbl.get_slot_mut(real_index) else {
+            return Err(file);
+        };
+        assert!(slot.is_none());
+        *slot = Some(file);
+        self.active_count += 1;
+        Ok(())
+    }
+
     pub fn for_each<F>(&self, mut f: F)
     where
         F: FnMut(&Option<FileDescriptor>),
@@ -922,9 +993,14 @@ impl FdTbl {
     }
 
     pub fn force_close_all(&mut self, token: &mut CleanLockToken) {
-        self.drain_with(|file| {
-            let _ = file.close(token);
-        });
+        let table = core::mem::take(self);
+        let _ = super::file::close_item(
+            super::file::CloseItem::Filetable {
+                table,
+                detach: true,
+            },
+            token,
+        );
     }
 }
 

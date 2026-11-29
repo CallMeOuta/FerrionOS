@@ -307,14 +307,13 @@ impl KernelScheme for SchemeList {
             let params = unsafe { user_buf.read_exact::<NewFdParams>()? };
 
             return Ok(OpenResult::External(Arc::new(RwLock::new(
-                FileDescription {
-                    scheme_ref: KernelSchemeRef::User(inner),
-                    number: params.number,
-                    offset: params.offset,
-                    flags: params.flags as u32,
-                    internal_flags: InternalFlags::from_extra0(params.internal_flags)
-                        .ok_or(Error::new(EINVAL))?,
-                },
+                FileDescription::new(
+                    params.offset,
+                    KernelSchemeRef::User(inner),
+                    params.number,
+                    params.flags as u32,
+                    InternalFlags::from_extra0(params.internal_flags).ok_or(Error::new(EINVAL))?,
+                ),
             ))));
         }
 
@@ -452,7 +451,7 @@ impl KernelScheme for SchemeList {
     fn kfdwrite(
         &self,
         id: usize,
-        descs: Vec<Arc<LockedFileDescription>>,
+        descs: &mut Vec<Arc<LockedFileDescription>>,
         flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,
@@ -779,7 +778,7 @@ pub trait KernelScheme: Send + Sync + 'static {
     fn kfdwrite(
         &self,
         id: usize,
-        descs: Vec<Arc<LockedFileDescription>>,
+        descs: &mut Vec<Arc<LockedFileDescription>>,
         flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,

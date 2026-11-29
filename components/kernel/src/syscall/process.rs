@@ -71,6 +71,8 @@ fn exit_context(
     // TODO: Should status == Status::HardBlocked be handled differently?
     let owner = {
         let mut guard = context_lock.write(token.token());
+        assert!(guard.deferred_closes.is_empty());
+        assert!(!guard.draining_closes);
         guard.status = context::Status::Dead { excp };
 
         guard.owner_proc_id
@@ -330,13 +332,13 @@ fn insert_fd(scheme_ref: KernelSchemeRef, number: usize, token: &mut CleanLockTo
         .insert_file(
             FileHandle::from(syscall::flag::UPPER_FDTBL_TAG | id.get()),
             FileDescriptor {
-                description: Arc::new(RwLock::new(FileDescription {
+                description: Arc::new(RwLock::new(FileDescription::new(
+                    0,
                     scheme_ref,
                     number,
-                    offset: 0,
-                    flags: (O_CREAT | O_RDWR) as u32,
-                    internal_flags: InternalFlags::empty(),
-                })),
+                    (O_CREAT | O_RDWR) as u32,
+                    InternalFlags::empty(),
+                ))),
             },
             &mut token,
         )

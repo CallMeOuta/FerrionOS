@@ -102,15 +102,9 @@ pub fn openat_into(
         );
 
         match res? {
-            OpenResult::SchemeLocal(number, internal_flags) => {
-                Arc::new(RwLock::new(FileDescription {
-                    offset: 0,
-                    internal_flags,
-                    scheme_ref: scheme.downgrade(),
-                    number,
-                    flags: flags as u32,
-                }))
-            }
+            OpenResult::SchemeLocal(number, internal_flags) => Arc::new(RwLock::new(
+                FileDescription::new(0, scheme.downgrade(), number, flags as u32, internal_flags),
+            )),
             OpenResult::External(desc) => desc,
         }
     };
@@ -154,13 +148,15 @@ fn duplicate_file(
     let scheme = description.scheme_ref.upgrade()?;
 
     let new_description = match scheme.kdup(description.number, user_buf, caller_ctx, token)? {
-        OpenResult::SchemeLocal(number, internal_flags) => Arc::new(RwLock::new(FileDescription {
-            offset: 0,
-            internal_flags,
-            scheme_ref: scheme.downgrade(),
-            number,
-            flags: description.flags,
-        })),
+        OpenResult::SchemeLocal(number, internal_flags) => {
+            Arc::new(RwLock::new(FileDescription::new(
+                0,
+                scheme.downgrade(),
+                number,
+                description.flags,
+                internal_flags,
+            )))
+        }
         OpenResult::External(desc) => desc,
     };
 
@@ -329,6 +325,9 @@ fn call_fdwrite(
     metadata: &[u64],
     token: &mut CleanLockToken,
 ) -> Result<usize> {
+    if !payload.len().is_multiple_of(size_of::<usize>()) {
+        return Err(Error::new(EINVAL));
+    }
     let payload_chunks = payload.in_exact_chunks(size_of::<usize>());
     let fds = payload_chunks
         .map(|chunk| {
@@ -337,50 +336,75 @@ fn call_fdwrite(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let len = fds.len();
-
-    // TODO: Ensure deadlocks can't happen
-    let (scheme, number, descs_to_send) = {
-        let (scheme, number) = with_current_ctx(token, |context, token| {
-            let file_descriptor = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
-            let desc = file_descriptor.description.read(token.token());
-            Ok((desc.scheme_ref.upgrade()?, desc.number))
-        })?;
-
-        with_current_ctx(token, |context, token| {
-            Ok((
-                scheme,
-                number,
-                if flags.contains(CallFlags::FD_CLONE) {
-                    context.bulk_get_files(&fds, token)
-                } else {
-                    context.bulk_remove_files(&fds, token)
-                }?
-                .into_iter()
-                .map(|f| f.description)
-                .collect(),
-            ))
-        })?
-    };
-
-    //  Inform the scheme whether there are still references to the file description to be sent,
-    //  either in the current file table or in other file tables, regardless of whether EXCLUSIVE is
-    //  requested.
-    let flags_to_scheme = if flags.contains(CallFlags::FD_EXCLUSIVE) {
-        for desc in &descs_to_send {
-            if Arc::strong_count(desc) > 1 {
-                return Err(Error::new(EBUSY));
-            }
-        }
-
+    let is_clone = flags.contains(CallFlags::FD_CLONE);
+    let is_exclusive = flags.contains(CallFlags::FD_EXCLUSIVE);
+    let flags_to_scheme = if is_exclusive {
         CallFlags::FD_EXCLUSIVE
     } else {
         CallFlags::empty()
     };
 
-    scheme.kfdwrite(number, descs_to_send, flags_to_scheme, metadata, token)?;
+    let (scheme, number) = with_current_ctx(token, |context, token| {
+        let file_descriptor = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
+        let desc = file_descriptor.description.read(token.token());
+        Ok((desc.scheme_ref.upgrade()?, desc.number))
+    })?;
 
-    Ok(len)
+    let mut descs_to_send: Vec<Arc<crate::context::file::LockedFileDescription>> =
+        with_current_ctx(token, |context, token| {
+            let files = if is_clone {
+                if is_exclusive && !fds.is_empty() {
+                    let _ = context.bulk_get_files(&fds, token)?;
+                    return Err(Error::new(EBUSY));
+                }
+                context.bulk_get_files(&fds, token)?
+            } else {
+                context
+                    .files
+                    .write(token.token())
+                    .bulk_remove_files_checked(&fds, is_exclusive)?
+            };
+            Ok(files.into_iter().map(|f| f.description).collect())
+        })?;
+
+    let res = scheme.kfdwrite(number, &mut descs_to_send, flags_to_scheme, metadata, token);
+
+    if !descs_to_send.is_empty() {
+        assert!(descs_to_send.len() <= fds.len());
+        if is_clone {
+            crate::context::file::close_items(
+                descs_to_send.into_iter().map(|description| {
+                    crate::context::file::CloseItem::Descriptor {
+                        file: FileDescriptor { description },
+                        detach: false,
+                    }
+                }),
+                token,
+            );
+        } else {
+            let start = fds.len() - descs_to_send.len();
+            let mut to_close = Vec::new();
+            let _ = with_current_ctx(token, |context, token| {
+                let mut files = context.files.write(token.token());
+                for (&old_fd, description) in fds[start..].iter().zip(descs_to_send.into_iter()) {
+                    if let Err(unrestored) =
+                        files.try_insert_free_file(old_fd, FileDescriptor { description })
+                    {
+                        to_close.push(crate::context::file::CloseItem::Descriptor {
+                            file: unrestored,
+                            detach: true,
+                        });
+                    }
+                }
+                Ok(())
+            });
+            if !to_close.is_empty() {
+                crate::context::file::close_items(to_close, token);
+            }
+        }
+    }
+
+    res
 }
 
 fn call_fdread(

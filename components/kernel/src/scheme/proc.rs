@@ -28,7 +28,6 @@ use super::{CallerCtx, KernelSchemes, OpenResult, SchemeExt};
 use ::syscall::{ProcSchemeAttrs, SigProcControl, Sigcontrol};
 use alloc::{
     boxed::Box,
-    collections::VecDeque,
     string::String,
     sync::{Arc, Weak},
     vec::Vec,
@@ -336,62 +335,6 @@ pub struct ProcScheme;
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 static HANDLES: RwLock<L1, HandleTable> = RwLock::new(HandleTable::new());
 
-fn close_filetable_iteratively(
-    initial: FdTbl,
-    detach: bool,
-    live_at_entry: usize,
-    token: &mut CleanLockToken,
-) {
-    let mut worklist = VecDeque::new();
-    worklist.push_back((initial, detach));
-    let mut drained = 0usize;
-    let mut max_steps = live_at_entry
-        .checked_add(1)
-        .expect("filetable drain bound overflow");
-    assert!(max_steps <= live_at_entry + drained + 1);
-
-    while let Some((mut ft, should_detach)) = worklist.pop_front() {
-        assert!(drained < max_steps);
-        drained += 1;
-        ft.drain_with(|file| {
-            let desc = if should_detach {
-                let Ok(Some(desc)) = file.detach_and_take_last(token) else {
-                    return;
-                };
-                desc
-            } else {
-                let Some(desc) = file.take_last() else {
-                    return;
-                };
-                desc
-            };
-            if matches!(desc.scheme_ref, KernelSchemeRef::Global(GlobalSchemes::Proc)) {
-                event::unregister_file(GlobalSchemes::Proc.scheme_id(), desc.number, token);
-                if let Ok(Some((next_ft, from_live_swap, next_detach, live_after))) =
-                    ProcScheme::close_nonrecursive(desc.number, token)
-                {
-                    if from_live_swap {
-                        let live_total = live_after
-                            .checked_add(worklist.len())
-                            .expect("filetable drain bound overflow");
-                        let candidate = live_total
-                            .checked_add(drained)
-                            .and_then(|v| v.checked_add(1))
-                            .expect("filetable drain bound overflow");
-                        max_steps = candidate;
-                        assert!(max_steps <= live_total + drained + 1);
-                    }
-                    worklist.push_back((next_ft, next_detach));
-                }
-            } else {
-                let _ = desc.try_close(token);
-            }
-        });
-    }
-    assert!(worklist.is_empty());
-    assert!(drained <= max_steps);
-}
-
 #[cfg(feature = "debugger")]
 #[allow(dead_code)]
 pub fn foreach_addrsp(
@@ -681,14 +624,10 @@ impl ProcScheme {
         kind.kcall(id, payload, flags, metadata, context, consumed, token)
     }
 
-    fn close_nonrecursive(
-        id: usize,
-        token: &mut CleanLockToken,
-    ) -> Result<Option<(FdTbl, bool, bool, usize)>> {
-        let (handle, live_owned_now) = {
+    fn close_nonrecursive(id: usize, token: &mut CleanLockToken) -> Result<Option<(FdTbl, bool)>> {
+        let handle = {
             let mut handles = HANDLES.write(token.token());
-            let handle = handles.remove(&id).ok_or(Error::new(EBADF))?;
-            (handle, handles.owned_filetables())
+            handles.remove(&id).ok_or(Error::new(EBADF))?
         };
 
         match handle {
@@ -745,7 +684,7 @@ impl ProcScheme {
                 ..
             } => {
                 if let Some(ft) = Arc::into_inner(filetable) {
-                    return Ok(Some((ft.into_inner(), false, false, live_owned_now)));
+                    return Ok(Some((ft.into_inner(), false)));
                 }
             }
             Handle {
@@ -753,31 +692,17 @@ impl ProcScheme {
                 context,
             } => {
                 let current_pid = context::current().read(token.token()).pid;
-                let (table_to_close, from_live_swap, detach) = {
+                let (table_to_close, detach) = {
                     let mut guard = context.write(token.token());
                     if guard.files_closed {
-                        (new_ft, false, false)
+                        (new_ft, false)
                     } else {
                         let same_proc = guard.pid == current_pid;
-                        (
-                            core::mem::replace(&mut guard.files, new_ft),
-                            true,
-                            same_proc,
-                        )
+                        (core::mem::replace(&mut guard.files, new_ft), same_proc)
                     }
                 };
-                let live_after_swap = if from_live_swap {
-                    HANDLES.read(token.token()).owned_filetables()
-                } else {
-                    live_owned_now
-                };
                 if let Some(ft) = Arc::into_inner(table_to_close) {
-                    return Ok(Some((
-                        ft.into_inner(),
-                        from_live_swap,
-                        detach,
-                        live_after_swap,
-                    )));
+                    return Ok(Some((ft.into_inner(), detach)));
                 }
             }
             _ => (),
@@ -813,8 +738,11 @@ impl KernelScheme for ProcScheme {
     }
 
     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
-        if let Some((ft, _, detach, live_owned)) = Self::close_nonrecursive(id, token)? {
-            close_filetable_iteratively(ft, detach, live_owned, token);
+        if let Some((table, detach)) = Self::close_nonrecursive(id, token)? {
+            crate::context::file::close_item(
+                crate::context::file::CloseItem::Filetable { table, detach },
+                token,
+            )?;
         }
         Ok(())
     }
@@ -1201,15 +1129,14 @@ impl KernelScheme for ProcScheme {
     fn kfdwrite(
         &self,
         id: usize,
-        descs: Vec<Arc<context::file::LockedFileDescription>>,
+        descs: &mut Vec<Arc<context::file::LockedFileDescription>>,
         _flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         let context = {
-            let mut handles = HANDLES.read(token.token());
-            let (handles, _token) = handles.token_split();
-            let handle = handles.get(&id).unwrap();
+            let handles = HANDLES.read(token.token());
+            let handle = handles.get(&id).ok_or(Error::new(EBADF))?;
 
             let Handle { context, kind } = handle;
 
@@ -1220,32 +1147,43 @@ impl KernelScheme for ProcScheme {
             }
         };
 
+        if descs.len() != 1 {
+            return Err(Error::new(EINVAL));
+        }
         let target_fd = metadata.first().ok_or(Error::new(EINVAL))?;
-        let file = descs.first().ok_or(Error::new(EINVAL))?;
         let target_handle =
             FileHandle(usize::try_from(*target_fd).map_err(|_| Error::new(EBADFD))?);
 
-        if let Some(old_file) = {
-            let mut context = context.read(token.token());
-            let (context, mut token) = context.token_split();
-            context.remove_file(target_handle, &mut token.token())
-        } {
-            old_file.close(token)?;
+        let current_pid = context::current().read(token.token()).pid;
+        let description = descs.pop().unwrap();
+        let replaced = {
+            let mut context_guard = context.read(token.token());
+            let same_proc = context_guard.pid == current_pid;
+            let (context_ref, mut lock_token) = context_guard.token_split();
+            let mut files = context_ref.files.write(lock_token.token());
+            match files.replace_file(target_handle, context::file::FileDescriptor { description }) {
+                Ok(old_opt) => Ok((old_opt, same_proc)),
+                Err(rejected) => Err(rejected.description),
+            }
+        };
+
+        match replaced {
+            Ok((Some(old_file), same_proc)) => {
+                let _ = crate::context::file::close_item(
+                    crate::context::file::CloseItem::Descriptor {
+                        file: old_file,
+                        detach: same_proc,
+                    },
+                    token,
+                );
+                Ok(1)
+            }
+            Ok((None, _)) => Ok(1),
+            Err(rejected) => {
+                descs.push(rejected);
+                Err(Error::new(EMFILE))
+            }
         }
-
-        let mut context = context.write(token.token());
-        let (context, mut token) = context.token_split();
-        context
-            .insert_file(
-                target_handle,
-                context::file::FileDescriptor {
-                    description: file.clone(),
-                },
-                &mut token,
-            )
-            .ok_or(Error::new(EMFILE))?;
-
-        Ok(0)
     }
 }
 fn extract_scheme_number(fd: usize, token: &mut CleanLockToken) -> Result<(KernelSchemes, usize)> {

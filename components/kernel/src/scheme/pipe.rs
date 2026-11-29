@@ -450,7 +450,7 @@ impl KernelScheme for PipeScheme {
     fn kfdwrite(
         &self,
         id: usize,
-        mut descs: Vec<Arc<LockedFileDescription>>,
+        descs: &mut Vec<Arc<LockedFileDescription>>,
         _flags: CallFlags,
         _metadata: &[u64],
         token: &mut CleanLockToken,

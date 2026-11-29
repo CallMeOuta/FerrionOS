@@ -17,7 +17,7 @@ use crate::{
     context::{
         self,
         context::{bulk_insert_fds, HardBlockedReason},
-        file::{FileDescription, FileDescriptor, InternalFlags, LockedFileDescription},
+        file::{FileDescriptor, InternalFlags, LockedFileDescription},
         memory::{
             handle_notify_files, AddrSpace, AddrSpaceWrapper, BorrowedFmapSource, Grant,
             GrantFileRef, MmapMode, PageSpan, UnmapVec, DANGLING,
@@ -27,7 +27,7 @@ use crate::{
     event,
     memory::{Frame, Page, VirtualAddress, PAGE_SIZE},
     scheme::SchemeId,
-    sync::{CleanLockToken, LockToken, Mutex, RwLock, WaitQueue, L1},
+    sync::{CleanLockToken, LockToken, Mutex, WaitQueue, L1},
     syscall::{
         data::{Map, StdFsCallMeta},
         error::*,
@@ -55,7 +55,7 @@ enum State {
         callee_responsible: PageSpan,
         canceling: bool,
     },
-    Responded(Response),
+    Responded(Response, Vec<Arc<LockedFileDescription>>),
     Fmap(Weak<ContextLock>),
     Placeholder,
 }
@@ -195,7 +195,29 @@ impl UserInner {
     fn call(
         &self,
         ctx: CallerCtx,
-        fds: Vec<Arc<LockedFileDescription>>,
+        mut fds: Vec<Arc<LockedFileDescription>>,
+        opcode: Opcode,
+        args: impl Args,
+        caller_responsible: &mut PageSpan,
+        token: &mut CleanLockToken,
+        allow_direct_switch: bool,
+    ) -> Result<Response> {
+        assert!(fds.is_empty());
+        self.call_with_fds(
+            ctx,
+            &mut fds,
+            opcode,
+            args,
+            caller_responsible,
+            token,
+            allow_direct_switch,
+        )
+    }
+
+    fn call_with_fds(
+        &self,
+        ctx: CallerCtx,
+        fds: &mut Vec<Arc<LockedFileDescription>>,
         opcode: Opcode,
         args: impl Args,
         caller_responsible: &mut PageSpan,
@@ -224,7 +246,7 @@ impl UserInner {
 
     fn call_inner(
         &self,
-        fds: Vec<Arc<LockedFileDescription>>,
+        fds: &mut Vec<Arc<LockedFileDescription>>,
         sqe: Sqe,
         caller_responsible: &mut PageSpan,
         token: &mut CleanLockToken,
@@ -244,7 +266,7 @@ impl UserInner {
                 let mut states = self.states.lock(token.token());
                 states[sqe.tag as usize] = State::Waiting {
                     context: Arc::downgrade(&current_context),
-                    fds,
+                    fds: core::mem::take(fds),
                     canceling: false,
 
                     // This is the part that the scheme handler will deallocate when responding. It
@@ -408,8 +430,9 @@ impl UserInner {
                             return Err(Error::new(EBADFD));
                         }
 
-                        State::Responded(response) => {
+                        State::Responded(response, unused_fds) => {
                             states.remove(sqe.tag as usize);
+                            *fds = unused_fds;
                             return Ok(response);
                         }
                     },
@@ -931,7 +954,7 @@ impl UserInner {
                                 return Err(Error::new(EBADFD));
                             }
                             // invalid kernel to scheme call
-                            old_state @ (State::Waiting { .. } | State::Responded(_)) => {
+                            old_state @ (State::Waiting { .. } | State::Responded(..)) => {
                                 *o = old_state;
                                 return Err(Error::new(EINVAL));
                             }
@@ -980,7 +1003,7 @@ impl UserInner {
         Ok(())
     }
     fn respond(&self, tag: u32, mut response: Response, token: &mut CleanLockToken) -> Result<()> {
-        let to_close: Vec<FileDescription>;
+        let to_close: Vec<Arc<LockedFileDescription>>;
 
         {
             let mut states_lock = self.states.lock(token.token());
@@ -990,7 +1013,7 @@ impl UserInner {
                     // invalid state
                     State::Placeholder => return Err(Error::new(EBADFD)),
                     // invalid scheme to kernel call
-                    old_state @ (State::Responded(_) | State::Fmap(_)) => {
+                    old_state @ (State::Responded(..) | State::Fmap(_)) => {
                         *o = old_state;
                         return Err(Error::new(EINVAL));
                     }
@@ -1021,20 +1044,30 @@ impl UserInner {
                             *res = Err(Error::new(EIO));
                         }
 
-                        if let Response::MultipleFds(ref mut response_fds) = response {
-                            *response_fds = Some(fds);
-                            to_close = Vec::new();
-                        } else {
-                            to_close = fds
-                                .into_iter()
-                                .filter_map(|f| Arc::try_unwrap(f).ok())
-                                .map(RwLock::into_inner)
-                                .collect();
-                        }
+                        let ctx_opt = context.upgrade();
+                        let caller_alive = ctx_opt.as_ref().is_some_and(|c| {
+                            let g = c.read(lock_token.token());
+                            !g.being_sigkilled && !g.status.is_dead()
+                        });
 
-                        match context.upgrade() {
+                        let unused_fds =
+                            if let Response::MultipleFds(ref mut response_fds) = response {
+                                *response_fds = Some(fds);
+                                to_close = Vec::new();
+                                Vec::new()
+                            } else if caller_alive
+                                && matches!(response, Response::Regular(Err(_), _, _))
+                            {
+                                to_close = Vec::new();
+                                fds
+                            } else {
+                                to_close = fds;
+                                Vec::new()
+                            };
+
+                        match ctx_opt {
                             Some(context) => {
-                                *o = State::Responded(response);
+                                *o = State::Responded(response, unused_fds);
                                 unblock_context(&context, &mut lock_token.token().downgrade());
                             }
                             _ => {
@@ -1057,8 +1090,16 @@ impl UserInner {
             }
         }
 
-        for fd in to_close {
-            let _ = fd.try_close(token);
+        if !to_close.is_empty() {
+            crate::context::file::close_items(
+                to_close.into_iter().map(|description| {
+                    crate::context::file::CloseItem::Descriptor {
+                        file: FileDescriptor { description },
+                        detach: false,
+                    }
+                }),
+                token,
+            );
         }
         Ok(())
     }
@@ -1224,7 +1265,7 @@ impl UserInner {
 
     pub fn call_fdwrite(
         &self,
-        descs: Vec<Arc<LockedFileDescription>>,
+        descs: &mut Vec<Arc<LockedFileDescription>>,
         flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,
@@ -1256,7 +1297,7 @@ impl UserInner {
 
     fn handle_movefd(
         &self,
-        descs: Vec<Arc<LockedFileDescription>>,
+        descs: &mut Vec<Arc<LockedFileDescription>>,
         request_id: usize,
         _flags: FmoveFdFlags,
         token: &mut CleanLockToken,
@@ -1268,7 +1309,7 @@ impl UserInner {
             .get_mut(request_id)
             .ok_or(Error::new(EINVAL))?
         {
-            &mut State::Waiting { ref mut fds, .. } => *fds = descs,
+            &mut State::Waiting { ref mut fds, .. } => *fds = core::mem::take(descs),
             _ => return Err(Error::new(ENOENT)),
         };
 
@@ -1516,7 +1557,13 @@ impl UserScheme {
             dst[..len].copy_from_slice(&metadata[..len]);
         }
 
-        match inner.call_inner(Vec::new(), sqe, address.span(), token, allow_direct_switch) {
+        match inner.call_inner(
+            &mut Vec::new(),
+            sqe,
+            address.span(),
+            token,
+            allow_direct_switch,
+        ) {
             Ok(Response::Regular(res, _, notify_on_detach)) => {
                 address.release(token)?;
                 on_response(notify_on_detach, token);
@@ -2046,7 +2093,7 @@ impl KernelScheme for UserScheme {
     fn kfdwrite(
         &self,
         number: usize,
-        descs: Vec<Arc<LockedFileDescription>>,
+        descs: &mut Vec<Arc<LockedFileDescription>>,
         flags: CallFlags,
         metadata: &[u64],
         token: &mut CleanLockToken,
@@ -2059,23 +2106,24 @@ impl KernelScheme for UserScheme {
         }
 
         let ctx = { context::current().read(token.token()).caller_ctx() };
-        let len = descs.len();
-        inner
-            .call(
-                ctx,
-                descs,
-                Opcode::Sendfd,
-                [
-                    number,
-                    sendfd_flags.bits(),
-                    *metadata.first().unwrap_or(&0) as usize,
-                    len,
-                ],
-                &mut PageSpan::empty(),
-                token,
-                DEF_ALLOW_DIRECT_SWITCH,
-            )?
-            .into_regular()
+        let initial_len = descs.len();
+        let res = inner.call_with_fds(
+            ctx,
+            descs,
+            Opcode::Sendfd,
+            [
+                number,
+                sendfd_flags.bits(),
+                *metadata.first().unwrap_or(&0) as usize,
+                initial_len,
+            ],
+            &mut PageSpan::empty(),
+            token,
+            DEF_ALLOW_DIRECT_SWITCH,
+        )?;
+        res.into_regular()?;
+        assert!(descs.len() <= initial_len);
+        Ok(initial_len - descs.len())
     }
     fn kfdread(
         &self,

@@ -1,6 +1,7 @@
 //! File structs
 
 use crate::{
+    context::{self, context::FdTbl, ContextLock},
     event,
     scheme::{
         user::{UserInner, UserScheme},
@@ -10,7 +11,52 @@ use crate::{
     syscall::error::Result,
 };
 use alloc::sync::{Arc, Weak};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use syscall::{schemev2::NewFdFlags, Error, GlobalSchemes, RwFlags, ENODEV, O_APPEND, O_NONBLOCK};
+
+static LIVE_FILE_DESCRIPTIONS: AtomicUsize = AtomicUsize::new(0);
+static CREATED_FILE_DESCRIPTIONS: AtomicUsize = AtomicUsize::new(0);
+const MAX_CLOSE_FANOUT: usize = 1;
+
+pub fn live_file_descriptions() -> usize {
+    LIVE_FILE_DESCRIPTIONS.load(Ordering::SeqCst)
+}
+
+pub fn created_file_descriptions() -> usize {
+    CREATED_FILE_DESCRIPTIONS.load(Ordering::SeqCst)
+}
+
+#[derive(Debug)]
+struct LiveFileDescGuard;
+
+impl LiveFileDescGuard {
+    fn new() -> Self {
+        let prev_live = LIVE_FILE_DESCRIPTIONS.fetch_add(1, Ordering::SeqCst);
+        assert!(prev_live < usize::MAX);
+        let prev_created = CREATED_FILE_DESCRIPTIONS.fetch_add(1, Ordering::SeqCst);
+        assert!(prev_created < usize::MAX);
+        Self
+    }
+}
+
+impl Clone for LiveFileDescGuard {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for LiveFileDescGuard {
+    fn drop(&mut self) {
+        let prev = LIVE_FILE_DESCRIPTIONS.fetch_sub(1, Ordering::SeqCst);
+        assert!(prev > 0);
+    }
+}
+
+#[derive(Debug)]
+pub enum CloseItem {
+    Descriptor { file: FileDescriptor, detach: bool },
+    Filetable { table: FdTbl, detach: bool },
+}
 
 pub type LockedFileDescription = RwLock<L6, FileDescription>;
 
@@ -68,6 +114,7 @@ pub struct FileDescription {
     /// The flags passed to open or fcntl(SETFL)
     pub flags: u32,
     pub internal_flags: InternalFlags,
+    _live: LiveFileDescGuard,
 }
 bitflags! {
     #[derive(Clone, Copy, Debug)]
@@ -77,6 +124,23 @@ bitflags! {
     }
 }
 impl FileDescription {
+    pub fn new(
+        offset: u64,
+        scheme_ref: KernelSchemeRef,
+        number: usize,
+        flags: u32,
+        internal_flags: InternalFlags,
+    ) -> Self {
+        Self {
+            offset,
+            scheme_ref,
+            number,
+            flags,
+            internal_flags,
+            _live: LiveFileDescGuard::new(),
+        }
+    }
+
     pub fn rw_flags(&self, rw: RwFlags) -> u32 {
         let mut ret = self.flags & !(O_NONBLOCK | O_APPEND) as u32;
         if rw.contains(RwFlags::APPEND) {
@@ -149,10 +213,177 @@ impl FileDescriptor {
     }
 
     pub fn close(self, token: &mut CleanLockToken) -> Result<()> {
-        if let Some(file) = self.detach_and_take_last(token)? {
-            file.try_close(token)?;
-        }
-
-        Ok(())
+        close_item(
+            CloseItem::Descriptor {
+                file: self,
+                detach: true,
+            },
+            token,
+        )
     }
+
+    pub fn close_in_flight(self, token: &mut CleanLockToken) {
+        let _ = close_item(
+            CloseItem::Descriptor {
+                file: self,
+                detach: false,
+            },
+            token,
+        );
+    }
+}
+
+fn drain_one_close_item(item: CloseItem, token: &mut CleanLockToken) -> (Result<()>, usize) {
+    match item {
+        CloseItem::Descriptor { file, detach } => {
+            let desc = if detach {
+                match file.detach_and_take_last(token) {
+                    Ok(desc) => desc,
+                    Err(err) => return (Err(err), 0),
+                }
+            } else {
+                file.take_last()
+            };
+            if let Some(desc) = desc {
+                let res = desc.try_close(token);
+                (res, 1)
+            } else {
+                (Ok(()), 0)
+            }
+        }
+        CloseItem::Filetable { mut table, detach } => {
+            let mut destructions = 0usize;
+            table.drain_with(|file| {
+                let desc = if detach {
+                    let Ok(Some(desc)) = file.detach_and_take_last(token) else {
+                        return;
+                    };
+                    desc
+                } else {
+                    let Some(desc) = file.take_last() else {
+                        return;
+                    };
+                    desc
+                };
+                destructions += 1;
+                let _ = desc.try_close(token);
+            });
+            (Ok(()), destructions)
+        }
+    }
+}
+
+fn assert_close_invariants(
+    steps: usize,
+    destructions: usize,
+    initial_items: usize,
+    live_at_entry: usize,
+    created_at_entry: usize,
+) {
+    let created_delta = created_file_descriptions()
+        .checked_sub(created_at_entry)
+        .expect("close invariant violated: created description counter regressed");
+    let reachable_descriptions = live_at_entry
+        .checked_add(created_delta)
+        .expect("close invariant violated: description count arithmetic overflow");
+    assert!(destructions <= reachable_descriptions);
+    let reachable_steps = destructions
+        .checked_mul(MAX_CLOSE_FANOUT)
+        .and_then(|v| v.checked_add(initial_items))
+        .and_then(|v| v.checked_add(1))
+        .expect("close invariant violated: step count arithmetic overflow");
+    assert!(steps <= reachable_steps);
+}
+
+fn drain_deferred_closes(
+    current_lock: &Arc<ContextLock>,
+    mut steps: usize,
+    mut destructions: usize,
+    initial_items: usize,
+    live_at_entry: usize,
+    created_at_entry: usize,
+    token: &mut CleanLockToken,
+) {
+    loop {
+        let next = {
+            let mut guard = current_lock.write(token.token());
+            assert!(guard.draining_closes);
+            match guard.deferred_closes.pop_front() {
+                Some(item) => item,
+                None => {
+                    guard.draining_closes = false;
+                    assert!(guard.deferred_closes.is_empty());
+                    break;
+                }
+            }
+        };
+        let (_, item_destructions) = drain_one_close_item(next, token);
+        steps = steps
+            .checked_add(1)
+            .expect("close invariant violated: step counter overflow");
+        destructions = destructions
+            .checked_add(item_destructions)
+            .expect("close invariant violated: destruction counter overflow");
+        assert_close_invariants(
+            steps,
+            destructions,
+            initial_items,
+            live_at_entry,
+            created_at_entry,
+        );
+    }
+}
+
+pub fn close_item(item: CloseItem, token: &mut CleanLockToken) -> Result<()> {
+    let current_lock = Arc::clone(&*context::current());
+    {
+        let mut guard = current_lock.write(token.token());
+        if guard.draining_closes {
+            guard.deferred_closes.push_back(item);
+            return Ok(());
+        }
+        guard.draining_closes = true;
+    }
+    let created_at_entry = created_file_descriptions();
+    let live_at_entry = live_file_descriptions();
+    let (res, first_destructions) = drain_one_close_item(item, token);
+    assert_close_invariants(1, first_destructions, 1, live_at_entry, created_at_entry);
+    drain_deferred_closes(
+        &current_lock,
+        1,
+        first_destructions,
+        1,
+        live_at_entry,
+        created_at_entry,
+        token,
+    );
+    res
+}
+
+pub fn close_items<I: IntoIterator<Item = CloseItem>>(items: I, token: &mut CleanLockToken) {
+    let current_lock = Arc::clone(&*context::current());
+    let initial_items = {
+        let mut guard = current_lock.write(token.token());
+        if guard.draining_closes {
+            let before = guard.deferred_closes.len();
+            guard.deferred_closes.extend(items);
+            let added = guard.deferred_closes.len() - before;
+            assert!(added <= MAX_CLOSE_FANOUT);
+            return;
+        }
+        guard.draining_closes = true;
+        guard.deferred_closes.extend(items);
+        guard.deferred_closes.len()
+    };
+    let created_at_entry = created_file_descriptions();
+    let live_at_entry = live_file_descriptions();
+    drain_deferred_closes(
+        &current_lock,
+        0,
+        0,
+        initial_items,
+        live_at_entry,
+        created_at_entry,
+        token,
+    );
 }
