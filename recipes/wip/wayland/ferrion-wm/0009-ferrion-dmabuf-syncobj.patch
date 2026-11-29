@@ -1,0 +1,1668 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FerrionOS contributors <contributors@ferrion.invalid>
+Date: Sat, 28 Nov 2026 22:14:00 -0800
+Subject: [PATCH] backend: Advertise zwp_linux_dmabuf_v1 v3 and wp_linux_drm_syncobj_v1 (Stage B2)
+
+FerrionOS change to niri (GPL-3.0-or-later, kept), made against pinned
+commit ef54ab5421d13ffed2b5fc1f0308998cac4808d0 after the existing
+recipe patches.
+---
+diff --git a/src/backend/ferrion.rs b/src/backend/ferrion.rs
+index b936ee7b2..dd9edc93b 100644
+--- a/src/backend/ferrion.rs
++++ b/src/backend/ferrion.rs
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+-// Added for FerrionOS on 2026-11-21, modified 2026-11-22, 2026-11-23, 2026-11-24, 2026-11-25 and
+-// 2026-11-27, to niri's backend interface. Input adapter follows FerrionOS's MIT
++// Added for FerrionOS on 2026-11-21, modified 2026-11-22, 2026-11-23, 2026-11-24, 2026-11-25,
++// 2026-11-27 and 2026-11-28, to niri's backend interface. Input adapter follows FerrionOS's MIT
+ // ferrion-wm-backend; its notices are retained in ferrion-vendor/backend/LICENSE.
+ use std::cell::RefCell;
+ use std::collections::{HashMap, VecDeque};
+@@ -25,19 +25,21 @@ use ferrion_wm_backend::{
+ };
+ use niri_config::{Config, OutputName};
+ use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
+-use smithay::backend::allocator::{Format, Fourcc, Modifier};
++use smithay::backend::allocator::{Buffer, Format, Fourcc, Modifier};
+ use smithay::backend::egl::native::EGLSurfacelessDisplay;
+ use smithay::backend::egl::{EGLContext, EGLDisplay};
+ use smithay::backend::input::{self as sm, InputBackend, InputTime, UnusedEvent};
+ use smithay::backend::renderer::damage::OutputDamageTracker;
+ use smithay::backend::renderer::gles::{ffi as gles_ffi, GlesRenderer, GlesTexture};
+-use smithay::backend::renderer::{Bind, ExportMem, Offscreen, Texture};
++use smithay::backend::renderer::{Bind, ExportMem, ImportDma, Offscreen, Renderer, Texture};
+ use smithay::desktop::utils::OutputPresentationFeedback;
+ use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+ use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
+ use smithay::utils::{Rectangle, Scale, Size, Transform};
++use smithay::wayland::dmabuf::DmabufGlobal;
+ use smithay::wayland::presentation::Refresh;
+ 
++use super::ferrion_syncobj::FerrionSyncobjState;
+ use super::{IpcOutputMap, OutputId, RenderResult};
+ use crate::frame_clock::FrameClock;
+ use crate::input::backend_ext::NiriInputDevice;
+@@ -95,7 +97,7 @@ extern "C" {
+ 
+ struct GbmDevice {
+     raw: NonNull<GbmDeviceRaw>,
+-    _render_fd: File,
++    render_fd: File,
+ }
+ 
+ impl GbmDevice {
+@@ -113,10 +115,11 @@ impl GbmDevice {
+         let Some(raw) = NonNull::new(raw) else {
+             return Err(io::Error::last_os_error());
+         };
+-        Ok(Self {
+-            raw,
+-            _render_fd: render_fd,
+-        })
++        Ok(Self { raw, render_fd })
++    }
++
++    fn clone_render_fd(&self) -> io::Result<OwnedFd> {
++        self.render_fd.try_clone().map(OwnedFd::from)
+     }
+ 
+     fn create_linear_scanout_bo(
+@@ -775,6 +778,7 @@ pub struct Ferrion {
+     disabled_heads: Vec<DisabledHeadState>,
+     warned_fallbacks: HashMap<String, Option<ModeRequest>>,
+     gbm: Option<GbmDevice>,
++    dmabuf_global: Option<DmabufGlobal>,
+     ipc_outputs: Arc<Mutex<IpcOutputMap>>,
+     input_epoch: u64,
+     pending_inputs: VecDeque<u64>,
+@@ -843,6 +847,7 @@ impl Ferrion {
+             disabled_heads,
+             warned_fallbacks,
+             gbm: None,
++            dmabuf_global: None,
+             ipc_outputs,
+             input_epoch,
+             pending_inputs: VecDeque::new(),
+@@ -1042,6 +1047,7 @@ impl Ferrion {
+     pub fn init(&mut self, niri: &mut Niri) {
+         resources::init(&mut self.renderer);
+         shaders::init(&mut self.renderer);
++        self.init_dmabuf_and_syncobj(niri);
+         for head in &self.heads {
+             niri.add_output(head.output.clone(), head.mode.refresh_interval, false);
+             assert_eq!(
+@@ -1058,6 +1064,76 @@ impl Ferrion {
+         niri.update_shaders();
+     }
+ 
++    fn init_dmabuf_and_syncobj(&mut self, niri: &mut Niri) {
++        assert!(self.dmabuf_global.is_none());
++        let Some(gbm) = self.gbm.as_ref() else {
++            info!("FERRION_DMABUF global=none reason=no_gbm_device");
++            return;
++        };
++        let advertised = self.renderer.dmabuf_formats();
++        let linear_formats: Vec<Format> = [Fourcc::Xrgb8888, Fourcc::Argb8888]
++            .into_iter()
++            .map(|code| Format {
++                code,
++                modifier: Modifier::Linear,
++            })
++            .filter(|fmt| advertised.contains(fmt))
++            .collect();
++        if linear_formats.is_empty() {
++            info!("FERRION_DMABUF global=none reason=no_linear_dmabuf_format");
++            return;
++        }
++        let probe_fourcc = linear_formats[0].code;
++        let (_bo, dmabuf_fd, stride, offset, _modifier) =
++            match gbm.create_linear_scanout_bo(64, 64, probe_fourcc as u32) {
++                Ok(values) => values,
++                Err(err) => {
++                    warn!("dmabuf startup probe BO creation failed: {err}");
++                    info!("FERRION_DMABUF global=none reason=probe_bo_failed");
++                    return;
++                }
++            };
++        let mut builder = Dmabuf::builder(
++            (64, 64),
++            probe_fourcc,
++            Modifier::Linear,
++            DmabufFlags::empty(),
++        );
++        if !builder.add_plane(dmabuf_fd, offset, stride) {
++            info!("FERRION_DMABUF global=none reason=probe_plane_failed");
++            return;
++        }
++        let Some(probe_dmabuf) = builder.build() else {
++            info!("FERRION_DMABUF global=none reason=probe_build_failed");
++            return;
++        };
++        let probe_import = self.renderer.import_dmabuf(&probe_dmabuf, None);
++        drop(probe_dmabuf);
++        let _ = self.renderer.cleanup_texture_cache();
++        if let Err(err) = probe_import {
++            warn!("dmabuf startup probe import failed: {err}");
++            info!("FERRION_DMABUF global=none reason=probe_import_failed");
++            return;
++        }
++        let render_fd = match gbm.clone_render_fd() {
++            Ok(fd) => fd,
++            Err(err) => {
++                warn!("failed cloning render fd for syncobj: {err}");
++                info!("FERRION_DMABUF global=none reason=render_fd_clone_failed");
++                return;
++            }
++        };
++        let global = niri
++            .dmabuf_state
++            .create_global::<State>(&niri.display_handle, linear_formats.clone());
++        self.dmabuf_global = Some(global);
++        niri.ferrion_syncobj.enable(&niri.display_handle, render_fd);
++        info!(
++            "FERRION_DMABUF global=v3 formats={} syncobj=v1",
++            linear_formats.len()
++        );
++    }
++
+     pub fn seat_name(&self) -> String {
+         "inputd".into()
+     }
+@@ -1070,8 +1146,67 @@ impl Ferrion {
+     pub fn ipc_outputs(&self) -> Arc<Mutex<IpcOutputMap>> {
+         self.ipc_outputs.clone()
+     }
+-    pub fn import_dmabuf(&mut self, _: &Dmabuf) -> bool {
+-        false
++    pub fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {
++        if self.dmabuf_global.is_none() {
++            return false;
++        }
++        let fmt = dmabuf.format();
++        if fmt.modifier != Modifier::Linear
++            || !matches!(fmt.code, Fourcc::Xrgb8888 | Fourcc::Argb8888)
++            || dmabuf.num_planes() != 1
++        {
++            warn!("client dmabuf import rejected: unsupported format/modifier/planes");
++            return false;
++        }
++        let size = dmabuf.size();
++        if size.w <= 0 || size.h <= 0 || size.w > 16384 || size.h > 16384 {
++            warn!("client dmabuf import rejected: invalid dimensions {:?}", size);
++            return false;
++        }
++        let Some(min_stride) = (size.w as u32).checked_mul(4) else {
++            return false;
++        };
++        let Some(stride) = dmabuf.strides().next() else {
++            return false;
++        };
++        let Some(offset) = dmabuf.offsets().next() else {
++            return false;
++        };
++        let Some(end_bytes) = stride
++            .checked_mul(size.h as u32)
++            .and_then(|bytes| offset.checked_add(bytes))
++        else {
++            warn!(
++                "client dmabuf import rejected: invalid stride={} offset={} for {:?}",
++                stride, offset, size
++            );
++            return false;
++        };
++        if stride < min_stride {
++            warn!(
++                "client dmabuf import rejected: invalid stride={} offset={} for {:?}",
++                stride, offset, size
++            );
++            return false;
++        }
++        let Some(fd) = dmabuf.handles().next() else {
++            return false;
++        };
++        let fd_size = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END) };
++        if fd_size <= 0 || (fd_size as u64) < u64::from(end_bytes) {
++            warn!(
++                "client dmabuf import rejected: end_bytes={} exceeds fd size={} (stride={} offset={} {:?})",
++                end_bytes, fd_size, stride, offset, size
++            );
++            return false;
++        }
++        match self.renderer.import_dmabuf(dmabuf, None) {
++            Ok(_texture) => true,
++            Err(err) => {
++                warn!("client dmabuf import failed: {err}");
++                false
++            }
++        }
+     }
+ 
+     fn sync_ipc_logical(&self) {
+@@ -1781,6 +1916,7 @@ impl Ferrion {
+                 head.swapchain.is_some(),
+             )
+         };
++        let mut retiring = niri.ferrion_syncobj.take_retiring_releases();
+         if has_swapchain {
+             let (slot_idx, slot_fb, swapchain_gen, feedbacks, composite_us, sync_wait_us) = {
+                 let head = &mut self.heads[head_idx];
+@@ -1789,17 +1925,30 @@ impl Ferrion {
+                 let slot_age = swapchain.slots[slot_idx].age;
+                 let slot_fb = swapchain.slots[slot_idx].fb;
+                 let swapchain_gen = swapchain.generation;
+-                let mut target = self.renderer.bind(&mut swapchain.slots[slot_idx].dmabuf)?;
+-                let result = head.damage.render_output(
++                let mut target = match self.renderer.bind(&mut swapchain.slots[slot_idx].dmabuf) {
++                    Ok(target) => target,
++                    Err(err) => {
++                        niri.ferrion_syncobj.requeue_retiring_releases(retiring);
++                        return Err(err.into());
++                    }
++                };
++                let result = match head.damage.render_output(
+                     &mut self.renderer,
+                     &mut target,
+                     slot_age,
+                     &elements,
+                     [0.; 4],
+-                )?;
++                ) {
++                    Ok(result) => result,
++                    Err(err) => {
++                        niri.ferrion_syncobj.requeue_retiring_releases(retiring);
++                        return Err(err.into());
++                    }
++                };
+                 niri.update_primary_scanout_output(output, &result.states);
+                 if result.damage.is_none() {
+                     self.pending_inputs.clear();
++                    FerrionSyncobjState::signal_releases(retiring);
+                     return Ok(RenderResult::NoDamage);
+                 }
+                 let composite_us = composite_started
+@@ -1807,10 +1956,14 @@ impl Ferrion {
+                     .as_micros()
+                     .min(u128::from(u64::MAX)) as u64;
+                 let sync_started = Instant::now();
+-                result.sync.wait()?;
++                if let Err(err) = result.sync.wait() {
++                    niri.ferrion_syncobj.requeue_retiring_releases(retiring);
++                    return Err(err.into());
++                }
+                 let sync_wait_us =
+                     sync_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                 drop(target);
++                FerrionSyncobjState::signal_releases(mem::take(&mut retiring));
+                 let feedbacks = niri.take_presentation_feedbacks(output, &result.states);
+                 (
+                     slot_idx,
+@@ -1855,17 +2008,30 @@ impl Ferrion {
+         }
+         let (feedbacks, composite_us, sync_wait_us, copy_us) = {
+             let head = &mut self.heads[head_idx];
+-            let mut target = self.renderer.bind(&mut head.texture)?;
+-            let result = head.damage.render_output(
++            let mut target = match self.renderer.bind(&mut head.texture) {
++                Ok(target) => target,
++                Err(err) => {
++                    niri.ferrion_syncobj.requeue_retiring_releases(retiring);
++                    return Err(err.into());
++                }
++            };
++            let result = match head.damage.render_output(
+                 &mut self.renderer,
+                 &mut target,
+                 usize::from(head.buffer_valid),
+                 &elements,
+                 [0.; 4],
+-            )?;
++            ) {
++                Ok(result) => result,
++                Err(err) => {
++                    niri.ferrion_syncobj.requeue_retiring_releases(retiring);
++                    return Err(err.into());
++                }
++            };
+             niri.update_primary_scanout_output(output, &result.states);
+             if result.damage.is_none() {
+                 self.pending_inputs.clear();
++                FerrionSyncobjState::signal_releases(retiring);
+                 return Ok(RenderResult::NoDamage);
+             }
+             let composite_us = composite_started
+@@ -1873,8 +2039,12 @@ impl Ferrion {
+                 .as_micros()
+                 .min(u128::from(u64::MAX)) as u64;
+             let sync_started = Instant::now();
+-            result.sync.wait()?;
++            if let Err(err) = result.sync.wait() {
++                niri.ferrion_syncobj.requeue_retiring_releases(retiring);
++                return Err(err.into());
++            }
+             let sync_wait_us = sync_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
++            FerrionSyncobjState::signal_releases(mem::take(&mut retiring));
+             let copy_started = Instant::now();
+             let mapping = self.renderer.copy_framebuffer(
+                 &target,
+diff --git a/b2-wm-patched/src/backend/ferrion_syncobj.rs b/src/backend/ferrion_syncobj.rs
+new file mode 100644
+index 000000000..912876ac0
+--- /dev/null
++++ b/src/backend/ferrion_syncobj.rs
+@@ -0,0 +1,1067 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Added for FerrionOS on 2026-11-26, modified 2026-11-28, to niri's backend interface.
++use std::cell::RefCell;
++use std::collections::HashMap;
++use std::ffi::CString;
++use std::io;
++use std::mem;
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::Arc;
++
++use calloop::generic::Generic;
++use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
++use ferrion_wm_backend::{MAX_DMABUF_FBS_PER_HEAD, MAX_OUTPUTS};
++use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::{
++    wp_linux_drm_syncobj_manager_v1::{self, WpLinuxDrmSyncobjManagerV1},
++    wp_linux_drm_syncobj_surface_v1::{self, WpLinuxDrmSyncobjSurfaceV1},
++    wp_linux_drm_syncobj_timeline_v1::{self, WpLinuxDrmSyncobjTimelineV1},
++};
++use smithay::reexports::wayland_server::backend::{ClientId, GlobalId, ObjectId};
++use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
++use smithay::reexports::wayland_server::{
++    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak as WlWeak,
++};
++use smithay::wayland::compositor::{
++    add_blocker, add_destruction_hook, add_pre_commit_hook, remove_destruction_hook,
++    remove_pre_commit_hook, with_states, Blocker, BlockerState, BufferAssignment, Cacheable,
++    CompositorHandler, HookId, SurfaceAttributes,
++};
++use smithay::wayland::dmabuf::get_dmabuf;
++use tracing::{info, warn};
++
++use crate::niri::State;
++
++pub const DRIVER_MAX_BLOBS_PER_HANDLE: usize = 4096;
++pub const MAX_DMABUFS_PER_CLIENT: usize = 64;
++pub const MAX_TOTAL_CLIENT_DMABUFS: usize = 2048;
++pub const MAX_SYNCOBJ_TIMELINES_PER_CLIENT: usize = 64;
++pub const MAX_BLOCKED_COMMITS_PER_SURFACE: usize = 4;
++pub const MAX_PENDING_ACQUIRE_WAITERS_PER_CLIENT: usize = 16;
++
++const _: () = assert!(
++    MAX_TOTAL_CLIENT_DMABUFS + MAX_DMABUF_FBS_PER_HEAD * MAX_OUTPUTS <= DRIVER_MAX_BLOBS_PER_HANDLE
++);
++
++const DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE: u32 = 1 << 0;
++const DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE: u32 = 1 << 1;
++
++const fn drm_iowr(nr: u32, size: usize) -> libc::c_ulong {
++    ((3u64 << 30) | ((size as u64) << 16) | ((b'd' as u64) << 8) | (nr as u64)) as libc::c_ulong
++}
++
++#[repr(C)]
++struct DrmSyncobjDestroy {
++    handle: u32,
++    pad: u32,
++}
++
++#[repr(C)]
++struct DrmSyncobjHandle {
++    handle: u32,
++    flags: u32,
++    fd: i32,
++    pad: u32,
++    point: u64,
++}
++
++#[repr(C)]
++struct DrmSyncobjTimelineArray {
++    handles: u64,
++    points: u64,
++    count_handles: u32,
++    flags: u32,
++}
++
++const DRM_IOCTL_SYNCOBJ_DESTROY: libc::c_ulong =
++    drm_iowr(0xc0, mem::size_of::<DrmSyncobjDestroy>());
++const DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: libc::c_ulong =
++    drm_iowr(0xc1, mem::size_of::<DrmSyncobjHandle>());
++const DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: libc::c_ulong =
++    drm_iowr(0xc2, mem::size_of::<DrmSyncobjHandle>());
++const DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL: libc::c_ulong =
++    drm_iowr(0xcd, mem::size_of::<DrmSyncobjTimelineArray>());
++
++fn syncobj_fd_to_handle(render_fd: RawFd, timeline_fd: RawFd) -> io::Result<u32> {
++    let mut req = DrmSyncobjHandle {
++        handle: 0,
++        flags: 0,
++        fd: timeline_fd,
++        pad: 0,
++        point: 0,
++    };
++    let rc = unsafe { libc::ioctl(render_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &mut req) };
++    if rc < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    if req.handle == 0 {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "syncobj import returned zero handle",
++        ));
++    }
++    Ok(req.handle)
++}
++
++fn syncobj_destroy(render_fd: RawFd, handle: u32) {
++    let mut req = DrmSyncobjDestroy { handle, pad: 0 };
++    let _ = unsafe { libc::ioctl(render_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &mut req) };
++}
++
++fn syncobj_export_timeline_sync_file(
++    render_fd: RawFd,
++    handle: u32,
++    point: u64,
++) -> io::Result<OwnedFd> {
++    let mut req = DrmSyncobjHandle {
++        handle,
++        flags: DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE
++            | DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE,
++        fd: -1,
++        pad: 0,
++        point,
++    };
++    let rc = unsafe { libc::ioctl(render_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &mut req) };
++    if rc < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    if req.fd < 0 {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "syncobj export returned negative fd",
++        ));
++    }
++    Ok(unsafe { OwnedFd::from_raw_fd(req.fd as RawFd) })
++}
++
++fn syncobj_timeline_signal(render_fd: RawFd, handle: u32, point: u64) -> io::Result<()> {
++    let handles = [handle];
++    let points = [point];
++    let mut req = DrmSyncobjTimelineArray {
++        handles: handles.as_ptr() as u64,
++        points: points.as_ptr() as u64,
++        count_handles: 1,
++        flags: 0,
++    };
++    let rc = unsafe { libc::ioctl(render_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &mut req) };
++    if rc < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(())
++}
++
++fn sync_file_is_ready(fd: RawFd) -> io::Result<bool> {
++    let mut pfd = libc::pollfd {
++        fd,
++        events: libc::POLLIN,
++        revents: 0,
++    };
++    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
++    if rc < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0)
++}
++
++const WL_DISPLAY_ERROR_NO_MEMORY: u32 = 2;
++
++fn kill_client_no_memory(
++    _client: &Client,
++    dh: &DisplayHandle,
++    object_id: ObjectId,
++    message: &str,
++) {
++    let msg = CString::new(message).unwrap_or_default();
++    dh.backend_handle()
++        .post_error(object_id, WL_DISPLAY_ERROR_NO_MEMORY, msg);
++}
++
++#[derive(Debug)]
++struct TimelineInner {
++    render_fd: Arc<OwnedFd>,
++    handle: u32,
++}
++
++impl Drop for TimelineInner {
++    fn drop(&mut self) {
++        syncobj_destroy(self.render_fd.as_raw_fd(), self.handle);
++    }
++}
++
++#[derive(Clone, Debug)]
++pub struct SyncPoint {
++    timeline: Arc<TimelineInner>,
++    point: u64,
++}
++
++impl SyncPoint {
++    fn same_timeline(&self, other: &Self) -> bool {
++        Arc::ptr_eq(&self.timeline, &other.timeline)
++    }
++
++    fn export_sync_file(&self) -> io::Result<OwnedFd> {
++        syncobj_export_timeline_sync_file(
++            self.timeline.render_fd.as_raw_fd(),
++            self.timeline.handle,
++            self.point,
++        )
++    }
++
++    pub fn signal(&self) -> io::Result<()> {
++        syncobj_timeline_signal(
++            self.timeline.render_fd.as_raw_fd(),
++            self.timeline.handle,
++            self.point,
++        )
++    }
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++enum BufferAction {
++    #[default]
++    Unchanged,
++    Replaced,
++    Removed,
++}
++
++#[derive(Debug, Default)]
++struct SyncobjSurfaceCachedState {
++    acquire_point: Option<SyncPoint>,
++    release_point: Option<SyncPoint>,
++    buffer_action: BufferAction,
++}
++
++impl Cacheable for SyncobjSurfaceCachedState {
++    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
++        Self {
++            acquire_point: self.acquire_point.take(),
++            release_point: self.release_point.take(),
++            buffer_action: mem::take(&mut self.buffer_action),
++        }
++    }
++
++    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
++        if self.buffer_action != BufferAction::Unchanged {
++            if let Some(old_release) = into.release_point.take() {
++                if let Err(err) = old_release.signal() {
++                    warn!("failed signalling superseded syncobj release point: {err}");
++                }
++            }
++            into.acquire_point = self.acquire_point;
++            into.release_point = self.release_point;
++            into.buffer_action = self.buffer_action;
++        }
++    }
++}
++
++struct SyncFileBlocker {
++    released: Arc<AtomicBool>,
++}
++
++impl Blocker for SyncFileBlocker {
++    fn state(&self) -> BlockerState {
++        if self.released.load(Ordering::SeqCst) {
++            BlockerState::Released
++        } else {
++            BlockerState::Pending
++        }
++    }
++}
++
++struct PendingWaiter {
++    client_id: ClientId,
++    surface_id: ObjectId,
++    token: RegistrationToken,
++    released: Arc<AtomicBool>,
++}
++
++pub struct FerrionSyncobjState {
++    render_fd: Option<Arc<OwnedFd>>,
++    global: Option<GlobalId>,
++    next_waiter_id: u64,
++    dmabuf_owners: HashMap<ObjectId, ClientId>,
++    dmabufs_by_client: HashMap<ClientId, usize>,
++    total_client_dmabufs: usize,
++    timeline_owners: HashMap<ObjectId, ClientId>,
++    timelines_by_client: HashMap<ClientId, usize>,
++    pending_waiters: HashMap<u64, PendingWaiter>,
++    waiters_by_client: HashMap<ClientId, usize>,
++    waiters_by_surface: HashMap<ObjectId, usize>,
++    removed_waiters_by_client: HashMap<ClientId, usize>,
++    active_release_by_surface: HashMap<ObjectId, (ClientId, SyncPoint)>,
++    retiring_releases: Vec<SyncPoint>,
++}
++
++impl Default for FerrionSyncobjState {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl FerrionSyncobjState {
++    pub fn new() -> Self {
++        Self {
++            render_fd: None,
++            global: None,
++            next_waiter_id: 1,
++            dmabuf_owners: HashMap::new(),
++            dmabufs_by_client: HashMap::new(),
++            total_client_dmabufs: 0,
++            timeline_owners: HashMap::new(),
++            timelines_by_client: HashMap::new(),
++            pending_waiters: HashMap::new(),
++            waiters_by_client: HashMap::new(),
++            waiters_by_surface: HashMap::new(),
++            removed_waiters_by_client: HashMap::new(),
++            active_release_by_surface: HashMap::new(),
++            retiring_releases: Vec::new(),
++        }
++    }
++
++    pub fn enable(&mut self, dh: &DisplayHandle, render_fd: OwnedFd) {
++        assert!(self.render_fd.is_none());
++        assert!(self.global.is_none());
++        self.render_fd = Some(Arc::new(render_fd));
++        let global = dh.create_global::<State, WpLinuxDrmSyncobjManagerV1, ()>(1, ());
++        self.global = Some(global);
++    }
++
++    pub fn is_enabled(&self) -> bool {
++        self.global.is_some()
++    }
++
++    pub fn can_import_dmabuf(&self, client_id: &ClientId) -> bool {
++        let per_client = self.dmabufs_by_client.get(client_id).copied().unwrap_or(0);
++        assert!(per_client <= MAX_DMABUFS_PER_CLIENT);
++        assert!(self.total_client_dmabufs <= MAX_TOTAL_CLIENT_DMABUFS);
++        per_client < MAX_DMABUFS_PER_CLIENT && self.total_client_dmabufs < MAX_TOTAL_CLIENT_DMABUFS
++    }
++
++    pub fn record_dmabuf(&mut self, buffer_id: ObjectId, client_id: ClientId) {
++        assert!(self.can_import_dmabuf(&client_id));
++        if self
++            .dmabuf_owners
++            .insert(buffer_id, client_id.clone())
++            .is_none()
++        {
++            *self.dmabufs_by_client.entry(client_id).or_insert(0) += 1;
++            self.total_client_dmabufs += 1;
++        }
++        assert!(self.total_client_dmabufs <= MAX_TOTAL_CLIENT_DMABUFS);
++    }
++
++    pub fn on_buffer_destroyed(&mut self, buffer_id: &ObjectId) -> bool {
++        let Some(client_id) = self.dmabuf_owners.remove(buffer_id) else {
++            return false;
++        };
++        if let Some(count) = self.dmabufs_by_client.get_mut(&client_id) {
++            assert!(*count > 0);
++            *count -= 1;
++            if *count == 0 {
++                self.dmabufs_by_client.remove(&client_id);
++            }
++        }
++        assert!(self.total_client_dmabufs > 0);
++        self.total_client_dmabufs -= 1;
++        true
++    }
++
++    fn on_timeline_destroyed(&mut self, timeline_id: &ObjectId) {
++        let Some(client_id) = self.timeline_owners.remove(timeline_id) else {
++            return;
++        };
++        if let Some(count) = self.timelines_by_client.get_mut(&client_id) {
++            assert!(*count > 0);
++            *count -= 1;
++            if *count == 0 {
++                self.timelines_by_client.remove(&client_id);
++            }
++        }
++    }
++
++    fn on_waiter_fired(&mut self, waiter_id: u64) {
++        let Some(waiter) = self.pending_waiters.remove(&waiter_id) else {
++            return;
++        };
++        if let Some(count) = self.waiters_by_client.get_mut(&waiter.client_id) {
++            assert!(*count > 0);
++            *count -= 1;
++            if *count == 0 {
++                self.waiters_by_client.remove(&waiter.client_id);
++            }
++        }
++        if let Some(count) = self.waiters_by_surface.get_mut(&waiter.surface_id) {
++            assert!(*count > 0);
++            *count -= 1;
++            if *count == 0 {
++                self.waiters_by_surface.remove(&waiter.surface_id);
++            }
++        }
++    }
++
++    fn cancel_surface_waiters(
++        &mut self,
++        event_loop: &LoopHandle<'static, State>,
++        surface_id: &ObjectId,
++    ) {
++        let doomed: Vec<u64> = self
++            .pending_waiters
++            .iter()
++            .filter_map(|(&id, waiter)| (&waiter.surface_id == surface_id).then_some(id))
++            .collect();
++        for id in doomed {
++            if let Some(waiter) = self.pending_waiters.remove(&id) {
++                waiter.released.store(true, Ordering::SeqCst);
++                event_loop.remove(waiter.token);
++                *self
++                    .removed_waiters_by_client
++                    .entry(waiter.client_id.clone())
++                    .or_insert(0) += 1;
++                if let Some(count) = self.waiters_by_client.get_mut(&waiter.client_id) {
++                    assert!(*count > 0);
++                    *count -= 1;
++                    if *count == 0 {
++                        self.waiters_by_client.remove(&waiter.client_id);
++                    }
++                }
++                if let Some(count) = self.waiters_by_surface.get_mut(&waiter.surface_id) {
++                    assert!(*count > 0);
++                    *count -= 1;
++                    if *count == 0 {
++                        self.waiters_by_surface.remove(&waiter.surface_id);
++                    }
++                }
++            }
++        }
++    }
++
++    pub fn on_surface_committed(&mut self, surface: &WlSurface) {
++        let surf_id = surface.id();
++        let (action, release_point) = with_states(surface, |states| {
++            let action = {
++                let mut guard = states.cached_state.get::<SurfaceAttributes>();
++                match guard.current().buffer.as_ref() {
++                    Some(BufferAssignment::NewBuffer(_)) => BufferAction::Replaced,
++                    Some(BufferAssignment::Removed) => BufferAction::Removed,
++                    None => BufferAction::Unchanged,
++                }
++            };
++            let mut cached = states.cached_state.get::<SyncobjSurfaceCachedState>();
++            let current = cached.current();
++            let _ = mem::take(&mut current.buffer_action);
++            let release = current.release_point.take();
++            (action, release)
++        });
++        match action {
++            BufferAction::Unchanged => {
++                if let Some(release) = release_point {
++                    if let Err(err) = release.signal() {
++                        warn!("failed signalling unused syncobj release point: {err}");
++                    }
++                }
++            }
++            BufferAction::Removed => {
++                if let Some((_, old)) = self.active_release_by_surface.remove(&surf_id) {
++                    if let Err(err) = old.signal() {
++                        warn!("failed signalling unmapped syncobj release point: {err}");
++                    }
++                }
++                if let Some(release) = release_point {
++                    if let Err(err) = release.signal() {
++                        warn!("failed signalling unmapped syncobj release point: {err}");
++                    }
++                }
++            }
++            BufferAction::Replaced => {
++                if let Some((_, old)) = self.active_release_by_surface.remove(&surf_id) {
++                    self.retiring_releases.push(old);
++                }
++                if let Some(release) = release_point {
++                    if let Some(client) = surface.client() {
++                        self.active_release_by_surface
++                            .insert(surf_id, (client.id(), release));
++                    } else if let Err(err) = release.signal() {
++                        warn!("failed signalling dead-client syncobj release point: {err}");
++                    }
++                }
++            }
++        }
++    }
++
++    pub fn on_surface_destroyed(
++        &mut self,
++        event_loop: &LoopHandle<'static, State>,
++        surface: &WlSurface,
++    ) {
++        let surf_id = surface.id();
++        self.cancel_surface_waiters(event_loop, &surf_id);
++        if let Some((_, old)) = self.active_release_by_surface.remove(&surf_id) {
++            if let Err(err) = old.signal() {
++                warn!("failed signalling destroyed surface syncobj release point: {err}");
++            }
++        }
++        with_states(surface, |states| {
++            let mut cached = states.cached_state.get::<SyncobjSurfaceCachedState>();
++            if let Some(rel) = cached.pending().release_point.take() {
++                if let Err(err) = rel.signal() {
++                    warn!("failed signalling pending destroyed syncobj release point: {err}");
++                }
++            }
++            if let Some(rel) = cached.current().release_point.take() {
++                if let Err(err) = rel.signal() {
++                    warn!("failed signalling current destroyed syncobj release point: {err}");
++                }
++            }
++        });
++    }
++
++    pub fn on_client_disconnected(
++        &mut self,
++        event_loop: &LoopHandle<'static, State>,
++        client_id: &ClientId,
++    ) -> bool {
++        let doomed_waiters: Vec<u64> = self
++            .pending_waiters
++            .iter()
++            .filter_map(|(&id, waiter)| (&waiter.client_id == client_id).then_some(id))
++            .collect();
++        let waiters_removed = doomed_waiters.len()
++            + self
++                .removed_waiters_by_client
++                .remove(client_id)
++                .unwrap_or(0);
++        for id in doomed_waiters {
++            if let Some(waiter) = self.pending_waiters.remove(&id) {
++                waiter.released.store(true, Ordering::SeqCst);
++                event_loop.remove(waiter.token);
++                if let Some(count) = self.waiters_by_surface.get_mut(&waiter.surface_id) {
++                    assert!(*count > 0);
++                    *count -= 1;
++                    if *count == 0 {
++                        self.waiters_by_surface.remove(&waiter.surface_id);
++                    }
++                }
++            }
++        }
++        self.waiters_by_client.remove(client_id);
++
++        let doomed_dmabufs: Vec<ObjectId> = self
++            .dmabuf_owners
++            .iter()
++            .filter_map(|(buf_id, cid)| (cid == client_id).then_some(buf_id.clone()))
++            .collect();
++        let dmabufs_removed = doomed_dmabufs.len();
++        for buf_id in doomed_dmabufs {
++            self.dmabuf_owners.remove(&buf_id);
++        }
++        self.dmabufs_by_client.remove(client_id);
++        assert!(self.total_client_dmabufs >= dmabufs_removed);
++        self.total_client_dmabufs -= dmabufs_removed;
++
++        let doomed_timelines: Vec<ObjectId> = self
++            .timeline_owners
++            .iter()
++            .filter_map(|(tl_id, cid)| (cid == client_id).then_some(tl_id.clone()))
++            .collect();
++        let timelines_removed = doomed_timelines.len();
++        for tl_id in doomed_timelines {
++            self.timeline_owners.remove(&tl_id);
++        }
++        self.timelines_by_client.remove(client_id);
++
++        let doomed_releases: Vec<ObjectId> = self
++            .active_release_by_surface
++            .iter()
++            .filter_map(|(sid, (cid, _))| (cid == client_id).then_some(sid.clone()))
++            .collect();
++        for sid in doomed_releases {
++            if let Some((_, rel)) = self.active_release_by_surface.remove(&sid) {
++                if let Err(err) = rel.signal() {
++                    warn!("failed signalling disconnected client syncobj release point: {err}");
++                }
++            }
++        }
++
++        if waiters_removed > 0 || dmabufs_removed > 0 || timelines_removed > 0 || self.is_enabled()
++        {
++            info!(
++                "FERRION_SYNCOBJ client_cleanup waiters_removed={} dmabufs_removed={} active_waiters={} total_dmabufs={}",
++                waiters_removed,
++                dmabufs_removed,
++                self.pending_waiters.len(),
++                self.total_client_dmabufs
++            );
++        }
++        dmabufs_removed > 0
++    }
++
++    pub fn take_retiring_releases(&mut self) -> Vec<SyncPoint> {
++        mem::take(&mut self.retiring_releases)
++    }
++
++    pub fn requeue_retiring_releases(&mut self, mut releases: Vec<SyncPoint>) {
++        if releases.is_empty() {
++            return;
++        }
++        releases.append(&mut self.retiring_releases);
++        self.retiring_releases = releases;
++    }
++
++    pub fn signal_releases(releases: Vec<SyncPoint>) {
++        for release in releases {
++            if let Err(err) = release.signal() {
++                warn!("failed signalling retired syncobj release point: {err}");
++            }
++        }
++    }
++}
++
++pub struct FerrionSyncobjSurfaceData {
++    surface: WlWeak<WlSurface>,
++    commit_hook_id: HookId,
++    destruction_hook_id: HookId,
++}
++
++pub struct FerrionSyncobjTimelineData {
++    timeline: Arc<TimelineInner>,
++}
++
++fn syncobj_commit_hook(state: &mut State, dh: &DisplayHandle, surface: &WlSurface) {
++    let acquire_to_wait = with_states(surface, |states| {
++        let (buffer_action, new_is_dmabuf) = {
++            let mut guard = states.cached_state.get::<SurfaceAttributes>();
++            match guard.pending().buffer.as_ref() {
++                Some(BufferAssignment::NewBuffer(buffer)) => {
++                    (BufferAction::Replaced, get_dmabuf(buffer).is_ok())
++                }
++                Some(BufferAssignment::Removed) => (BufferAction::Removed, false),
++                None => (BufferAction::Unchanged, false),
++            }
++        };
++
++        let mut cached = states.cached_state.get::<SyncobjSurfaceCachedState>();
++        let pending = cached.pending();
++        pending.buffer_action = buffer_action;
++
++        let syncobj_surface = states
++            .data_map
++            .get::<RefCell<Option<WpLinuxDrmSyncobjSurfaceV1>>>()
++            .and_then(|cell| cell.borrow().clone());
++        let Some(syncobj_surface) = syncobj_surface else {
++            return None;
++        };
++
++        if (pending.acquire_point.is_some() || pending.release_point.is_some())
++            && buffer_action != BufferAction::Replaced
++        {
++            syncobj_surface.post_error(
++                wp_linux_drm_syncobj_surface_v1::Error::NoBuffer,
++                "syncobj point set without attached buffer",
++            );
++            return None;
++        }
++        if pending.acquire_point.is_some() && pending.release_point.is_none() {
++            syncobj_surface.post_error(
++                wp_linux_drm_syncobj_surface_v1::Error::NoReleasePoint,
++                "acquire point without release point",
++            );
++            return None;
++        }
++        if pending.acquire_point.is_none() && pending.release_point.is_some() {
++            syncobj_surface.post_error(
++                wp_linux_drm_syncobj_surface_v1::Error::NoAcquirePoint,
++                "release point without acquire point",
++            );
++            return None;
++        }
++        let (Some(acquire), Some(release)) = (
++            pending.acquire_point.as_ref(),
++            pending.release_point.as_ref(),
++        ) else {
++            return None;
++        };
++        if acquire.same_timeline(release) && release.point <= acquire.point {
++            syncobj_surface.post_error(
++                wp_linux_drm_syncobj_surface_v1::Error::ConflictingPoints,
++                "release point must exceed acquire point on same timeline",
++            );
++            return None;
++        }
++        if !new_is_dmabuf {
++            syncobj_surface.post_error(
++                wp_linux_drm_syncobj_surface_v1::Error::UnsupportedBuffer,
++                "syncobj points require a dmabuf buffer",
++            );
++            return None;
++        }
++        Some(acquire.clone())
++    });
++
++    let Some(acquire) = acquire_to_wait else {
++        return;
++    };
++    let Some(client) = surface.client() else {
++        return;
++    };
++    let sync_fd = match acquire.export_sync_file() {
++        Ok(fd) => fd,
++        Err(err) => {
++            warn!("syncobj acquire export_sync_file failed: {err}");
++            kill_client_no_memory(
++                &client,
++                dh,
++                surface.id(),
++                "failed to export syncobj acquire sync file",
++            );
++            return;
++        }
++    };
++    match sync_file_is_ready(sync_fd.as_raw_fd()) {
++        Ok(true) => return,
++        Ok(false) => {}
++        Err(err) => {
++            warn!("syncobj acquire sync_file poll failed: {err}");
++            kill_client_no_memory(
++                &client,
++                dh,
++                surface.id(),
++                "failed to poll syncobj acquire sync file",
++            );
++            return;
++        }
++    }
++
++    let client_id = client.id();
++    let surface_id = surface.id();
++    let surf_waiters = state
++        .niri
++        .ferrion_syncobj
++        .waiters_by_surface
++        .get(&surface_id)
++        .copied()
++        .unwrap_or(0);
++    let client_waiters = state
++        .niri
++        .ferrion_syncobj
++        .waiters_by_client
++        .get(&client_id)
++        .copied()
++        .unwrap_or(0);
++    assert!(surf_waiters <= MAX_BLOCKED_COMMITS_PER_SURFACE);
++    assert!(client_waiters <= MAX_PENDING_ACQUIRE_WAITERS_PER_CLIENT);
++    if surf_waiters >= MAX_BLOCKED_COMMITS_PER_SURFACE
++        || client_waiters >= MAX_PENDING_ACQUIRE_WAITERS_PER_CLIENT
++    {
++        drop(sync_fd);
++        kill_client_no_memory(
++            &client,
++            dh,
++            surface_id,
++            "syncobj pending acquire waiter bound reached",
++        );
++        return;
++    }
++
++    let waiter_id = state.niri.ferrion_syncobj.next_waiter_id;
++    state.niri.ferrion_syncobj.next_waiter_id = waiter_id.wrapping_add(1);
++    let released = Arc::new(AtomicBool::new(false));
++    let blocker = SyncFileBlocker {
++        released: released.clone(),
++    };
++    let source = Generic::new(sync_fd, Interest::READ, Mode::Level);
++    let released_cb = released.clone();
++    let client_cb = client.clone();
++    let token = match state
++        .niri
++        .event_loop
++        .insert_source(source, move |_, _, state| {
++            released_cb.store(true, Ordering::SeqCst);
++            state.niri.ferrion_syncobj.on_waiter_fired(waiter_id);
++            let dh = state.niri.display_handle.clone();
++            state
++                .client_compositor_state(&client_cb)
++                .blocker_cleared(state, &dh);
++            Ok(PostAction::Remove)
++        }) {
++        Ok(token) => token,
++        Err(err) => {
++            warn!("failed to register syncobj sync-file source: {err}");
++            kill_client_no_memory(&client, dh, surface_id, "failed to register syncobj waiter");
++            return;
++        }
++    };
++
++    state.niri.ferrion_syncobj.pending_waiters.insert(
++        waiter_id,
++        PendingWaiter {
++            client_id: client_id.clone(),
++            surface_id: surface_id.clone(),
++            token,
++            released,
++        },
++    );
++    *state
++        .niri
++        .ferrion_syncobj
++        .waiters_by_client
++        .entry(client_id)
++        .or_insert(0) += 1;
++    *state
++        .niri
++        .ferrion_syncobj
++        .waiters_by_surface
++        .entry(surface_id)
++        .or_insert(0) += 1;
++    add_blocker(surface, blocker);
++}
++
++fn syncobj_destruction_hook(state: &mut State, surface: &WlSurface) {
++    let event_loop = state.niri.event_loop.clone();
++    state
++        .niri
++        .ferrion_syncobj
++        .on_surface_destroyed(&event_loop, surface);
++}
++
++impl GlobalDispatch<WpLinuxDrmSyncobjManagerV1, ()> for State {
++    fn bind(
++        _state: &mut Self,
++        _dh: &DisplayHandle,
++        _client: &Client,
++        resource: New<WpLinuxDrmSyncobjManagerV1>,
++        _global_data: &(),
++        data_init: &mut DataInit<'_, Self>,
++    ) {
++        data_init.init(resource, ());
++    }
++}
++
++impl Dispatch<WpLinuxDrmSyncobjManagerV1, ()> for State {
++    fn request(
++        state: &mut Self,
++        client: &Client,
++        resource: &WpLinuxDrmSyncobjManagerV1,
++        request: wp_linux_drm_syncobj_manager_v1::Request,
++        _data: &(),
++        dh: &DisplayHandle,
++        data_init: &mut DataInit<'_, Self>,
++    ) {
++        match request {
++            wp_linux_drm_syncobj_manager_v1::Request::GetSurface { id, surface } => {
++                let already = with_states(&surface, |states| {
++                    states
++                        .data_map
++                        .get::<RefCell<Option<WpLinuxDrmSyncobjSurfaceV1>>>()
++                        .is_some_and(|cell| cell.borrow().is_some())
++                });
++                if already {
++                    resource.post_error(
++                        wp_linux_drm_syncobj_manager_v1::Error::SurfaceExists,
++                        "surface already has a syncobj surface",
++                    );
++                    return;
++                }
++                let commit_hook_id = add_pre_commit_hook::<State, _>(&surface, syncobj_commit_hook);
++                let destruction_hook_id =
++                    add_destruction_hook::<State, _>(&surface, syncobj_destruction_hook);
++                let syncobj_surface = data_init.init(
++                    id,
++                    FerrionSyncobjSurfaceData {
++                        surface: surface.downgrade(),
++                        commit_hook_id,
++                        destruction_hook_id,
++                    },
++                );
++                with_states(&surface, |states| {
++                    if let Some(cell) = states
++                        .data_map
++                        .get::<RefCell<Option<WpLinuxDrmSyncobjSurfaceV1>>>()
++                    {
++                        *cell.borrow_mut() = Some(syncobj_surface);
++                    } else {
++                        states
++                            .data_map
++                            .insert_if_missing(|| RefCell::new(Some(syncobj_surface)));
++                    }
++                });
++            }
++            wp_linux_drm_syncobj_manager_v1::Request::ImportTimeline { id, fd } => {
++                let client_id = client.id();
++                let count = state
++                    .niri
++                    .ferrion_syncobj
++                    .timelines_by_client
++                    .get(&client_id)
++                    .copied()
++                    .unwrap_or(0);
++                assert!(count <= MAX_SYNCOBJ_TIMELINES_PER_CLIENT);
++                if count >= MAX_SYNCOBJ_TIMELINES_PER_CLIENT {
++                    drop(fd);
++                    kill_client_no_memory(
++                        client,
++                        dh,
++                        resource.id(),
++                        "syncobj timeline limit reached",
++                    );
++                    return;
++                }
++                let Some(render_fd) = state.niri.ferrion_syncobj.render_fd.clone() else {
++                    drop(fd);
++                    resource.post_error(
++                        wp_linux_drm_syncobj_manager_v1::Error::InvalidTimeline,
++                        "syncobj device unavailable",
++                    );
++                    return;
++                };
++                let handle = match syncobj_fd_to_handle(render_fd.as_raw_fd(), fd.as_raw_fd()) {
++                    Ok(handle) => handle,
++                    Err(err) => {
++                        drop(fd);
++                        resource.post_error(
++                            wp_linux_drm_syncobj_manager_v1::Error::InvalidTimeline,
++                            format!("failed to import syncobj timeline: {err}"),
++                        );
++                        return;
++                    }
++                };
++                drop(fd);
++                let timeline = Arc::new(TimelineInner { render_fd, handle });
++                let res = data_init.init(id, FerrionSyncobjTimelineData { timeline });
++                if state
++                    .niri
++                    .ferrion_syncobj
++                    .timeline_owners
++                    .insert(res.id(), client_id.clone())
++                    .is_none()
++                {
++                    *state
++                        .niri
++                        .ferrion_syncobj
++                        .timelines_by_client
++                        .entry(client_id)
++                        .or_insert(0) += 1;
++                }
++            }
++            wp_linux_drm_syncobj_manager_v1::Request::Destroy => {}
++            _ => unreachable!(),
++        }
++    }
++}
++
++impl Dispatch<WpLinuxDrmSyncobjTimelineV1, FerrionSyncobjTimelineData> for State {
++    fn request(
++        _state: &mut Self,
++        _client: &Client,
++        _resource: &WpLinuxDrmSyncobjTimelineV1,
++        request: wp_linux_drm_syncobj_timeline_v1::Request,
++        _data: &FerrionSyncobjTimelineData,
++        _dh: &DisplayHandle,
++        _data_init: &mut DataInit<'_, Self>,
++    ) {
++        match request {
++            wp_linux_drm_syncobj_timeline_v1::Request::Destroy => {}
++            _ => unreachable!(),
++        }
++    }
++
++    fn destroyed(
++        state: &mut Self,
++        _client: ClientId,
++        resource: &WpLinuxDrmSyncobjTimelineV1,
++        _data: &FerrionSyncobjTimelineData,
++    ) {
++        state
++            .niri
++            .ferrion_syncobj
++            .on_timeline_destroyed(&resource.id());
++    }
++}
++
++impl Dispatch<WpLinuxDrmSyncobjSurfaceV1, FerrionSyncobjSurfaceData> for State {
++    fn request(
++        _state: &mut Self,
++        _client: &Client,
++        resource: &WpLinuxDrmSyncobjSurfaceV1,
++        request: wp_linux_drm_syncobj_surface_v1::Request,
++        data: &FerrionSyncobjSurfaceData,
++        _dh: &DisplayHandle,
++        _data_init: &mut DataInit<'_, Self>,
++    ) {
++        match request {
++            wp_linux_drm_syncobj_surface_v1::Request::Destroy => {
++                if let Ok(surface) = data.surface.upgrade() {
++                    remove_pre_commit_hook(&surface, &data.commit_hook_id);
++                    remove_destruction_hook(&surface, &data.destruction_hook_id);
++                    with_states(&surface, |states| {
++                        if let Some(cell) = states
++                            .data_map
++                            .get::<RefCell<Option<WpLinuxDrmSyncobjSurfaceV1>>>()
++                        {
++                            *cell.borrow_mut() = None;
++                        }
++                        let mut cached = states.cached_state.get::<SyncobjSurfaceCachedState>();
++                        cached.pending().acquire_point = None;
++                        if let Some(rel) = cached.pending().release_point.take() {
++                            if let Err(err) = rel.signal() {
++                                warn!("failed signalling pending destroyed release point: {err}");
++                            }
++                        }
++                    });
++                }
++            }
++            wp_linux_drm_syncobj_surface_v1::Request::SetAcquirePoint {
++                timeline,
++                point_hi,
++                point_lo,
++            } => {
++                let Ok(surface) = data.surface.upgrade() else {
++                    resource.post_error(
++                        wp_linux_drm_syncobj_surface_v1::Error::NoSurface,
++                        "acquire point set on destroyed surface",
++                    );
++                    return;
++                };
++                let tl = timeline
++                    .data::<FerrionSyncobjTimelineData>()
++                    .unwrap()
++                    .timeline
++                    .clone();
++                let pt = (u64::from(point_hi) << 32) | u64::from(point_lo);
++                with_states(&surface, |states| {
++                    let mut cached = states.cached_state.get::<SyncobjSurfaceCachedState>();
++                    cached.pending().acquire_point = Some(SyncPoint {
++                        timeline: tl,
++                        point: pt,
++                    });
++                });
++            }
++            wp_linux_drm_syncobj_surface_v1::Request::SetReleasePoint {
++                timeline,
++                point_hi,
++                point_lo,
++            } => {
++                let Ok(surface) = data.surface.upgrade() else {
++                    resource.post_error(
++                        wp_linux_drm_syncobj_surface_v1::Error::NoSurface,
++                        "release point set on destroyed surface",
++                    );
++                    return;
++                };
++                let tl = timeline
++                    .data::<FerrionSyncobjTimelineData>()
++                    .unwrap()
++                    .timeline
++                    .clone();
++                let pt = (u64::from(point_hi) << 32) | u64::from(point_lo);
++                with_states(&surface, |states| {
++                    let mut cached = states.cached_state.get::<SyncobjSurfaceCachedState>();
++                    cached.pending().release_point = Some(SyncPoint {
++                        timeline: tl,
++                        point: pt,
++                    });
++                });
++            }
++            _ => unreachable!(),
++        }
++    }
++}
+diff --git a/src/backend/mod.rs b/src/backend/mod.rs
+index 5ddc9e917..fb39e26cf 100644
+--- a/src/backend/mod.rs
++++ b/src/backend/mod.rs
+@@ -1,4 +1,4 @@
+-// Modified for FerrionOS on 2026-11-21 and 2026-11-25; GPL-3.0-or-later (niri).
++// Modified for FerrionOS on 2026-11-21, 2026-11-25 and 2026-11-28; GPL-3.0-or-later (niri).
+ use std::collections::HashMap;
+ use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+@@ -29,6 +29,8 @@ pub use winit::Winit;
+ #[cfg(feature = "ferrion")]
+ pub mod ferrion;
+ #[cfg(feature = "ferrion")]
++pub mod ferrion_syncobj;
++#[cfg(feature = "ferrion")]
+ pub use ferrion::Ferrion;
+ 
+ pub mod headless;
+diff --git a/src/handlers/compositor.rs b/src/handlers/compositor.rs
+index aba1509e2..ebe6ed1a2 100644
+--- a/src/handlers/compositor.rs
++++ b/src/handlers/compositor.rs
+@@ -1,3 +1,4 @@
++// Modified for FerrionOS on 2026-11-28; GPL-3.0-or-later (niri).
+ use std::collections::hash_map::Entry;
+ 
+ use niri_ipc::PositionChange;
+@@ -58,6 +59,9 @@ impl CompositorHandler for State {
+         let _span = trace_span!("commit", surface = %surface.id()).entered();
+         trace!("commit");
+ 
++        #[cfg(feature = "ferrion")]
++        self.niri.ferrion_syncobj.on_surface_committed(surface);
++
+         on_commit_buffer_handler::<Self>(surface);
+         self.backend.early_import(surface);
+ 
+@@ -515,7 +519,15 @@ impl CompositorHandler for State {
+ }
+ 
+ impl BufferHandler for State {
+-    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
++    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {
++        #[cfg(feature = "ferrion")]
++        if self.niri.ferrion_syncobj.on_buffer_destroyed(&_buffer.id()) {
++            self.backend.with_primary_renderer(|renderer| {
++                use smithay::backend::renderer::Renderer;
++                let _ = renderer.cleanup_texture_cache();
++            });
++        }
++    }
+ }
+ 
+ impl ShmHandler for State {
+@@ -544,6 +556,7 @@ impl State {
+                         _ => None,
+                     })
+             });
++            #[cfg(not(feature = "ferrion"))]
+             if let Some(dmabuf) = maybe_dmabuf {
+                 if let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ) {
+                     if let Some(client) = surface.client() {
+@@ -565,6 +578,8 @@ impl State {
+                     }
+                 }
+             }
++            #[cfg(feature = "ferrion")]
++            let _ = maybe_dmabuf;
+         });
+ 
+         let s = surface.clone();
+diff --git a/src/handlers/mod.rs b/src/handlers/mod.rs
+index 09d902262..5e4105c01 100644
+--- a/src/handlers/mod.rs
++++ b/src/handlers/mod.rs
+@@ -1,4 +1,5 @@
+ // ferrion-wm: changed from niri's version on 2026-11-21 (F6). Changes are marked "ferrion-wm".
++// Modified for FerrionOS on 2026-11-28; GPL-3.0-or-later (niri).
+ pub mod background_effect;
+ mod compositor;
+ // ferrion-wm 2026-11-21 (F6): minimize requests from apps and docks.
+@@ -447,6 +448,29 @@ impl DmabufHandler for State {
+         dmabuf: Dmabuf,
+         notifier: ImportNotifier,
+     ) {
++        #[cfg(feature = "ferrion")]
++        {
++            let Some(client) = notifier.client() else {
++                notifier.failed();
++                return;
++            };
++            let client_id = client.id();
++            if !self.niri.ferrion_syncobj.can_import_dmabuf(&client_id) {
++                notifier.failed();
++                return;
++            }
++            if !self.backend.import_dmabuf(&dmabuf) {
++                notifier.failed();
++                return;
++            }
++            if let Ok(buffer) = notifier.successful::<State>() {
++                self.niri
++                    .ferrion_syncobj
++                    .record_dmabuf(buffer.id(), client_id);
++            }
++            return;
++        }
++        #[cfg(not(feature = "ferrion"))]
+         if self.backend.import_dmabuf(&dmabuf) {
+             let _ = notifier.successful::<State>();
+         } else {
+diff --git a/src/handlers/xdg_shell.rs b/src/handlers/xdg_shell.rs
+index 4cdf53dd0..2db5962d9 100644
+--- a/src/handlers/xdg_shell.rs
++++ b/src/handlers/xdg_shell.rs
+@@ -1,4 +1,5 @@
+ // ferrion-wm: changed from niri's version on 2026-11-21 (F4, F6). Changes are marked "ferrion-wm".
++// Modified for FerrionOS on 2026-11-28; GPL-3.0-or-later (niri).
+ use std::cell::Cell;
+ 
+ use calloop::Interest;
+@@ -1604,6 +1605,7 @@ pub fn add_mapped_toplevel_pre_commit_hook(toplevel: &ToplevelSurface) -> HookId
+             error!("commit on a mapped surface without a configured serial");
+         };
+ 
++        #[cfg(not(feature = "ferrion"))]
+         if let Some((blocker, source)) =
+             dmabuf.and_then(|dmabuf| dmabuf.generate_blocker(Interest::READ).ok())
+         {
+@@ -1628,6 +1630,11 @@ pub fn add_mapped_toplevel_pre_commit_hook(toplevel: &ToplevelSurface) -> HookId
+                 }
+             }
+         }
++        #[cfg(feature = "ferrion")]
++        {
++            let _ = dmabuf;
++            drop(transaction_for_dmabuf);
++        }
+ 
+         let window = mapped.window.clone();
+         if got_unmapped {
+diff --git a/src/niri.rs b/src/niri.rs
+index 3eb99428b..0f010981a 100644
+--- a/src/niri.rs
++++ b/src/niri.rs
+@@ -1,4 +1,4 @@
+-// Modified for FerrionOS on 2026-11-21; GPL-3.0-or-later (niri).
++// Modified for FerrionOS on 2026-11-21 and 2026-11-28; GPL-3.0-or-later (niri).
+ use std::cell::{Cell, RefCell};
+ use std::collections::{HashMap, HashSet};
+ use std::ffi::OsString;
+@@ -329,6 +329,12 @@ pub struct Niri {
+     pub shm_state: ShmState,
+     pub output_manager_state: OutputManagerState,
+     pub dmabuf_state: DmabufState,
++    #[cfg(feature = "ferrion")]
++    pub ferrion_syncobj: crate::backend::ferrion_syncobj::FerrionSyncobjState,
++    #[cfg(feature = "ferrion")]
++    client_disconnect_tx: Sender<ClientId>,
++    #[cfg(feature = "ferrion")]
++    client_disconnect_ping: calloop::ping::Ping,
+     pub fractional_scale_manager_state: FractionalScaleManagerState,
+     pub seat_state: SeatState<State>,
+     pub tablet_state: TabletManagerState,
+@@ -2649,6 +2655,35 @@ impl Niri {
+         let output_manager_state =
+             OutputManagerState::new_with_xdg_output::<State>(&display_handle);
+         let dmabuf_state = DmabufState::new();
++        #[cfg(feature = "ferrion")]
++        let ferrion_syncobj = crate::backend::ferrion_syncobj::FerrionSyncobjState::new();
++        #[cfg(feature = "ferrion")]
++        let (client_disconnect_tx, client_disconnect_rx) = mpsc::channel::<ClientId>();
++        #[cfg(feature = "ferrion")]
++        let (client_disconnect_ping, client_disconnect_source) =
++            calloop::ping::make_ping().expect("failed to create client disconnect ping");
++        #[cfg(feature = "ferrion")]
++        event_loop
++            .insert_source(client_disconnect_source, move |_, _, state| {
++                let event_loop = state.niri.event_loop.clone();
++                let mut cleanup_cache = false;
++                while let Ok(client_id) = client_disconnect_rx.try_recv() {
++                    if state
++                        .niri
++                        .ferrion_syncobj
++                        .on_client_disconnected(&event_loop, &client_id)
++                    {
++                        cleanup_cache = true;
++                    }
++                }
++                if cleanup_cache {
++                    state.backend.with_primary_renderer(|renderer| {
++                        use smithay::backend::renderer::Renderer;
++                        let _ = renderer.cleanup_texture_cache();
++                    });
++                }
++            })
++            .expect("failed to register client disconnect source");
+         let fractional_scale_manager_state =
+             FractionalScaleManagerState::new::<State>(&display_handle);
+         let mut seat_state = SeatState::new();
+@@ -2923,6 +2958,12 @@ impl Niri {
+             shm_state,
+             output_manager_state,
+             dmabuf_state,
++            #[cfg(feature = "ferrion")]
++            ferrion_syncobj,
++            #[cfg(feature = "ferrion")]
++            client_disconnect_tx,
++            #[cfg(feature = "ferrion")]
++            client_disconnect_ping,
+             fractional_scale_manager_state,
+             seat_state,
+             tablet_state,
+@@ -3049,6 +3090,11 @@ impl Niri {
+             primary_selection_disabled: config.clipboard.disable_primary,
+             restricted,
+             credentials_unknown,
++            #[cfg(feature = "ferrion")]
++            disconnect_notify: Some((
++                self.client_disconnect_tx.clone(),
++                self.client_disconnect_ping.clone(),
++            )),
+         });
+ 
+         if let Err(err) = self.display_handle.insert_client(client, data) {
+@@ -7535,11 +7581,19 @@ pub struct ClientState {
+     pub restricted: bool,
+     /// We cannot retrieve this client's socket credentials.
+     pub credentials_unknown: bool,
++    #[cfg(feature = "ferrion")]
++    pub disconnect_notify: Option<(Sender<ClientId>, calloop::ping::Ping)>,
+ }
+ 
+ impl ClientData for ClientState {
+     fn initialized(&self, _client_id: ClientId) {}
+-    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
++    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {
++        #[cfg(feature = "ferrion")]
++        if let Some((tx, ping)) = &self.disconnect_notify {
++            let _ = tx.send(_client_id);
++            ping.ping();
++        }
++    }
+ }
+ 
+ fn scale_relocate_crop<E: Element>(
