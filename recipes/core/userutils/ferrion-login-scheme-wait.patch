@@ -1,0 +1,84 @@
+FerrionOS change to upstream userutils (MIT license, kept), made against upstream commit 641a5aa81574db79d883151bc3438d3e59f90b88 after the existing recipe patches.
+
+Before building a login namespace with mkns, check whether any service-backed scheme listed for the account (such as file-scope when 20_ferrion-scoped.service is installed) is missing from /scheme. Wait up to MAX_LOGIN_SCHEME_WAIT_MS (2000 ms) in bounded 50 ms steps for it to appear, log a warning to stderr if it is still absent, and continue so console login is never blocked by a failed optional daemon.
+
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -148,11 +148,77 @@
+         .map(|cfg| cfg.schemes.clone())
+ }
+ 
++const MAX_LOGIN_SCHEME_WAIT_MS: u64 = 2_000;
++const LOGIN_SCHEME_POLL_MS: u64 = 50;
++const MAX_LOGIN_SCHEME_POLL_ITERS: usize = 40;
++const MAX_SCHEME_DIR_ENTRIES: usize = 512;
++const SERVICE_BACKED_SCHEMES: &[(&str, &str)] = &[("file-scope", "20_ferrion-scoped.service")];
++
++fn service_unit_installed(unit_name: &str) -> bool {
++    use std::path::Path;
++
++    Path::new("/usr/lib/init.d").join(unit_name).exists()
++        || Path::new("/etc/init.d").join(unit_name).exists()
++}
++
++fn present_schemes() -> std::collections::BTreeSet<String> {
++    let mut out = std::collections::BTreeSet::new();
++    let Ok(entries) = std::fs::read_dir("/scheme") else {
++        return out;
++    };
++    for entry in entries.take(MAX_SCHEME_DIR_ENTRIES) {
++        let Ok(entry) = entry else {
++            continue;
++        };
++        if let Ok(name) = entry.file_name().into_string() {
++            out.insert(name);
++        }
++    }
++    out
++}
++
++fn missing_service_backed_schemes<'a>(
++    schemes: &'a [String],
++    present: &std::collections::BTreeSet<String>,
++) -> Vec<&'a str> {
++    let mut missing = Vec::new();
++    for scheme in schemes {
++        if let Some((_, unit_name)) = SERVICE_BACKED_SCHEMES
++            .iter()
++            .find(|(name, _)| *name == scheme.as_str())
++        {
++            if service_unit_installed(unit_name) && !present.contains(scheme.as_str()) {
++                missing.push(scheme.as_str());
++            }
++        }
++    }
++    missing
++}
++
++fn wait_for_service_backed_schemes(schemes: &[String]) {
++    let mut missing = missing_service_backed_schemes(schemes, &present_schemes());
++    for _ in 0..MAX_LOGIN_SCHEME_POLL_ITERS {
++        if missing.is_empty() {
++            return;
++        }
++        std::thread::sleep(std::time::Duration::from_millis(LOGIN_SCHEME_POLL_MS));
++        missing = missing_service_backed_schemes(schemes, &present_schemes());
++    }
++    if !missing.is_empty() {
++        let msg = format!(
++            "login: warning: scheme(s) missing after {MAX_LOGIN_SCHEME_WAIT_MS}ms wait: {}\n",
++            missing.join(", ")
++        );
++        let _ = std::io::Write::write_all(&mut std::io::stderr(), msg.as_bytes());
++    }
++}
++
+ pub fn apply_login_schemes<T>(user: &User<T>) -> SysResult<libredox::Fd> {
+     let schemes = match load_config_schemes(user) {
+         Some(s) => s,
+         _ => DEFAULT_SCHEMES.iter().map(|s| s.to_string()).collect(),
+     };
++    wait_for_service_backed_schemes(&schemes);
+ 
+     let mut names: Vec<ioslice::IoSlice> = Vec::with_capacity(schemes.len());
+     for scheme in schemes.iter() {

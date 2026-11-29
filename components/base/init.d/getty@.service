@@ -3,6 +3,7 @@ description = "Initialize terminal $INSTANCE"
 requires_weak = [
     "fbcond@$INSTANCE.service",
     "00_ptyd.service",
+    "20_ferrion-scoped.service",
 ]
 
 [service]

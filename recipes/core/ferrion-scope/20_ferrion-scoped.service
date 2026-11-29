@@ -5,3 +5,4 @@ requires_weak = ["00_base.target"]
 [service]
 cmd = "ferrion-scoped"
 type = "notify"
+ready_timeout_ms = 10000

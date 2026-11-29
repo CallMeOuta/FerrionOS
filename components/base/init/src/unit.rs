@@ -208,6 +208,10 @@ impl Unit {
                 let service: SerializedService = toml_value
                     .try_into()
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                service
+                    .service
+                    .validate()
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
                 (
                     service.unit,
                     UnitKind::Service {

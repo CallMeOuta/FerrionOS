@@ -12980,8 +12980,31 @@ def test_sigwinch(vm, args):
     return False, f"exit {status}: {detail}; see {vm.out / 'sigwinch.txt'}"
 
 
+def test_login_file_scope(vm, args):
+    """Logs in as `user` immediately at the first serial login prompt and verifies via fenced_run that `file-scope` is present and `ferrion-run --files /tmp -- /usr/bin/true` succeeds."""
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, f"no serial login prompt within {args.timeout}s"
+    vm.type("user\n")
+    time.sleep(1)
+    cmd = (
+        "ls /scheme | grep -qx file-scope && echo HAS_FILE_SCOPE=1 || echo HAS_FILE_SCOPE=0; "
+        "ferrion-run --files /tmp -- /usr/bin/true; echo FR_RC=$?"
+    )
+    status, out = fenced_run(vm, cmd, 60, tag="login-file-scope", shell="bash")
+    (vm.out / "login-file-scope.txt").write_text(out)
+    if status is None:
+        return False, f"login-file-scope did not complete within 60s; see {vm.out / 'login-file-scope.txt'}"
+    has_fs = bool(re.search(r"(?m)^HAS_FILE_SCOPE=1$", out))
+    m_rc = re.search(r"(?m)^FR_RC=(\d+)$", out)
+    fr_rc = int(m_rc.group(1)) if m_rc else None
+    if status == 0 and has_fs and fr_rc == 0:
+        return True, f"file-scope present on first login and ferrion-run --files succeeded (rc=0); see {vm.out / 'login-file-scope.txt'}"
+    return False, f"has_file_scope={has_fs}, fr_rc={fr_rc}, exit={status}: {out.strip()[-240:]}; see {vm.out / 'login-file-scope.txt'}"
+
+
 TESTS = {"boot": test_boot, "shells": test_shells, "logout": test_logout, "ls-loop": test_ls_loop,
-         "signal-handle": test_signal_handle, "tiocsctty": test_tiocsctty, "sigwinch": test_sigwinch, "screenshots": test_screenshots,
+         "signal-handle": test_signal_handle, "tiocsctty": test_tiocsctty, "sigwinch": test_sigwinch,
+         "login-file-scope": test_login_file_scope, "screenshots": test_screenshots,
          "tpm": test_tpm, "lockdown": test_lockdown, "login-namespace": test_login_namespace,
          "dev-parity": test_dev_parity, "firefox-headless": test_firefox_headless, "rand-seed": test_rand_seed,
          "firefox-cjk": test_firefox_cjk,

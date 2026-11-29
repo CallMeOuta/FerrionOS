@@ -4,11 +4,16 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
+use std::time::{Duration, Instant};
 use std::{env, io};
 
 use serde::Deserialize;
 
 use crate::script::subst_env;
+
+pub const MAX_READY_TIMEOUT_MS: u64 = 60_000;
+const NOTIFY_POLL_SLICE_MS: i32 = 250;
+const NOTIFY_POLL_SLACK_ITERS: usize = 16;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +35,8 @@ pub struct Service {
     /// root's included, starts without it.
     #[serde(default)]
     pub hardware: bool,
+    #[serde(default)]
+    pub ready_timeout_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -43,6 +50,20 @@ pub enum ServiceType {
 }
 
 impl Service {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ms) = self.ready_timeout_ms {
+            if !matches!(self.type_, ServiceType::Notify) {
+                return Err("ready_timeout_ms is only valid for notify services".to_owned());
+            }
+            if ms == 0 || ms > MAX_READY_TIMEOUT_MS {
+                return Err(format!(
+                    "ready_timeout_ms {ms} out of bounds (1..={MAX_READY_TIMEOUT_MS})"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn spawn(&self, base_envs: &BTreeMap<String, OsString>) {
         let mut command = Command::new(&self.cmd);
         command.args(self.args.iter().map(|arg| subst_env(arg)));
@@ -82,14 +103,17 @@ impl Service {
         drop(write_pipe);
 
         match &self.type_ {
-            ServiceType::Notify => match read_pipe.read_exact(&mut [0]) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                    eprintln!("init: {command:?} exited without notifying readiness");
-                }
-                Err(err) => {
-                    eprintln!("init: failed to wait for {command:?}: {err}");
-                }
+            ServiceType::Notify => match self.ready_timeout_ms {
+                Some(timeout_ms) => wait_for_notify_bounded(&mut read_pipe, &command, timeout_ms),
+                None => match read_pipe.read_exact(&mut [0]) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                        eprintln!("init: {command:?} exited without notifying readiness");
+                    }
+                    Err(err) => {
+                        eprintln!("init: failed to wait for {command:?}: {err}");
+                    }
+                },
             },
             ServiceType::Scheme(scheme) => {
                 let mut new_fd = usize::MAX;
@@ -138,6 +162,51 @@ impl Service {
             ServiceType::OneshotAsync => {}
         }
     }
+}
+
+fn wait_for_notify_bounded(read_pipe: &mut io::PipeReader, command: &Command, timeout_ms: u64) {
+    assert!((1..=MAX_READY_TIMEOUT_MS).contains(&timeout_ms));
+    let max_iters = ((timeout_ms.div_ceil(NOTIFY_POLL_SLICE_MS as u64)) as usize)
+        .saturating_add(NOTIFY_POLL_SLACK_ITERS);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut pfd = libc::pollfd {
+        fd: read_pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    for _ in 0..max_iters {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining_ms = deadline.duration_since(now).as_millis();
+        let slice_ms = remaining_ms.min(NOTIFY_POLL_SLICE_MS as u128).max(1) as i32;
+        pfd.revents = 0;
+        let rc = unsafe { libc::poll(&mut pfd, 1, slice_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            eprintln!("init: failed to wait for {command:?}: {err}");
+            return;
+        }
+        if rc == 0 {
+            continue;
+        }
+        match read_pipe.read_exact(&mut [0]) {
+            Ok(()) => return,
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                eprintln!("init: {command:?} exited without notifying readiness");
+                return;
+            }
+            Err(err) => {
+                eprintln!("init: failed to wait for {command:?}: {err}");
+                return;
+            }
+        }
+    }
+    eprintln!("init: {command:?} timed out after {timeout_ms}ms waiting for readiness");
 }
 
 unsafe fn pass_fd(cmd: &mut Command, env: &str, fd: RawFd) {

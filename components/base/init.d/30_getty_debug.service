@@ -2,6 +2,7 @@
 description = "Initialize terminal /scheme/debug"
 requires_weak = [
     "00_ptyd.service",
+    "20_ferrion-scoped.service",
 ]
 
 [service]

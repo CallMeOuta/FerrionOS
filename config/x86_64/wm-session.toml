@@ -29,6 +29,7 @@ description = "FerrionOS graphical session login on terminal 3"
 requires_weak = [
     "10_net.target",
     "20_audiod.service",
+    "20_ferrion-scoped.service",
     "fbcond@3.service",
     "00_ptyd.service",
 ]
