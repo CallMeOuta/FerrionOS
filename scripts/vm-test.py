@@ -3330,6 +3330,20 @@ def test_event_readiness_flip(vm, args):
     return True, detail
 
 
+def test_event_trigger_churn(vm, args):
+    """Logs in as `user` on the serial console and runs event-readiness-probe --trigger-churn at SMP>=2: checks bounded epoll, timeout-less poll(-1), registration-vs-trigger guard, and 1,024-thread poll wakeup under concurrent map churn (--config event-readiness)."""
+    if not user_bash(vm, args.timeout):
+        return False, "no user Bash prompt after login"
+    status, output = fenced_run(vm, "event-readiness-probe --trigger-churn", 210, tag="event-trigger-churn", shell="raw")
+    log = vm.out / "event-trigger-churn.txt"
+    log.write_text(f"exit {status}\n{output}\n")
+    line = re.search(r"event-readiness-probe: (?:PASS|FAIL) trigger-churn.*", output)
+    detail = line.group(0).strip() if line else "no result line"
+    if status != 0:
+        return False, f"probe exit {status}: {detail}; see {log}"
+    return True, detail
+
+
 @dataclass(frozen=True)
 class Answered:
     status: int
@@ -13028,6 +13042,7 @@ TESTS["event-poll"] = test_event_poll
 TESTS["epoll-shared-fd"] = test_epoll_shared_fd
 TESTS["event-readiness"] = test_event_readiness
 TESTS["event-readiness-flip"] = test_event_readiness_flip
+TESTS["event-trigger-churn"] = test_event_trigger_churn
 TESTS["desktop-regions"] = test_desktop_regions
 TESTS["shm-reuse"] = test_shm_reuse
 TESTS["shm-read-back"] = test_shm_read_back

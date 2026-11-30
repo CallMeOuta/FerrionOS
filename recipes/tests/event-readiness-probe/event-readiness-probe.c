@@ -44,6 +44,26 @@ enum {
     POLL_ZERO_INF_MIN_WAIT_MS = 150,
     EPOLL_MOD_DATA_ROUNDS = 20,
     EPOLL_MOD_DATA_TOTAL = EPOLL_MOD_DATA_ROUNDS + 4,
+    CHURN_THREADS = 256,
+    CHURN_POLL_MS = 100,
+    CHURN_PARK_DELAY_MS = 20,
+    CHURN_EPOLL_FDS = 32,
+    CHURN_BOUNDED_ROUNDS = 100,
+    CHURN_BOUNDED_WAIT_MS = 30,
+    CHURN_BOUNDED_LATE_MS = 1000,
+    CHURN_WAITERS = 16,
+    CHURN_UNBOUNDED_ROUNDS = 100,
+    CHURN_GUARD_ROUNDS = 200,
+    CHURN_LATE_STEPS = 60,
+    CHURN_HUNG_STEPS = 400,
+    CHURN_WATCHDOG_STEP_MS = 5,
+    CHURN_SIG_RETRIES = 40,
+    CHURN_SIG_RETRY_MS = 25,
+    POLL_1024_THREADS = 1024,
+    POLL_1024_STACK_SIZE = 128 * 1024,
+    POLL_1024_TIMEOUT_MS = 15000,
+    POLL_1024_READY_WAIT_STEPS = 1000,
+    POLL_1024_READY_STEP_MS = 10,
     MAX_SLEEP_RETRIES = 16,
     EPOLL_WAIT_MS = 100,
     RACE_WAIT_MS = 200,
@@ -1807,6 +1827,470 @@ static int case_epoll_mod_updates_data(void) {
     return wrong;
 }
 
+struct churn_worker_ctx {
+    int fd;
+    int rounds;
+    pthread_barrier_t *start_bar;
+    pthread_barrier_t *end_bar;
+};
+
+static void *trigger_churn_worker(void *arg) {
+    struct churn_worker_ctx *ctx = (struct churn_worker_ctx *)arg;
+    for (int r = 0; r < ctx->rounds; r++) {
+        wait_barrier(ctx->start_bar);
+        struct pollfd pfd = { .fd = ctx->fd, .events = POLLIN, .revents = 0 };
+        int rc = poll(&pfd, 1, CHURN_POLL_MS);
+        CHECK(rc >= 0 || errno == EINTR);
+        wait_barrier(ctx->end_bar);
+    }
+    return NULL;
+}
+
+static int case_trigger_churn_bounded(int *late_out) {
+    int p[2];
+    make_nb_pipe(p);
+
+    int eps[CHURN_EPOLL_FDS];
+    for (int j = 0; j < CHURN_EPOLL_FDS; j++) {
+        eps[j] = epoll_create1(EPOLL_CLOEXEC);
+        CHECK(eps[j] >= 0);
+    }
+
+    pthread_barrier_t start_bar;
+    pthread_barrier_t end_bar;
+    CHECK(pthread_barrier_init(&start_bar, NULL, CHURN_THREADS + 1) == 0);
+    CHECK(pthread_barrier_init(&end_bar, NULL, CHURN_THREADS + 1) == 0);
+
+    pthread_t ths[CHURN_THREADS];
+    struct churn_worker_ctx wctx[CHURN_THREADS];
+    pthread_attr_t attr;
+    CHECK(pthread_attr_init(&attr) == 0);
+    CHECK(pthread_attr_setstacksize(&attr, POLL_1024_STACK_SIZE) == 0);
+    for (int t = 0; t < CHURN_THREADS; t++) {
+        wctx[t].fd = p[0];
+        wctx[t].rounds = CHURN_BOUNDED_ROUNDS;
+        wctx[t].start_bar = &start_bar;
+        wctx[t].end_bar = &end_bar;
+        CHECK(pthread_create(&ths[t], &attr, trigger_churn_worker, &wctx[t]) == 0);
+    }
+    CHECK(pthread_attr_destroy(&attr) == 0);
+
+    int lost = 0;
+    int late = 0;
+    for (int r = 0; r < CHURN_BOUNDED_ROUNDS; r++) {
+        wait_barrier(&start_bar);
+        sleep_ms(CHURN_PARK_DELAY_MS);
+        for (int j = 0; j < CHURN_EPOLL_FDS; j++) {
+            struct epoll_event reg = {0};
+            reg.events = EPOLLIN;
+            reg.data.u64 = (uint64_t)(j + 1);
+            CHECK(epoll_ctl(eps[j], EPOLL_CTL_ADD, p[0], &reg) == 0);
+        }
+        write_byte(p[1], (uint8_t)(0x21 + (r & 0x3f)));
+        for (int j = 0; j < CHURN_EPOLL_FDS; j++) {
+            struct epoll_event ev = {0};
+            int n = epoll_wait(eps[j], &ev, 1, CHURN_BOUNDED_WAIT_MS);
+            CHECK(n >= 0);
+            if (n > 0 && (ev.events & EPOLLIN) != 0 && ev.data.u64 == (uint64_t)(j + 1)) {
+                continue;
+            }
+            if (n > 0) {
+                lost++;
+                continue;
+            }
+            struct epoll_event ev2 = {0};
+            int n2 = epoll_wait(eps[j], &ev2, 1, CHURN_BOUNDED_LATE_MS);
+            CHECK(n2 >= 0);
+            if (n2 > 0 && (ev2.events & EPOLLIN) != 0 && ev2.data.u64 == (uint64_t)(j + 1)) {
+                late++;
+            } else {
+                lost++;
+            }
+        }
+        wait_barrier(&end_bar);
+        CHECK(drain_nonblocking(p[0]) >= 1);
+        for (int j = 0; j < CHURN_EPOLL_FDS; j++) {
+            CHECK(epoll_ctl(eps[j], EPOLL_CTL_DEL, p[0], NULL) == 0);
+            (void)count_epoll_events(eps[j], 0);
+        }
+    }
+
+    for (int t = 0; t < CHURN_THREADS; t++) {
+        CHECK(pthread_join(ths[t], NULL) == 0);
+    }
+    CHECK(pthread_barrier_destroy(&start_bar) == 0);
+    CHECK(pthread_barrier_destroy(&end_bar) == 0);
+    for (int j = 0; j < CHURN_EPOLL_FDS; j++) {
+        CHECK(close(eps[j]) == 0);
+    }
+    CHECK(close(p[0]) == 0);
+    CHECK(close(p[1]) == 0);
+
+    *late_out = late;
+    printf("event-readiness-probe: case trigger-churn-bounded lost=%d late=%d/%d\n",
+           lost, late, CHURN_BOUNDED_ROUNDS * CHURN_EPOLL_FDS);
+    return lost;
+}
+
+struct unbounded_waiter_ctx {
+    int fd;
+    int rounds;
+    int enter_delay_ms;
+    volatile int done;
+    volatile int got_eintr;
+    pthread_barrier_t *start_bar;
+    pthread_barrier_t *end_bar;
+};
+
+static void *unbounded_waiter_worker(void *arg) {
+    struct unbounded_waiter_ctx *ctx = (struct unbounded_waiter_ctx *)arg;
+    for (int r = 0; r < ctx->rounds; r++) {
+        __atomic_store_n(&ctx->done, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&ctx->got_eintr, 0, __ATOMIC_RELEASE);
+        wait_barrier(ctx->start_bar);
+        if (ctx->enter_delay_ms > 0) {
+            sleep_ms(ctx->enter_delay_ms);
+        }
+        struct pollfd pfd = { .fd = ctx->fd, .events = POLLIN, .revents = 0 };
+        int rc = poll(&pfd, 1, -1);
+        if (rc < 0 && errno == EINTR) {
+            __atomic_store_n(&ctx->got_eintr, 1, __ATOMIC_RELEASE);
+        } else {
+            CHECK(rc == 1 && (pfd.revents & POLLIN) != 0);
+        }
+        __atomic_store_n(&ctx->done, 1, __ATOMIC_RELEASE);
+        wait_barrier(ctx->end_bar);
+    }
+    return NULL;
+}
+
+static int case_trigger_churn_unbounded(int *late_out) {
+    int p[2];
+    make_nb_pipe(p);
+
+    struct sigaction sa;
+    struct sigaction old_sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = fork_poll_sigusr1;
+    CHECK(sigaction(SIGUSR1, &sa, &old_sa) == 0);
+
+    pthread_barrier_t start_bar;
+    pthread_barrier_t end_bar;
+    CHECK(pthread_barrier_init(&start_bar, NULL, CHURN_THREADS + CHURN_WAITERS + 1) == 0);
+    CHECK(pthread_barrier_init(&end_bar, NULL, CHURN_THREADS + CHURN_WAITERS + 1) == 0);
+
+    pthread_t churn_ths[CHURN_THREADS];
+    struct churn_worker_ctx cctx[CHURN_THREADS];
+    pthread_attr_t attr;
+    CHECK(pthread_attr_init(&attr) == 0);
+    CHECK(pthread_attr_setstacksize(&attr, POLL_1024_STACK_SIZE) == 0);
+    for (int t = 0; t < CHURN_THREADS; t++) {
+        cctx[t].fd = p[0];
+        cctx[t].rounds = CHURN_UNBOUNDED_ROUNDS;
+        cctx[t].start_bar = &start_bar;
+        cctx[t].end_bar = &end_bar;
+        CHECK(pthread_create(&churn_ths[t], &attr, trigger_churn_worker, &cctx[t]) == 0);
+    }
+
+    pthread_t waiter_ths[CHURN_WAITERS];
+    struct unbounded_waiter_ctx wctx[CHURN_WAITERS];
+    for (int w = 0; w < CHURN_WAITERS; w++) {
+        wctx[w].fd = p[0];
+        wctx[w].rounds = CHURN_UNBOUNDED_ROUNDS;
+        wctx[w].enter_delay_ms = 5;
+        wctx[w].done = 0;
+        wctx[w].got_eintr = 0;
+        wctx[w].start_bar = &start_bar;
+        wctx[w].end_bar = &end_bar;
+        CHECK(pthread_create(&waiter_ths[w], &attr, unbounded_waiter_worker, &wctx[w]) == 0);
+    }
+    CHECK(pthread_attr_destroy(&attr) == 0);
+
+    int hung = 0;
+    int late = 0;
+    for (int r = 0; r < CHURN_UNBOUNDED_ROUNDS; r++) {
+        wait_barrier(&start_bar);
+        sleep_ms(CHURN_PARK_DELAY_MS);
+        write_byte(p[1], (uint8_t)(0x31 + (r & 0x3f)));
+        int all_done = 0;
+        for (int s = 0; s < CHURN_LATE_STEPS; s++) {
+            all_done = 1;
+            for (int w = 0; w < CHURN_WAITERS; w++) {
+                if (!__atomic_load_n(&wctx[w].done, __ATOMIC_ACQUIRE)) {
+                    all_done = 0;
+                    break;
+                }
+            }
+            if (all_done) {
+                break;
+            }
+            sleep_ms(CHURN_WATCHDOG_STEP_MS);
+        }
+        int was_late[CHURN_WAITERS];
+        for (int w = 0; w < CHURN_WAITERS; w++) {
+            was_late[w] = !__atomic_load_n(&wctx[w].done, __ATOMIC_ACQUIRE);
+        }
+        if (!all_done) {
+            for (int s = CHURN_LATE_STEPS; s < CHURN_HUNG_STEPS; s++) {
+                all_done = 1;
+                for (int w = 0; w < CHURN_WAITERS; w++) {
+                    if (!__atomic_load_n(&wctx[w].done, __ATOMIC_ACQUIRE)) {
+                        all_done = 0;
+                        break;
+                    }
+                }
+                if (all_done) {
+                    break;
+                }
+                sleep_ms(CHURN_WATCHDOG_STEP_MS);
+            }
+        }
+        for (int w = 0; w < CHURN_WAITERS; w++) {
+            if (!__atomic_load_n(&wctx[w].done, __ATOMIC_ACQUIRE)) {
+                hung++;
+                for (int k = 0; k < CHURN_SIG_RETRIES && !__atomic_load_n(&wctx[w].done, __ATOMIC_ACQUIRE); k++) {
+                    (void)pthread_kill(waiter_ths[w], SIGUSR1);
+                    sleep_ms(CHURN_SIG_RETRY_MS);
+                }
+            } else if (was_late[w]) {
+                late++;
+            }
+            CHECK(__atomic_load_n(&wctx[w].done, __ATOMIC_ACQUIRE) == 1);
+        }
+        wait_barrier(&end_bar);
+        CHECK(drain_nonblocking(p[0]) >= 1);
+    }
+
+    for (int w = 0; w < CHURN_WAITERS; w++) {
+        CHECK(pthread_join(waiter_ths[w], NULL) == 0);
+    }
+    for (int t = 0; t < CHURN_THREADS; t++) {
+        CHECK(pthread_join(churn_ths[t], NULL) == 0);
+    }
+    CHECK(pthread_barrier_destroy(&start_bar) == 0);
+    CHECK(pthread_barrier_destroy(&end_bar) == 0);
+    CHECK(sigaction(SIGUSR1, &old_sa, NULL) == 0);
+    CHECK(close(p[0]) == 0);
+    CHECK(close(p[1]) == 0);
+
+    *late_out = late;
+    printf("event-readiness-probe: case trigger-churn-unbounded hung=%d late=%d/%d\n",
+           hung, late, CHURN_UNBOUNDED_ROUNDS * CHURN_WAITERS);
+    return hung;
+}
+
+struct reg_race_writer_ctx {
+    int write_fd;
+    int rounds;
+    pthread_barrier_t *start_bar;
+    pthread_barrier_t *end_bar;
+};
+
+static void *reg_race_writer_worker(void *arg) {
+    struct reg_race_writer_ctx *ctx = (struct reg_race_writer_ctx *)arg;
+    for (int r = 0; r < ctx->rounds; r++) {
+        wait_barrier(ctx->start_bar);
+        write_byte(ctx->write_fd, (uint8_t)(0x41 + (r & 0x3f)));
+        wait_barrier(ctx->end_bar);
+    }
+    return NULL;
+}
+
+static int case_trigger_register_race_guard(int *late_out) {
+    int p[2];
+    make_nb_pipe(p);
+
+    struct sigaction sa;
+    struct sigaction old_sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = fork_poll_sigusr1;
+    CHECK(sigaction(SIGUSR1, &sa, &old_sa) == 0);
+
+    pthread_barrier_t start_bar;
+    pthread_barrier_t end_bar;
+    CHECK(pthread_barrier_init(&start_bar, NULL, 3) == 0);
+    CHECK(pthread_barrier_init(&end_bar, NULL, 3) == 0);
+
+    struct reg_race_writer_ctx wr = {
+        .write_fd = p[1],
+        .rounds = CHURN_GUARD_ROUNDS,
+        .start_bar = &start_bar,
+        .end_bar = &end_bar,
+    };
+    struct unbounded_waiter_ctx wt = {
+        .fd = p[0],
+        .rounds = CHURN_GUARD_ROUNDS,
+        .enter_delay_ms = 0,
+        .done = 0,
+        .got_eintr = 0,
+        .start_bar = &start_bar,
+        .end_bar = &end_bar,
+    };
+
+    pthread_t th_wr;
+    pthread_t th_wt;
+    CHECK(pthread_create(&th_wr, NULL, reg_race_writer_worker, &wr) == 0);
+    CHECK(pthread_create(&th_wt, NULL, unbounded_waiter_worker, &wt) == 0);
+
+    int hung = 0;
+    int late = 0;
+    for (int r = 0; r < CHURN_GUARD_ROUNDS; r++) {
+        wait_barrier(&start_bar);
+        for (int s = 0; s < CHURN_LATE_STEPS; s++) {
+            if (__atomic_load_n(&wt.done, __ATOMIC_ACQUIRE)) {
+                break;
+            }
+            sleep_ms(CHURN_WATCHDOG_STEP_MS);
+        }
+        int was_late = !__atomic_load_n(&wt.done, __ATOMIC_ACQUIRE);
+        if (was_late) {
+            for (int s = CHURN_LATE_STEPS; s < CHURN_HUNG_STEPS; s++) {
+                if (__atomic_load_n(&wt.done, __ATOMIC_ACQUIRE)) {
+                    break;
+                }
+                sleep_ms(CHURN_WATCHDOG_STEP_MS);
+            }
+        }
+        if (!__atomic_load_n(&wt.done, __ATOMIC_ACQUIRE)) {
+            hung++;
+            for (int k = 0; k < CHURN_SIG_RETRIES && !__atomic_load_n(&wt.done, __ATOMIC_ACQUIRE); k++) {
+                (void)pthread_kill(th_wt, SIGUSR1);
+                sleep_ms(CHURN_SIG_RETRY_MS);
+            }
+        } else if (was_late) {
+            late++;
+        }
+        CHECK(__atomic_load_n(&wt.done, __ATOMIC_ACQUIRE) == 1);
+        wait_barrier(&end_bar);
+        CHECK(drain_nonblocking(p[0]) >= 1);
+    }
+
+    CHECK(pthread_join(th_wr, NULL) == 0);
+    CHECK(pthread_join(th_wt, NULL) == 0);
+    CHECK(pthread_barrier_destroy(&start_bar) == 0);
+    CHECK(pthread_barrier_destroy(&end_bar) == 0);
+    CHECK(sigaction(SIGUSR1, &old_sa, NULL) == 0);
+    CHECK(close(p[0]) == 0);
+    CHECK(close(p[1]) == 0);
+
+    *late_out = late;
+    printf("event-readiness-probe: case trigger-register-race hung=%d late=%d/%d\n",
+           hung, late, CHURN_GUARD_ROUNDS);
+    return hung;
+}
+
+struct poll_1024_ctx {
+    int fd;
+    volatile int ready;
+    volatile int ok;
+    volatile int emfile;
+    volatile int timeout;
+    volatile int other;
+};
+
+static void *poll_1024_worker(void *arg) {
+    struct poll_1024_ctx *ctx = (struct poll_1024_ctx *)arg;
+    __atomic_fetch_add(&ctx->ready, 1, __ATOMIC_ACQ_REL);
+    struct pollfd pfd = { .fd = ctx->fd, .events = POLLIN, .revents = 0 };
+    int rc = poll(&pfd, 1, POLL_1024_TIMEOUT_MS);
+    if (rc == 1 && (pfd.revents & POLLIN) != 0) {
+        __atomic_fetch_add(&ctx->ok, 1, __ATOMIC_RELAXED);
+    } else if (rc == 0) {
+        __atomic_fetch_add(&ctx->timeout, 1, __ATOMIC_RELAXED);
+    } else if (rc < 0 && errno == EMFILE) {
+        __atomic_fetch_add(&ctx->emfile, 1, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&ctx->other, 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+
+static int case_trigger_poll_1024(int *ok_out, int *timeout_out, int64_t *elapsed_out) {
+    int p[2];
+    make_nb_pipe(p);
+
+    struct poll_1024_ctx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.fd = p[0];
+
+    pthread_t *ths = calloc(POLL_1024_THREADS, sizeof *ths);
+    CHECK(ths != NULL);
+    pthread_attr_t attr;
+    CHECK(pthread_attr_init(&attr) == 0);
+    CHECK(pthread_attr_setstacksize(&attr, POLL_1024_STACK_SIZE) == 0);
+
+    int spawned = 0;
+    for (int i = 0; i < POLL_1024_THREADS; i++) {
+        if (pthread_create(&ths[i], &attr, poll_1024_worker, &ctx) == 0) {
+            spawned++;
+        } else {
+            break;
+        }
+    }
+    CHECK(pthread_attr_destroy(&attr) == 0);
+
+    for (int s = 0; s < POLL_1024_READY_WAIT_STEPS; s++) {
+        if (__atomic_load_n(&ctx.ready, __ATOMIC_ACQUIRE) >= spawned) {
+            break;
+        }
+        sleep_ms(POLL_1024_READY_STEP_MS);
+    }
+    sleep_ms(100);
+
+    int64_t t0 = monotonic_ms();
+    write_byte(p[1], 0x55);
+    for (int i = 0; i < spawned; i++) {
+        CHECK(pthread_join(ths[i], NULL) == 0);
+    }
+    int64_t elapsed_ms = monotonic_ms() - t0;
+
+    CHECK(drain_nonblocking(p[0]) >= 1);
+    free(ths);
+    CHECK(close(p[0]) == 0);
+    CHECK(close(p[1]) == 0);
+
+    int ok = __atomic_load_n(&ctx.ok, __ATOMIC_ACQUIRE);
+    int emfile = __atomic_load_n(&ctx.emfile, __ATOMIC_ACQUIRE);
+    int timeout = __atomic_load_n(&ctx.timeout, __ATOMIC_ACQUIRE);
+    int other = __atomic_load_n(&ctx.other, __ATOMIC_ACQUIRE);
+    *ok_out = ok;
+    *timeout_out = timeout;
+    *elapsed_out = elapsed_ms;
+
+    printf("event-readiness-probe: case trigger-poll-1024 spawned=%d ok=%d emfile=%d timeout=%d other=%d elapsed_ms=%lld\n",
+           spawned, ok, emfile, timeout, other, (long long)elapsed_ms);
+    return (spawned == POLL_1024_THREADS && ok == POLL_1024_THREADS && emfile == 0 && timeout == 0 && other == 0) ? 0 : 1;
+}
+
+static int run_trigger_churn_mode(void) {
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    printf("event-readiness-probe: trigger-churn cpus=%ld\n", cpus);
+    if (cpus < 2) {
+        printf("event-readiness-probe: FAIL trigger-churn cpus=%ld needs >= 2 CPUs\n", cpus);
+        return 1;
+    }
+
+    int bounded_late = 0;
+    int unbounded_late = 0;
+    int guard_late = 0;
+    int bounded_lost = case_trigger_churn_bounded(&bounded_late);
+    int unbounded_hung = case_trigger_churn_unbounded(&unbounded_late);
+    int guard_hung = case_trigger_register_race_guard(&guard_late);
+    int poll1024_ok = 0;
+    int poll1024_timeout = 0;
+    int64_t poll1024_ms = 0;
+    int poll1024_fail = case_trigger_poll_1024(&poll1024_ok, &poll1024_timeout, &poll1024_ms);
+
+    if (bounded_lost == 0 && unbounded_hung == 0 && guard_hung == 0 && poll1024_fail == 0) {
+        printf("event-readiness-probe: PASS trigger-churn cpus=%ld bounded_lost=0 bounded_late=%d unbounded_hung=0 unbounded_late=%d guard_hung=0 guard_late=%d poll1024_ok=%d poll1024_timeout=0 poll1024_ms=%lld\n",
+               cpus, bounded_late, unbounded_late, guard_late, poll1024_ok, (long long)poll1024_ms);
+        return 0;
+    }
+    printf("event-readiness-probe: FAIL trigger-churn cpus=%ld bounded_lost=%d bounded_late=%d unbounded_hung=%d unbounded_late=%d guard_hung=%d guard_late=%d poll1024_ok=%d poll1024_timeout=%d poll1024_ms=%lld\n",
+           cpus, bounded_lost, bounded_late, unbounded_hung, unbounded_late, guard_hung, guard_late, poll1024_ok, poll1024_timeout, (long long)poll1024_ms);
+    return 1;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     signal(SIGPIPE, SIG_IGN);
@@ -1820,6 +2304,9 @@ int main(int argc, char **argv) {
         printf("event-readiness-probe: PASS display-flip skipped (host)\n");
         return 0;
 #endif
+    }
+    if (argc == 2 && strcmp(argv[1], "--trigger-churn") == 0) {
+        return run_trigger_churn_mode();
     }
     CHECK(argc == 1);
 
