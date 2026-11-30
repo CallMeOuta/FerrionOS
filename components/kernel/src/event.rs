@@ -1,5 +1,5 @@
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use hashbrown::{
     hash_map::{DefaultHashBuilder, Entry},
     HashMap,
@@ -25,6 +25,35 @@ use crate::{
 int_like!(EventQueueId, AtomicEventQueueId, usize, AtomicUsize);
 
 const MAX_EVENT_REGISTRATIONS: usize = 65_536;
+const MAX_EVENT: usize = 8;
+const STAMP_FLAGS: [EventFlags; 4] = [
+    EventFlags::EVENT_READ,
+    EventFlags::EVENT_WRITE,
+    EventFlags::EVENT_HUP,
+    EventFlags::EVENT_ERR,
+];
+const TRIGGER_MASK: EventFlags = EventFlags::EVENT_READ
+    .union(EventFlags::EVENT_WRITE)
+    .union(EventFlags::EVENT_HUP)
+    .union(EventFlags::EVENT_ERR);
+const MAX_TRIGGER_PASSES: usize = (MAX_EVENT_REGISTRATIONS * STAMP_FLAGS.len()) / MAX_EVENT + 1;
+
+static NEXT_TRIGGER_SEQ: AtomicU64 = AtomicU64::new(1);
+static TRIGGER_BOUND_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn next_trigger_seq() -> u64 {
+    let seq = NEXT_TRIGGER_SEQ.fetch_add(1, Ordering::SeqCst);
+    assert!(seq >= 1);
+    seq
+}
+
+fn initial_trigger_stamp() -> u64 {
+    let next_seq = NEXT_TRIGGER_SEQ.load(Ordering::SeqCst);
+    assert!(next_seq >= 1);
+    let init_seq = next_seq - 1;
+    assert!(init_seq < next_seq);
+    init_seq
+}
 
 pub struct EventQueueSlot(Option<Arc<AtomicUsize>>);
 
@@ -173,11 +202,11 @@ impl EventQueue {
                 queue: self.id,
                 id: event.id,
             };
-            let reg_entry = RegEntry {
+            let reg_val = RegValue {
                 flags: event.flags,
                 data: event.data,
             };
-            let prev = register(RegKey { scheme, number }, queue_key, reg_entry, token)?;
+            let prev = register(RegKey { scheme, number }, queue_key, reg_val, token)?;
 
             let flags = match sync(RegKey { scheme, number }, token) {
                 Ok(flags) => flags,
@@ -186,7 +215,7 @@ impl EventQueue {
                         restore_registration(
                             &RegKey { scheme, number },
                             &queue_key,
-                            reg_entry,
+                            reg_val,
                             prev,
                             token,
                         );
@@ -267,9 +296,37 @@ pub struct QueueKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RegEntry {
+pub struct RegValue {
     pub flags: EventFlags,
     pub data: usize,
+}
+
+struct RegEntry {
+    flags: EventFlags,
+    data: usize,
+    stamps: [AtomicU64; STAMP_FLAGS.len()],
+}
+
+impl RegEntry {
+    fn new(val: RegValue, init_seq: u64) -> Self {
+        Self {
+            flags: val.flags,
+            data: val.data,
+            stamps: [
+                AtomicU64::new(init_seq),
+                AtomicU64::new(init_seq),
+                AtomicU64::new(init_seq),
+                AtomicU64::new(init_seq),
+            ],
+        }
+    }
+
+    fn value(&self) -> RegValue {
+        RegValue {
+            flags: self.flags,
+            data: self.data,
+        }
+    }
 }
 
 type Registry = HashMap<RegKey, HashMap<QueueKey, RegEntry>>;
@@ -280,14 +337,14 @@ static REGISTRY: RwLock<L2, Registry> =
 pub fn register(
     reg_key: RegKey,
     queue_key: QueueKey,
-    entry_val: RegEntry,
+    entry_val: RegValue,
     token: &mut CleanLockToken,
-) -> Result<Option<RegEntry>> {
+) -> Result<Option<RegValue>> {
     let mut registry = REGISTRY.write(token.token());
 
     if entry_val.flags.is_empty() {
         let prev = if let Some(entry) = registry.get_mut(&reg_key) {
-            let prev = entry.remove(&queue_key);
+            let prev = entry.remove(&queue_key).map(|old| old.value());
             if entry.is_empty() {
                 registry.remove(&reg_key);
             }
@@ -308,7 +365,7 @@ pub fn register(
         Entry::Occupied(mut occ) => {
             let entry = occ.get_mut();
             if let Some(slot) = entry.get_mut(&queue_key) {
-                let prev = *slot;
+                let prev = slot.value();
                 slot.flags = entry_val.flags;
                 slot.data = entry_val.data;
                 Some(prev)
@@ -318,13 +375,16 @@ pub fn register(
                 }
                 crate::percpu::user_charged(|| entry.try_reserve(1))
                     .map_err(|_| Error::new(ENOMEM))?;
-                entry.insert(queue_key, entry_val)
+                let init_seq = initial_trigger_stamp();
+                entry.insert(queue_key, RegEntry::new(entry_val, init_seq));
+                None
             }
         }
         Entry::Vacant(vac) => {
             let mut inner = HashMap::default();
             crate::percpu::user_charged(|| inner.try_reserve(1)).map_err(|_| Error::new(ENOMEM))?;
-            inner.insert(queue_key, entry_val);
+            let init_seq = initial_trigger_stamp();
+            inner.insert(queue_key, RegEntry::new(entry_val, init_seq));
             vac.insert(inner);
             None
         }
@@ -335,8 +395,8 @@ pub fn register(
 pub fn restore_registration(
     reg_key: &RegKey,
     queue_key: &QueueKey,
-    expected: RegEntry,
-    restore: Option<RegEntry>,
+    expected: RegValue,
+    restore: Option<RegValue>,
     token: &mut CleanLockToken,
 ) {
     let mut registry = REGISTRY.write(token.token());
@@ -406,34 +466,66 @@ pub fn unregister_queue(queue: EventQueueId, token: &mut CleanLockToken) {
     registry.retain(|_, queue_list| !queue_list.is_empty());
 }
 
-const MAX_EVENT: usize = 8;
-
 #[must_use]
 fn trigger_inner(
     scheme: SchemeId,
     number: usize,
     flags: EventFlags,
+    seq: u64,
     todo: &mut SmallVec<[EventQueueId; MAX_EVENT]>,
-    offset: &mut usize,
+    hint: &mut usize,
     mut token: LockToken<'_, L1>,
-) -> bool {
+) -> (bool, usize) {
     let mut matching_keys: SmallVec<[(QueueKey, EventFlags, usize); MAX_EVENT]> = SmallVec::new();
     let mut full = false;
+    let mut entry_count = 0;
+    let trigger_flags = flags & TRIGGER_MASK;
 
-    {
+    if !trigger_flags.is_empty() {
         let registry = REGISTRY.read(token.token());
         if let Some(queue_list) = registry.get(&RegKey { scheme, number }) {
-            for (&queue_key, reg_entry) in queue_list.iter().skip(*offset) {
+            let len = queue_list.len();
+            entry_count = len;
+            if len > 0 {
+                let start = if *hint < len { *hint } else { 0 };
                 let always_deliver = EventFlags::EVENT_HUP | EventFlags::EVENT_ERR;
-                let common_flags = flags & (reg_entry.flags | always_deliver);
-                if !common_flags.is_empty() {
+                for (visited, (&queue_key, reg_entry)) in queue_list
+                    .iter()
+                    .skip(start)
+                    .chain(queue_list.iter().take(start))
+                    .enumerate()
+                {
+                    let common_flags = trigger_flags & (reg_entry.flags | always_deliver);
+                    if common_flags.is_empty() {
+                        continue;
+                    }
+                    let pending =
+                        STAMP_FLAGS
+                            .iter()
+                            .zip(reg_entry.stamps.iter())
+                            .any(|(&bit, stamp)| {
+                                common_flags.contains(bit) && stamp.load(Ordering::Acquire) < seq
+                            });
+                    if !pending {
+                        continue;
+                    }
                     if matching_keys.len() == matching_keys.inline_size() {
                         full = true;
+                        *hint = (start + visited) % len;
                         break;
                     }
-                    matching_keys.push((queue_key, common_flags, reg_entry.data));
+                    let mut deliver_flags = EventFlags::empty();
+                    for (&bit, stamp) in STAMP_FLAGS.iter().zip(reg_entry.stamps.iter()) {
+                        if common_flags.contains(bit)
+                            && stamp.fetch_max(seq, Ordering::AcqRel) < seq
+                        {
+                            deliver_flags |= bit;
+                        }
+                    }
+                    if !deliver_flags.is_empty() {
+                        matching_keys.push((queue_key, deliver_flags, reg_entry.data));
+                    }
                 }
-                *offset += 1;
             }
         }
     }
@@ -456,7 +548,35 @@ fn trigger_inner(
         }
     }
 
-    full
+    (full, entry_count)
+}
+
+fn trigger_key(
+    scheme: SchemeId,
+    number: usize,
+    flags: EventFlags,
+    todo: &mut SmallVec<[EventQueueId; MAX_EVENT]>,
+    mut token: LockToken<'_, L1>,
+) {
+    let seq = next_trigger_seq();
+    let mut hint = 0;
+    let mut last_count = 0;
+    let mut full = false;
+    for _ in 0..MAX_TRIGGER_PASSES {
+        let (more, count) =
+            trigger_inner(scheme, number, flags, seq, todo, &mut hint, token.token());
+        last_count = count;
+        full = more;
+        if !full {
+            break;
+        }
+    }
+    if full && !TRIGGER_BOUND_LOGGED.swap(true, Ordering::Relaxed) {
+        warn!(
+            "event::trigger pass bound reached: scheme={:?} number={} seq={} entries={}",
+            scheme, number, seq, last_count
+        );
+    }
 }
 
 pub fn trigger(scheme: SchemeId, number: usize, flags: EventFlags, token: &mut CleanLockToken) {
@@ -472,23 +592,18 @@ pub fn trigger_locked(
     let mut todo = SmallVec::<[EventQueueId; MAX_EVENT]>::new();
     let mut done = SmallVec::<[EventQueueId; MAX_EVENT]>::new();
 
-    // First trigger with the original file
-    let mut offset = 0;
-    while trigger_inner(scheme, number, flags, &mut todo, &mut offset, token.token()) {}
+    trigger_key(scheme, number, flags, &mut todo, token.token());
 
-    // Handle triggers on queues
     while let Some(queue_id) = todo.pop() {
         if let Err(insert_idx) = done.binary_search(&queue_id) {
             done.insert(insert_idx, queue_id);
-            let mut offset = 0;
-            while trigger_inner(
+            trigger_key(
                 GlobalSchemes::Event.scheme_id(),
                 queue_id.into(),
                 EventFlags::EVENT_READ,
                 &mut todo,
-                &mut offset,
                 token.token(),
-            ) {}
+            );
         }
     }
 }
