@@ -99,6 +99,10 @@ mod probe {
             }
             ["sleep", secs] => sleep_secs(secs.parse().unwrap_or(0)),
             ["mmap-exec", path] => mmap_exec(path),
+            ["pty-hold", path_out, hold_secs] => {
+                pty_hold(path_out, hold_secs.parse().unwrap_or(10))
+            }
+            ["pty-check", other_path] => pty_check(other_path),
             [
                 "cap-check",
                 address,
@@ -1620,5 +1624,167 @@ mod probe {
                 1
             }
         }
+    }
+
+    const MAX_PTY_HOLD_SECS: u64 = 30;
+    const PTY_HOLD_POLL_MS: u64 = 100;
+    const MAX_PTY_ECHO_POLLS: usize = 40;
+    const PTY_ECHO_POLL_MS: i32 = 50;
+
+    unsafe extern "C" {
+        fn openpty(
+            amaster: *mut libc::c_int,
+            aslave: *mut libc::c_int,
+            name: *mut libc::c_char,
+            termp: *const libc::termios,
+            winp: *const libc::winsize,
+        ) -> libc::c_int;
+    }
+
+    fn run_pty_holder(path_out: &str, hold_secs: u64) -> i32 {
+        let bounded = hold_secs.clamp(1, MAX_PTY_HOLD_SECS);
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        let mut name_buf = [0 as libc::c_char; 256];
+        let rc = unsafe {
+            openpty(
+                &raw mut master,
+                &raw mut slave,
+                name_buf.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        if rc != 0 || master < 0 || slave < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+            eprintln!("PTY_HOLD OPENPTY_ERR {err}");
+            return 1;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(name_buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let tmp_path = format!("{path_out}.tmp");
+        let write_ok = std::fs::write(&tmp_path, format!("{name}\n"))
+            .and_then(|()| std::fs::rename(&tmp_path, path_out))
+            .is_ok();
+        if !write_ok {
+            unsafe {
+                libc::close(slave);
+                libc::close(master);
+            }
+            return 1;
+        }
+        let stop_path = format!("{path_out}.stop");
+        let max_iters = ((bounded * 1000) / PTY_HOLD_POLL_MS) as usize;
+        for _ in 0..max_iters {
+            if std::path::Path::new(&stop_path).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(PTY_HOLD_POLL_MS));
+        }
+        unsafe {
+            libc::close(slave);
+            libc::close(master);
+        }
+        0
+    }
+
+    fn pty_hold(path_out: &str, hold_secs: u64) -> i32 {
+        if unsafe { libc::setsid() } >= 0 {
+            return run_pty_holder(path_out, hold_secs);
+        }
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return 1;
+        }
+        if pid == 0 {
+            if unsafe { libc::setsid() } < 0 {
+                unsafe { libc::_exit(1) };
+            }
+            let code = run_pty_holder(path_out, hold_secs);
+            unsafe { libc::_exit(code) };
+        }
+        let mut status: libc::c_int = 0;
+        let _ = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        if libc::WIFEXITED(status) {
+            libc::WEXITSTATUS(status)
+        } else {
+            1
+        }
+    }
+
+    fn pty_check(other_path: &str) -> i32 {
+        let Ok(c_other) = std::ffi::CString::new(other_path) else {
+            println!("ROUTE pty-other ERR invalid-path");
+            return 2;
+        };
+        let other_fd = unsafe { libc::open(c_other.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+        let other_refused = if other_fd >= 0 {
+            unsafe { libc::close(other_fd) };
+            println!("ROUTE pty-other REACHED");
+            false
+        } else {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+            println!("ROUTE pty-other REFUSED {err}");
+            err == libc::EACCES
+        };
+
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        let mut name_buf = [0 as libc::c_char; 256];
+        let rc = unsafe {
+            openpty(
+                &raw mut master,
+                &raw mut slave,
+                name_buf.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        if rc != 0 || master < 0 || slave < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+            println!("PTY_OWN FAIL openpty_errno={err}");
+            return 1;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(name_buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let token = b"pty-ok\n";
+        let wrote = unsafe { libc::write(master, token.as_ptr().cast(), token.len()) };
+        let mut got = Vec::new();
+        if wrote == token.len() as isize {
+            let mut pfd = libc::pollfd {
+                fd: slave,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let mut buf = [0u8; 64];
+            for _ in 0..MAX_PTY_ECHO_POLLS {
+                pfd.revents = 0;
+                let prc = unsafe { libc::poll(&raw mut pfd, 1, PTY_ECHO_POLL_MS) };
+                if prc <= 0 {
+                    continue;
+                }
+                let n = unsafe { libc::read(slave, buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n as usize]);
+                if got.windows(token.len()).any(|w| w == token) {
+                    break;
+                }
+            }
+        }
+        unsafe {
+            libc::close(slave);
+            libc::close(master);
+        }
+        let own_ok = got.windows(token.len()).any(|w| w == token);
+        if own_ok {
+            println!("PTY_OWN OK {name}");
+        } else {
+            println!("PTY_OWN FAIL wrote={wrote} got_len={}", got.len());
+        }
+        if other_refused && own_ok { 0 } else { 1 }
     }
 }

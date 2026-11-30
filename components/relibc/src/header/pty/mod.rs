@@ -35,11 +35,21 @@ unsafe fn openpty_inner(name: &mut [u8]) -> Result<(c_int, c_int), ()> {
     }
 
     let ret = unsafe { ptsname_r(master, name.as_mut_ptr().cast(), name.len()) };
-    if ret < 0 {
+    if ret != 0 {
+        platform::ERRNO.set(ret);
         unistd::close(master);
         return Err(());
     }
 
+    #[cfg(target_os = "redox")]
+    let slave = match redox_rt::sys::dup(master as usize, b"subordinate") {
+        Ok(fd) => fd as c_int,
+        Err(err) => {
+            platform::ERRNO.set(err.errno);
+            -1
+        }
+    };
+    #[cfg(not(target_os = "redox"))]
     let slave = unsafe {
         fcntl::open(
             name.as_ptr().cast::<c_char>(),

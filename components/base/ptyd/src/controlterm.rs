@@ -37,6 +37,10 @@ impl Resource for PtyControlTerm {
         self.flags
     }
 
+    fn is_control_term(&self) -> bool {
+        true
+    }
+
     fn path(&mut self, buf: &mut [u8]) -> Result<usize> {
         FpathWriter::with(buf, "pty", |w| {
             write!(w, "ptmx").unwrap();

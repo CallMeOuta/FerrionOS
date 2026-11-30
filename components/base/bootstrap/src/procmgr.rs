@@ -610,6 +610,7 @@ enum Handle {
 
     // A handle that grants the holder the capability to open process scheme resource.
     SchemeRoot,
+    PtyAccessCheck,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -713,6 +714,32 @@ impl<'a> ProcScheme<'a> {
         }
         Ok(())
     }
+    fn pty_subordinate_allowed(
+        &self,
+        req_pid: ProcessId,
+        creator_uid: u32,
+        creator_sid: ProcessId,
+        pty_id: usize,
+    ) -> Result<()> {
+        let req_proc = self
+            .processes
+            .get(&req_pid)
+            .ok_or(Error::new(ESRCH))?
+            .borrow();
+        let req_sid = req_proc.sid;
+        let owns_pty = self
+            .sessions
+            .get(&req_sid)
+            .and_then(|s| s.controlling_term.as_ref())
+            .is_some_and(|term| term.pty_id == Some(pty_id));
+        if owns_pty {
+            return Ok(());
+        }
+        if req_proc.euid == creator_uid && req_sid == creator_sid {
+            return Ok(());
+        }
+        Err(Error::new(EACCES))
+    }
     fn on_sendfd(
         &mut self,
         socket: &Socket,
@@ -815,6 +842,13 @@ impl<'a> ProcScheme<'a> {
                             }
                             caller_proc.euid
                         };
+                        const _: () = assert!(usize::BITS == 64);
+                        // Only 0 and 1 are valid values for `arg` in `ioctl(fd, TIOCSCTTY, arg)`
+                        let should_steal = match raw_meta >> 32 {
+                            0 => false,
+                            1 => true,
+                            _ => return Response::new(Err(Error::new(EINVAL)), req),
+                        };
                         let mut fd_out = usize::MAX;
                         if let Err(e) = req.obtain_fd(
                             socket,
@@ -824,12 +858,6 @@ impl<'a> ProcScheme<'a> {
                             return Response::new(Err(e), req);
                         };
                         let cont_term_fd = FdGuard::new(fd_out);
-                        // Only 0 and 1 are valid values for `arg` in `ioctl(fd, TIOCSCTTY, arg)`
-                        let should_steal = match raw_meta >> 32 {
-                            0 => false,
-                            1 => true,
-                            _ => return Response::new(Err(Error::new(EINVAL)), req),
-                        };
                         let mut stat = syscall::Stat::default();
                         if cont_term_fd.fstat(&mut stat).is_err() {
                             return Response::new(Err(Error::new(ENOTTY)), req);
@@ -1192,6 +1220,41 @@ impl<'a> ProcScheme<'a> {
                         flags: NewFdFlags::empty(),
                     });
                 }
+                if let Some(rest) = path.strip_prefix("pty-open-allows/") {
+                    if caller_euid != 0 {
+                        return Err(Error::new(EACCES));
+                    }
+                    let mut parts = rest.split('/');
+                    let Some(req_pid_str) = parts.next() else {
+                        return Err(Error::new(EINVAL));
+                    };
+                    let Some(uid_str) = parts.next() else {
+                        return Err(Error::new(EINVAL));
+                    };
+                    let Some(sid_str) = parts.next() else {
+                        return Err(Error::new(EINVAL));
+                    };
+                    let Some(pty_str) = parts.next() else {
+                        return Err(Error::new(EINVAL));
+                    };
+                    if parts.next().is_some() {
+                        return Err(Error::new(EINVAL));
+                    }
+                    let req_pid = ProcessId(
+                        req_pid_str
+                            .parse::<usize>()
+                            .map_err(|_| Error::new(EINVAL))?,
+                    );
+                    let creator_uid = uid_str.parse::<u32>().map_err(|_| Error::new(EINVAL))?;
+                    let creator_sid =
+                        ProcessId(sid_str.parse::<usize>().map_err(|_| Error::new(EINVAL))?);
+                    let pty_id = pty_str.parse::<usize>().map_err(|_| Error::new(EINVAL))?;
+                    self.pty_subordinate_allowed(req_pid, creator_uid, creator_sid, pty_id)?;
+                    return Ok(OpenResult::ThisScheme {
+                        number: self.handles.insert(Handle::PtyAccessCheck),
+                        flags: NewFdFlags::empty(),
+                    });
+                }
                 // Only a session leader should be able to create a new handle
                 if caller_sid != pid {
                     return Err(Error::new(EPERM));
@@ -1299,9 +1362,11 @@ impl<'a> ProcScheme<'a> {
                 *dst_buf = (pid.0).to_ne_bytes();
                 Ok(dst_buf.len())
             }
-            Handle::Init | Handle::Thread(_) | Handle::ProcCredsCapability | Handle::SchemeRoot => {
-                Err(Error::new(EBADF))
-            }
+            Handle::Init
+            | Handle::Thread(_)
+            | Handle::ProcCredsCapability
+            | Handle::SchemeRoot
+            | Handle::PtyAccessCheck => Err(Error::new(EBADF)),
         }
     }
     fn on_dup(&mut self, old_id: usize, buf: &[u8]) -> Result<OpenResult> {
@@ -1382,6 +1447,7 @@ impl<'a> ProcScheme<'a> {
             | Handle::Ps(_)
             | Handle::ProcCredsCapability
             | Handle::SchemeRoot
+            | Handle::PtyAccessCheck
             | Handle::ProcObj { .. }
             | Handle::PgrpObj { .. } => Err(Error::new(EBADF)),
         }
@@ -1730,7 +1796,7 @@ impl<'a> ProcScheme<'a> {
                     _ => Response::ready_err(EINVAL, op),
                 }
             }
-            Handle::SchemeRoot => Response::ready_err(EBADF, op),
+            Handle::SchemeRoot | Handle::PtyAccessCheck => Response::ready_err(EBADF, op),
         }
     }
     fn on_getpgid(&mut self, caller_pid: ProcessId, target_pid: ProcessId) -> Result<ProcessId> {

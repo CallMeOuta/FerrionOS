@@ -11907,6 +11907,30 @@ def test_agent_scope(vm, args):
     if status != 0 or "LOCK_ACQUIRED" not in output:
         problems.append(f"flock held past session end leaked (exit {status}, {output.strip()[-120:]})")
 
+    _, pty_out = run(
+        "scpty",
+        "rm -f /tmp/pfr06-pty /tmp/pfr06-pty.tmp /tmp/pfr06-pty.stop && "
+        "ferrion-run-probe pty-hold /tmp/pfr06-pty 15 & "
+        "hpid=$!; "
+        "for i in $(seq 40); do test -s /tmp/pfr06-pty && break; sleep 0.1; done; "
+        "other=$(cat /tmp/pfr06-pty 2>/dev/null); "
+        "echo OTHER_PTY=$other; "
+        "echo ===DIRECT===; ferrion-run-probe pty-check \"$other\"; echo DIRECT_RC=$?; "
+        "echo ===SCOPED===; ferrion-run --pty ferrion-run-probe pty-check \"$other\"; echo SCOPED_RC=$?; "
+        "touch /tmp/pfr06-pty.stop; wait $hpid; rm -f /tmp/pfr06-pty /tmp/pfr06-pty.stop",
+        60,
+    )
+    counted.append("pty-other")
+    if "OTHER_PTY=/scheme/pty/" not in pty_out:
+        problems.append(f"route pty-other: helper did not publish a PTY ({pty_out.strip()[-160:]})")
+    else:
+        direct_part = pty_out.split("===DIRECT===", 1)[1].split("===SCOPED===", 1)[0] if "===DIRECT===" in pty_out and "===SCOPED===" in pty_out else ""
+        scoped_part = pty_out.split("===SCOPED===", 1)[1] if "===SCOPED===" in pty_out else ""
+        if "ROUTE pty-other REFUSED 13" not in direct_part or "PTY_OWN OK /scheme/pty/" not in direct_part:
+            problems.append(f"route pty-other (direct): expected EACCES and working openpty ({direct_part.strip()[-160:]})")
+        if "ROUTE pty-other REFUSED 13" not in scoped_part or "PTY_OWN OK /scheme/pty/" not in scoped_part:
+            problems.append(f"route pty-other (ferrion-run --pty): expected EACCES and working openpty ({scoped_part.strip()[-160:]})")
+
     since = vm.mark()
     vm.type("exit\n")
     ok, err = login(vm, "root", "password", r"root:.*# ", since, timeout=args.timeout)
@@ -11926,6 +11950,25 @@ def test_agent_scope(vm, args):
             rootns = found.group(1).split() if found else []
             if not found or set(rootns) - SCOPE_SCHEMES:
                 problems.append(f"root's session namespace holds {rootns}")
+        _, rpty_out = run(
+            "scptyroot",
+            "rm -f /tmp/pfr06-rpty /tmp/pfr06-rpty.tmp /tmp/pfr06-rpty.stop && "
+            "ferrion-run-probe pty-hold /tmp/pfr06-rpty 15 & "
+            "hpid=$!; "
+            "for i in $(seq 40); do test -s /tmp/pfr06-rpty && break; sleep 0.1; done; "
+            "other=$(cat /tmp/pfr06-rpty 2>/dev/null); "
+            "echo OTHER_PTY=$other; "
+            "ferrion-run-probe pty-check \"$other\"; "
+            "touch /tmp/pfr06-rpty.stop; wait $hpid; rm -f /tmp/pfr06-rpty /tmp/pfr06-rpty.stop",
+            60,
+        )
+        counted.append("pty-other (root)")
+        if (
+            "OTHER_PTY=/scheme/pty/" not in rpty_out
+            or "ROUTE pty-other REFUSED 13" not in rpty_out
+            or "PTY_OWN OK /scheme/pty/" not in rpty_out
+        ):
+            problems.append(f"route pty-other (root): expected EACCES and working openpty ({rpty_out.strip()[-160:]})")
     (vm.out / "agent-scope.txt").write_text("".join(log))
     summary = (f"{len(counted)} routes, {len(counted) - sum(1 for p in problems if p.startswith('route '))} "
                f"refused under ferrion-run; namespace {' '.join(namespace)}")

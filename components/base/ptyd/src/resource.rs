@@ -9,6 +9,9 @@ use crate::pty::Pty;
 pub trait Resource {
     fn pty(&self) -> Weak<RefCell<Pty>>;
     fn flags(&self) -> usize;
+    fn is_control_term(&self) -> bool {
+        false
+    }
 
     fn path(&mut self, buf: &mut [u8]) -> Result<usize>;
     fn read(&mut self, buf: &mut [u8]) -> Result<usize>;

@@ -7,8 +7,8 @@ use libredox::protocol::TtyCall;
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult, Socket};
 use syscall::data::Stat;
-use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, ENOENT, EPIPE};
-use syscall::flag::{EventFlags, MODE_CHR};
+use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, EIO, ENOENT, EPIPE};
+use syscall::flag::{EventFlags, MODE_CHR, O_RDWR};
 use syscall::schemev2::NewFdFlags;
 use syscall::FobtainFdFlags;
 
@@ -53,6 +53,39 @@ impl PtyScheme {
     }
 }
 
+extern "C" {
+    fn getsid(pid: libc::pid_t) -> libc::pid_t;
+}
+
+fn caller_sid(pid: usize) -> Result<usize> {
+    if pid == 0 {
+        return Err(Error::new(EACCES));
+    }
+    let pid_t = libc::pid_t::try_from(pid).map_err(|_| Error::new(EACCES))?;
+    let sid = unsafe { getsid(pid_t) };
+    if sid <= 0 {
+        return Err(Error::new(EACCES));
+    }
+    Ok(sid as usize)
+}
+
+fn pty_open_allowed(
+    caller_pid: usize,
+    creator_uid: u32,
+    creator_sid: usize,
+    pty_id: usize,
+) -> Result<()> {
+    if caller_pid == 0 {
+        return Err(Error::new(EACCES));
+    }
+    let procfd = crate::pgrp::current_procfd();
+    let path = format!("pty-open-allows/{caller_pid}/{creator_uid}/{creator_sid}/{pty_id}");
+    let fd = libredox::call::openat(procfd, &path, libredox::flag::O_CLOEXEC, 0)
+        .map_err(|_| Error::new(EACCES))?;
+    drop(libredox::Fd::new(fd));
+    Ok(())
+}
+
 impl SchemeSync for PtyScheme {
     fn scheme_root(&mut self) -> Result<usize> {
         let id = self.next_id;
@@ -67,7 +100,7 @@ impl SchemeSync for PtyScheme {
         path: &str,
         flags: usize,
         fcntl_flags: u32,
-        _ctx: &CallerCtx,
+        ctx: &CallerCtx,
     ) -> Result<OpenResult> {
         if !matches!(
             self.handles.get(&dirfd).ok_or(Error::new(EBADF))?,
@@ -86,28 +119,42 @@ impl SchemeSync for PtyScheme {
         let id = self.next_id;
 
         if path == "ptmx" {
-            let pty = Rc::new(RefCell::new(Pty::new(id)));
+            let creator_sid = caller_sid(ctx.pid)?;
+            let pty = Rc::new(RefCell::new(Pty::new(id, ctx.uid, creator_sid)));
             self.handles.insert(
                 id,
                 Handle::Resource(Box::new(PtyControlTerm::new(pty, flags))),
             );
         } else {
             let control_term_id = path.parse::<usize>().or(Err(Error::new(EINVAL)))?;
-            let pty = {
+            let pty_rc = {
                 let handle = self
                     .handles
                     .get(&control_term_id)
                     .ok_or(Error::new(ENOENT))?;
 
                 match handle {
-                    Handle::Resource(res) => res.pty(),
-                    Handle::SchemeRoot => return Err(Error::new(ENOENT)),
+                    Handle::Resource(res) if res.is_control_term() => {
+                        res.pty().upgrade().ok_or(Error::new(ENOENT))?
+                    }
+                    _ => return Err(Error::new(ENOENT)),
                 }
             };
+            let (pty_id, locked, creator_uid, creator_sid) = {
+                let pty = pty_rc.borrow();
+                (pty.id, pty.locked, pty.creator_uid, pty.creator_sid)
+            };
+            if locked {
+                return Err(Error::new(EIO));
+            }
+            pty_open_allowed(ctx.pid, creator_uid, creator_sid, pty_id)?;
 
             self.handles.insert(
                 id,
-                Handle::Resource(Box::new(PtySubTerm::new(pty, flags | fcntl_flags as usize))),
+                Handle::Resource(Box::new(PtySubTerm::new(
+                    Rc::downgrade(&pty_rc),
+                    flags | fcntl_flags as usize,
+                ))),
             );
         }
 
@@ -144,6 +191,16 @@ impl SchemeSync for PtyScheme {
                 Box::new(PtSendbreak::new(old_resource.pty(), old_resource.flags()))
             } else if buf == b"flow" {
                 Box::new(PtFlow::new(old_resource.pty(), old_resource.flags()))
+            } else if buf == b"subordinate" {
+                if !old_resource.is_control_term() {
+                    return Err(Error::new(EINVAL));
+                }
+                let pty_weak = old_resource.pty();
+                let pty_rc = pty_weak.upgrade().ok_or(Error::new(EPIPE))?;
+                if pty_rc.borrow().locked {
+                    return Err(Error::new(EIO));
+                }
+                Box::new(PtySubTerm::new(pty_weak, O_RDWR))
             } else {
                 return Err(Error::new(EINVAL));
             }

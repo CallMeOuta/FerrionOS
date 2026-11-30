@@ -13,6 +13,10 @@ extern "C" {
     fn redox_cur_procfd_v0() -> usize;
 }
 
+pub(crate) fn current_procfd() -> usize {
+    unsafe { redox_cur_procfd_v0() }
+}
+
 /// Read side of a pipe
 pub struct PtyPgrp {
     pty: Weak<RefCell<Pty>>,

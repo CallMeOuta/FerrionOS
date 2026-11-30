@@ -8,6 +8,8 @@ use syscall::CallFlags;
 
 pub struct Pty {
     pub id: usize,
+    pub creator_uid: u32,
+    pub creator_sid: usize,
     pub pgrp: usize, // TODO remove when PtyPgrp read and write reimplemented
     pub locked: bool,
     pub stopped: bool,
@@ -26,9 +28,11 @@ pub struct Pty {
 }
 
 impl Pty {
-    pub fn new(id: usize) -> Self {
+    pub fn new(id: usize, creator_uid: u32, creator_sid: usize) -> Self {
         Pty {
             id,
+            creator_uid,
+            creator_sid,
             pgrp: 0,
             locked: true,
             stopped: false,
