@@ -7,7 +7,10 @@ use alloc::{string::String, sync::Arc, vec::Vec};
 use crate::{
     context::{
         self,
-        file::{FileDescription, FileDescriptor, InternalFlags, LockedFileDescription},
+        file::{
+            FileDescription, FileDescriptionSnapshot, FileDescriptor, InternalFlags,
+            LockedFileDescription,
+        },
         memory::{
             handle_notify_files, AddrSpace, GenericFlusher, Grant, PageSpan, TlbShootdownActions,
             UnmapVec,
@@ -45,14 +48,14 @@ pub fn file_op_generic_ext<T>(
     op: impl FnOnce(
         &dyn KernelScheme,
         Arc<LockedFileDescription>,
-        FileDescription,
+        FileDescriptionSnapshot,
         &mut CleanLockToken,
     ) -> Result<T>,
 ) -> Result<T> {
     let (file, desc) = with_current_ctx(token, |context, token| {
         let file = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
         // TODO: potential unnecessary clone
-        let desc = file.description.read(token.token()).clone();
+        let desc = file.description.read(token.token()).snapshot();
         Ok((file, desc))
     })?;
 
@@ -164,7 +167,7 @@ fn duplicate_file(
     }
 
     // TODO: potential unnecessary clone
-    let description = { file.description.read(token.token()).clone() };
+    let description = { file.description.read(token.token()).snapshot() };
     let scheme = description.scheme_ref.upgrade()?;
 
     let new_description = match scheme.kdup(description.number, user_buf, caller_ctx, token)? {

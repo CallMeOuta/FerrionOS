@@ -11,13 +11,16 @@ use crate::{
     syscall::error::Result,
 };
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use syscall::{
     schemev2::NewFdFlags, Error, GlobalSchemes, RwFlags, ENODEV, ENOMEM, O_APPEND, O_NONBLOCK,
 };
 
 static LIVE_FILE_DESCRIPTIONS: AtomicUsize = AtomicUsize::new(0);
 static CREATED_FILE_DESCRIPTIONS: AtomicUsize = AtomicUsize::new(0);
+static DESCRIPTIONS_DROPPED_UNCLOSED: AtomicUsize = AtomicUsize::new(0);
+static DESCRIPTIONS_DROPPED_SCHEME_GONE: AtomicUsize = AtomicUsize::new(0);
+static UNCLOSED_DROP_LOGGED: AtomicBool = AtomicBool::new(false);
 const MAX_CLOSE_FANOUT: usize = crate::context::CONTEXT_MAX_FILES;
 
 pub fn live_file_descriptions() -> usize {
@@ -28,22 +31,39 @@ pub fn created_file_descriptions() -> usize {
     CREATED_FILE_DESCRIPTIONS.load(Ordering::SeqCst)
 }
 
+pub fn descriptions_dropped_unclosed() -> usize {
+    DESCRIPTIONS_DROPPED_UNCLOSED.load(Ordering::Relaxed)
+}
+
+pub fn descriptions_dropped_scheme_gone() -> usize {
+    DESCRIPTIONS_DROPPED_SCHEME_GONE.load(Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseState {
+    Open,
+    Closed,
+    SchemeGone,
+}
+
 #[derive(Debug)]
-struct LiveFileDescGuard;
+struct LiveFileDescGuard {
+    state: CloseState,
+    scheme_id: Option<usize>,
+    number: usize,
+}
 
 impl LiveFileDescGuard {
-    fn new() -> Self {
+    fn new(scheme_id: Option<usize>, number: usize) -> Self {
         let prev_live = LIVE_FILE_DESCRIPTIONS.fetch_add(1, Ordering::SeqCst);
         assert!(prev_live < usize::MAX);
         let prev_created = CREATED_FILE_DESCRIPTIONS.fetch_add(1, Ordering::SeqCst);
         assert!(prev_created < usize::MAX);
-        Self
-    }
-}
-
-impl Clone for LiveFileDescGuard {
-    fn clone(&self) -> Self {
-        Self::new()
+        Self {
+            state: CloseState::Open,
+            scheme_id,
+            number,
+        }
     }
 }
 
@@ -51,6 +71,30 @@ impl Drop for LiveFileDescGuard {
     fn drop(&mut self) {
         let prev = LIVE_FILE_DESCRIPTIONS.fetch_sub(1, Ordering::SeqCst);
         assert!(prev > 0);
+        match self.state {
+            CloseState::Closed => {}
+            CloseState::SchemeGone => {
+                let prev_gone = DESCRIPTIONS_DROPPED_SCHEME_GONE.fetch_add(1, Ordering::Relaxed);
+                assert!(prev_gone < usize::MAX);
+            }
+            CloseState::Open => {
+                let prev_unclosed = DESCRIPTIONS_DROPPED_UNCLOSED.fetch_add(1, Ordering::Relaxed);
+                assert!(prev_unclosed < usize::MAX);
+                if !UNCLOSED_DROP_LOGGED.swap(true, Ordering::Relaxed) {
+                    if let Some(id) = self.scheme_id {
+                        warn!(
+                            "descriptions_dropped_unclosed: scheme_id={} number={}",
+                            id, self.number
+                        );
+                    } else {
+                        warn!(
+                            "descriptions_dropped_unclosed: scheme_id=none number={}",
+                            self.number
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -98,7 +142,7 @@ impl KernelSchemeRef {
 // implicit. The scheme can be pointed to either by aligning-down the pointers or in the
 // `PageInfo`s. Another advantage is that `number` can be typed into e.g. `Arc<T>`, improving code
 // clarity and likely performance as redundant slabs/hashmaps can be eliminated.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct FileDescription {
     /// The current file offset (seek)
     // XXX: This is stored in the kernel because of the nowadays rather stupid design decision of
@@ -118,6 +162,26 @@ pub struct FileDescription {
     pub internal_flags: InternalFlags,
     _live: LiveFileDescGuard,
 }
+#[derive(Clone, Debug)]
+pub struct FileDescriptionSnapshot {
+    pub offset: u64,
+    pub scheme_ref: KernelSchemeRef,
+    pub number: usize,
+    pub flags: u32,
+    pub internal_flags: InternalFlags,
+}
+impl FileDescriptionSnapshot {
+    pub fn rw_flags(&self, rw: RwFlags) -> u32 {
+        let mut ret = self.flags & !(O_NONBLOCK | O_APPEND) as u32;
+        if rw.contains(RwFlags::APPEND) {
+            ret |= O_APPEND as u32;
+        }
+        if rw.contains(RwFlags::NONBLOCK) {
+            ret |= O_NONBLOCK as u32;
+        }
+        ret
+    }
+}
 bitflags! {
     #[derive(Clone, Copy, Debug)]
     pub struct InternalFlags: u32 {
@@ -133,13 +197,14 @@ impl FileDescription {
         flags: u32,
         internal_flags: InternalFlags,
     ) -> Self {
+        let scheme_id = scheme_ref.upgrade().ok().map(|s| s.scheme_id().get());
         Self {
             offset,
             scheme_ref,
             number,
             flags,
             internal_flags,
-            _live: LiveFileDescGuard::new(),
+            _live: LiveFileDescGuard::new(scheme_id, number),
         }
     }
 
@@ -164,15 +229,14 @@ impl FileDescription {
         Ok(unsafe { slot.assume_init() })
     }
 
-    pub fn rw_flags(&self, rw: RwFlags) -> u32 {
-        let mut ret = self.flags & !(O_NONBLOCK | O_APPEND) as u32;
-        if rw.contains(RwFlags::APPEND) {
-            ret |= O_APPEND as u32;
+    pub fn snapshot(&self) -> FileDescriptionSnapshot {
+        FileDescriptionSnapshot {
+            offset: self.offset,
+            scheme_ref: self.scheme_ref.clone(),
+            number: self.number,
+            flags: self.flags,
+            internal_flags: self.internal_flags,
         }
-        if rw.contains(RwFlags::NONBLOCK) {
-            ret |= O_NONBLOCK as u32;
-        }
-        ret
     }
 }
 impl InternalFlags {
@@ -203,9 +267,16 @@ pub struct FileDescriptor {
 impl FileDescription {
     /// Try closing a file, although at this point the description will be destroyed anyway, if
     /// doing so fails.
-    pub fn try_close(self, token: &mut CleanLockToken) -> Result<()> {
-        let scheme = self.scheme_ref.upgrade()?;
+    pub fn try_close(mut self, token: &mut CleanLockToken) -> Result<()> {
+        let scheme = match self.scheme_ref.upgrade() {
+            Ok(scheme) => scheme,
+            Err(err) => {
+                self._live.state = CloseState::SchemeGone;
+                return Err(err);
+            }
+        };
         event::unregister_file(scheme.scheme_id(), self.number, token);
+        self._live.state = CloseState::Closed;
 
         scheme.close(self.number, token)
     }

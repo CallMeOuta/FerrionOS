@@ -19,6 +19,8 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         get_contexts_stats(token);
     let (event_keys, event_subs) = get_event_stat(token);
     let (futex_keys, futex_subs) = get_futex_stat(token);
+    let descriptions_dropped_unclosed = crate::context::file::descriptions_dropped_unclosed();
+    let descriptions_dropped_scheme_gone = crate::context::file::descriptions_dropped_scheme_gone();
     let pipe_subs = crate::scheme::pipe::get_pipe_stat(token);
     let timeout_subs = crate::context::timeout::get_timeout_stat(token);
     let res = format!(
@@ -34,6 +36,8 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         event_subcribers: {event_subs}\n\
         futex_registries: {futex_keys}\n\
         futex_subcribers: {futex_subs}\n\
+        descriptions_dropped_unclosed: {descriptions_dropped_unclosed}\n\
+        descriptions_dropped_scheme_gone: {descriptions_dropped_scheme_gone}\n\
         idling_cpu_count: {idling_cpu}\n\
         pipe_subcribers: {pipe_subs}\n\
         timeout_subscribers: {timeout_subs}\n",
