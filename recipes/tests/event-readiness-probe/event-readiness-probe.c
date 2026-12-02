@@ -16,6 +16,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -44,6 +45,14 @@ enum {
     POLL_ZERO_INF_MIN_WAIT_MS = 150,
     EPOLL_MOD_DATA_ROUNDS = 20,
     EPOLL_MOD_DATA_TOTAL = EPOLL_MOD_DATA_ROUNDS + 4,
+    DUP_BATCH_ROUNDS = 10,
+    DUP_BATCH_TOTAL = DUP_BATCH_ROUNDS * 5,
+    DUP_BATCH_CONNECT_DELAY_MS = 20,
+    DUP_BATCH_EPOLL_ATTEMPTS = 3,
+    DUP_BATCH_DRAIN_LIMIT = 4,
+    DUP_BATCH_POLL_MS = 50,
+    DUP_BATCH_BLOCK_WAIT_MS = 500,
+    DUP_BATCH_WRITE_DELAY_MS = 30,
     CHURN_THREADS = 256,
     CHURN_POLL_MS = 100,
     CHURN_PARK_DELAY_MS = 20,
@@ -2291,6 +2300,188 @@ static int run_trigger_churn_mode(void) {
     return 1;
 }
 
+struct dup_writer_ctx {
+    int fd;
+    int delay_ms;
+    uint8_t byte;
+};
+
+static void *dup_delayed_writer(void *arg) {
+    struct dup_writer_ctx *ctx = (struct dup_writer_ctx *)arg;
+    sleep_ms(ctx->delay_ms);
+    write_byte(ctx->fd, ctx->byte);
+    return NULL;
+}
+
+static int case_same_batch_duplicate_id(void) {
+    int s1 = 0;
+    int s2 = 0;
+    int s3 = 0;
+    int s4 = 0;
+    int s5 = 0;
+
+    char sock_path[96];
+    int path_len = snprintf(sock_path, sizeof sock_path, "/tmp/er-k37-%d.sock", (int)getpid());
+    CHECK(path_len > 0 && (size_t)path_len < sizeof sock_path);
+    (void)unlink(sock_path);
+
+    int lsn = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(lsn >= 0);
+    set_nb_cloexec(lsn);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    CHECK((size_t)path_len < sizeof addr.sun_path);
+    memcpy(addr.sun_path, sock_path, (size_t)path_len + 1);
+    CHECK(bind(lsn, (struct sockaddr *)&addr, sizeof addr) == 0);
+    CHECK(listen(lsn, 8) == 0);
+
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    CHECK(ep >= 0);
+    struct epoll_event reg = {0};
+    reg.events = EPOLLIN;
+    reg.data.u64 = 0x3701ULL;
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, lsn, &reg) == 0);
+
+    for (int r = 0; r < DUP_BATCH_ROUNDS; r++) {
+        int c1 = socket(AF_UNIX, SOCK_STREAM, 0);
+        int c2 = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(c1 >= 0 && c2 >= 0);
+        set_nb_cloexec(c1);
+        set_nb_cloexec(c2);
+        int rc1 = connect(c1, (struct sockaddr *)&addr, sizeof addr);
+        CHECK(rc1 == 0 || errno == EINPROGRESS || errno == EAGAIN);
+        int rc2 = connect(c2, (struct sockaddr *)&addr, sizeof addr);
+        CHECK(rc2 == 0 || errno == EINPROGRESS || errno == EAGAIN);
+        sleep_ms(DUP_BATCH_CONNECT_DELAY_MS);
+
+        int acc[2] = { -1, -1 };
+        int accepted = 0;
+        for (int attempt = 0; attempt < DUP_BATCH_EPOLL_ATTEMPTS && accepted < 2; attempt++) {
+            struct epoll_event evs[8];
+            int n = epoll_wait(ep, evs, 8, EPOLL_WAIT_MS);
+            CHECK(n >= 0);
+            if (n == 0) {
+                break;
+            }
+            for (int i = 0; i < n && accepted < 2; i++) {
+                if ((evs[i].events & EPOLLIN) != 0 && evs[i].data.u64 == 0x3701ULL) {
+                    int a = accept(lsn, NULL, NULL);
+                    if (a >= 0) {
+                        acc[accepted++] = a;
+                    }
+                }
+            }
+        }
+        if (accepted != 2) {
+            s1++;
+        }
+        for (int i = 0; i < accepted; i++) {
+            CHECK(close(acc[i]) == 0);
+        }
+        for (int drain = 0; drain < DUP_BATCH_DRAIN_LIMIT; drain++) {
+            int extra = accept(lsn, NULL, NULL);
+            if (extra < 0) {
+                break;
+            }
+            CHECK(close(extra) == 0);
+        }
+        (void)count_epoll_events(ep, 0);
+        CHECK(close(c1) == 0);
+        CHECK(close(c2) == 0);
+    }
+
+    CHECK(close(ep) == 0);
+    CHECK(close(lsn) == 0);
+    (void)unlink(sock_path);
+
+    for (int r = 0; r < DUP_BATCH_ROUNDS; r++) {
+        int p[2];
+        make_nb_pipe(p);
+        write_byte(p[1], 0x11);
+        struct pollfd pfds[2] = {
+            { .fd = p[0], .events = POLLIN, .revents = 0 },
+            { .fd = p[0], .events = POLLIN, .revents = 0 },
+        };
+        int rc = poll(pfds, 2, DUP_BATCH_POLL_MS);
+        if (rc != 2 || (pfds[0].revents & POLLIN) == 0 || (pfds[1].revents & POLLIN) == 0) {
+            s2++;
+        }
+        CHECK(close(p[0]) == 0 && close(p[1]) == 0);
+    }
+
+    for (int r = 0; r < DUP_BATCH_ROUNDS; r++) {
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        set_nb_cloexec(sv[0]);
+        set_nb_cloexec(sv[1]);
+        write_byte(sv[1], 0x22);
+        struct pollfd pfds[2] = {
+            { .fd = sv[0], .events = POLLIN, .revents = 0 },
+            { .fd = sv[0], .events = POLLOUT, .revents = 0 },
+        };
+        int rc = poll(pfds, 2, DUP_BATCH_POLL_MS);
+        if (rc != 2 || pfds[0].revents != POLLIN || pfds[1].revents != POLLOUT) {
+            s3++;
+        }
+        CHECK(close(sv[0]) == 0 && close(sv[1]) == 0);
+    }
+
+    for (int r = 0; r < DUP_BATCH_ROUNDS; r++) {
+        int p[2];
+        make_nb_pipe(p);
+        struct dup_writer_ctx wctx = {
+            .fd = p[1],
+            .delay_ms = DUP_BATCH_WRITE_DELAY_MS,
+            .byte = 0x33,
+        };
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, dup_delayed_writer, &wctx) == 0);
+        struct pollfd pfds[2] = {
+            { .fd = p[0], .events = POLLIN, .revents = 0 },
+            { .fd = p[0], .events = POLLIN, .revents = 0 },
+        };
+        int rc = poll(pfds, 2, DUP_BATCH_BLOCK_WAIT_MS);
+        CHECK(pthread_join(th, NULL) == 0);
+        if (rc != 2 || (pfds[0].revents & POLLIN) == 0 || (pfds[1].revents & POLLIN) == 0) {
+            s4++;
+        }
+        CHECK(close(p[0]) == 0 && close(p[1]) == 0);
+    }
+
+    for (int r = 0; r < DUP_BATCH_ROUNDS; r++) {
+        int p[2];
+        make_nb_pipe(p);
+        struct dup_writer_ctx wctx = {
+            .fd = p[1],
+            .delay_ms = DUP_BATCH_WRITE_DELAY_MS,
+            .byte = 0x44,
+        };
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, dup_delayed_writer, &wctx) == 0);
+        struct pollfd pfds[2] = {
+            { .fd = p[0], .events = POLLIN, .revents = 0 },
+            { .fd = p[0], .events = 0, .revents = 0 },
+        };
+        int rc = poll(pfds, 2, DUP_BATCH_BLOCK_WAIT_MS);
+        CHECK(pthread_join(th, NULL) == 0);
+        if (rc != 1 || (pfds[0].revents & POLLIN) == 0 || pfds[1].revents != 0) {
+            s5++;
+        }
+        CHECK(close(p[0]) == 0 && close(p[1]) == 0);
+    }
+
+    int failed = s1 + s2 + s3 + s4 + s5;
+    printf("event-readiness-probe: case same-batch-duplicate-id failed=%d/%d (s1=%d/%d s2=%d/%d s3=%d/%d s4=%d/%d s5=%d/%d)\n",
+           failed, DUP_BATCH_TOTAL,
+           s1, DUP_BATCH_ROUNDS,
+           s2, DUP_BATCH_ROUNDS,
+           s3, DUP_BATCH_ROUNDS,
+           s4, DUP_BATCH_ROUNDS,
+           s5, DUP_BATCH_ROUNDS);
+    return failed;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     signal(SIGPIPE, SIG_IGN);
@@ -2329,16 +2520,17 @@ int main(int argc, char **argv) {
     int c12_missed = case_fork_shared_poll_queue(&c12_hung);
     int c13 = case_poll_zero_then_infinite();
     int c14 = case_epoll_mod_updates_data();
+    int c15 = case_same_batch_duplicate_id();
 
     int extra_events = c2 + c5;
     int stale = c1 + c4 + c4s + c4d + c4e + c4t;
 
-    if (extra_events == 0 && stale == 0 && c3 == 0 && c6 == 0 && c7 == 0 && c8 == 0 && c9 == 0 && c10 == 0 && c11 == 0 && c12_missed == 0 && c12_hung == 0 && c13 == 0 && c14 == 0) {
-        printf("event-readiness-probe: PASS extra_events=0 stale=0 c3=0 c6=0 c7=0 c8=0 c9=0 c10=0 c11=0 c12_missed=0 c12_hung=0 c13=0 c14=0 (c1=0 c2=0 c3=0 c4=0 c4s=0 c4d=0 c4e=0 c4t=0 c5=0 c6=0 c7=0 c8=0 c9=0 c10=0 c11=0 c12_missed=0 c12_hung=0 c13=0 c14=0)\n");
+    if (extra_events == 0 && stale == 0 && c3 == 0 && c6 == 0 && c7 == 0 && c8 == 0 && c9 == 0 && c10 == 0 && c11 == 0 && c12_missed == 0 && c12_hung == 0 && c13 == 0 && c14 == 0 && c15 == 0) {
+        printf("event-readiness-probe: PASS extra_events=0 stale=0 c3=0 c6=0 c7=0 c8=0 c9=0 c10=0 c11=0 c12_missed=0 c12_hung=0 c13=0 c14=0 c15=0 (c1=0 c2=0 c3=0 c4=0 c4s=0 c4d=0 c4e=0 c4t=0 c5=0 c6=0 c7=0 c8=0 c9=0 c10=0 c11=0 c12_missed=0 c12_hung=0 c13=0 c14=0 c15=0)\n");
         return 0;
     }
-    printf("event-readiness-probe: FAIL extra_events=%d stale=%d c3=%d c6=%d c7=%d c8=%d c9=%d c10=%d c11=%d c12_missed=%d c12_hung=%d c13=%d c14=%d (c1=%d c2=%d c3=%d c4=%d c4s=%d c4d=%d c4e=%d c4t=%d c5=%d c6=%d c7=%d c8=%d c9=%d c10=%d c11=%d c12_missed=%d c12_hung=%d c13=%d c14=%d)\n",
-           extra_events, stale, c3, c6, c7, c8, c9, c10, c11, c12_missed, c12_hung, c13, c14,
-           c1, c2, c3, c4, c4s, c4d, c4e, c4t, c5, c6, c7, c8, c9, c10, c11, c12_missed, c12_hung, c13, c14);
+    printf("event-readiness-probe: FAIL extra_events=%d stale=%d c3=%d c6=%d c7=%d c8=%d c9=%d c10=%d c11=%d c12_missed=%d c12_hung=%d c13=%d c14=%d c15=%d (c1=%d c2=%d c3=%d c4=%d c4s=%d c4d=%d c4e=%d c4t=%d c5=%d c6=%d c7=%d c8=%d c9=%d c10=%d c11=%d c12_missed=%d c12_hung=%d c13=%d c14=%d c15=%d)\n",
+           extra_events, stale, c3, c6, c7, c8, c9, c10, c11, c12_missed, c12_hung, c13, c14, c15,
+           c1, c2, c3, c4, c4s, c4d, c4e, c4t, c5, c6, c7, c8, c9, c10, c11, c12_missed, c12_hung, c13, c14, c15);
     return 1;
 }
