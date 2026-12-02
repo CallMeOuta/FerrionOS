@@ -1,8 +1,35 @@
+[package]
+description = "Khronos Vulkan tools (vkcube on Wayland)"
+dependencies = [
+    "libvulkan",
+    "libwayland",
+]
+
 [source]
 git = "https://github.com/KhronosGroup/Vulkan-Tools"
-rev = "7e75f4d389799129b79f90d1401f15f511796dbd"
+rev = "1cb3a319969cf0d3e2315b0a87a27447f55b4167"
+shallow_clone = true
+patches = ["ferrion-redox-platform.patch"]
+
 [build]
 template = "cmake"
+dependencies = [
+    "vulkan-headers",
+    "libvulkan",
+    "libwayland",
+    "wayland-protocols",
+]
 cmakeflags = [
-    "-DUPDATE_DEPS=ON"
+    "-DUPDATE_DEPS=OFF",
+    "-DBUILD_CUBE=ON",
+    "-DBUILD_CUBEPP=OFF",
+    "-DBUILD_VULKANINFO=OFF",
+    "-DBUILD_ICD=OFF",
+    "-DBUILD_TESTS=OFF",
+    "-DBUILD_WSI_WAYLAND_SUPPORT=ON",
+    "-DWAYLAND_SCANNER_EXECUTABLE=/usr/bin/wayland-scanner",
+    "-DBUILD_WSI_XCB_SUPPORT=OFF",
+    "-DBUILD_WSI_XLIB_SUPPORT=OFF",
+    "-DBUILD_WSI_DIRECTFB_SUPPORT=OFF",
+    "-DBUILD_WSI_DISPLAY_SUPPORT=OFF",
 ]
