@@ -1,0 +1,257 @@
+diff -ruN a/src/backend/ferrion_syncobj.rs b/src/backend/ferrion_syncobj.rs
+--- a/src/backend/ferrion_syncobj.rs	2026-11-29 19:10:53.987567253 -0800
++++ b/src/backend/ferrion_syncobj.rs	2026-11-29 19:10:54.013346072 -0800
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+-// Added for FerrionOS on 2026-11-26, modified 2026-11-28, to niri's backend interface.
++// Added for FerrionOS on 2026-11-26, modified 2026-11-28, 2026-11-29, to niri's backend interface.
+ use std::cell::RefCell;
+ use std::collections::HashMap;
+ use std::ffi::CString;
+@@ -27,7 +27,9 @@
+     remove_pre_commit_hook, with_states, Blocker, BlockerState, BufferAssignment, Cacheable,
+     CompositorHandler, HookId, SurfaceAttributes,
+ };
++use smithay::backend::renderer::{buffer_type, BufferType};
+ use smithay::wayland::dmabuf::get_dmabuf;
++use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
+ use tracing::{info, warn};
+ 
+ use crate::niri::State;
+@@ -38,6 +40,7 @@
+ pub const MAX_SYNCOBJ_TIMELINES_PER_CLIENT: usize = 64;
+ pub const MAX_BLOCKED_COMMITS_PER_SURFACE: usize = 4;
+ pub const MAX_PENDING_ACQUIRE_WAITERS_PER_CLIENT: usize = 16;
++pub const MAX_TRACKED_SURFACES: usize = 1024;
+ 
+ const _: () = assert!(
+     MAX_TOTAL_CLIENT_DMABUFS + MAX_DMABUF_FBS_PER_HEAD * MAX_OUTPUTS <= DRIVER_MAX_BLOBS_PER_HANDLE
+@@ -275,12 +278,24 @@
+     released: Arc<AtomicBool>,
+ }
+ 
++#[derive(Debug, Default)]
++struct SurfaceBufferStats {
++    client_id: Option<ClientId>,
++    title: String,
++    app_id: String,
++    dmabuf_commits: u64,
++    shm_commits: u64,
++    other_commits: u64,
++}
++
+ pub struct FerrionSyncobjState {
+     render_fd: Option<Arc<OwnedFd>>,
+     global: Option<GlobalId>,
+     next_waiter_id: u64,
+     dmabuf_owners: HashMap<ObjectId, ClientId>,
+     dmabufs_by_client: HashMap<ClientId, usize>,
++    dmabuf_imports_by_client: HashMap<ClientId, u64>,
++    surface_buffer_stats: HashMap<ObjectId, SurfaceBufferStats>,
+     total_client_dmabufs: usize,
+     timeline_owners: HashMap<ObjectId, ClientId>,
+     timelines_by_client: HashMap<ClientId, usize>,
+@@ -306,6 +321,8 @@
+             next_waiter_id: 1,
+             dmabuf_owners: HashMap::new(),
+             dmabufs_by_client: HashMap::new(),
++            dmabuf_imports_by_client: HashMap::new(),
++            surface_buffer_stats: HashMap::new(),
+             total_client_dmabufs: 0,
+             timeline_owners: HashMap::new(),
+             timelines_by_client: HashMap::new(),
+@@ -344,7 +361,14 @@
+             .insert(buffer_id, client_id.clone())
+             .is_none()
+         {
+-            *self.dmabufs_by_client.entry(client_id).or_insert(0) += 1;
++            *self
++                .dmabufs_by_client
++                .entry(client_id.clone())
++                .or_insert(0) += 1;
++            *self
++                .dmabuf_imports_by_client
++                .entry(client_id)
++                .or_insert(0) += 1;
+             self.total_client_dmabufs += 1;
+         }
+         assert!(self.total_client_dmabufs <= MAX_TOTAL_CLIENT_DMABUFS);
+@@ -437,21 +461,53 @@
+ 
+     pub fn on_surface_committed(&mut self, surface: &WlSurface) {
+         let surf_id = surface.id();
+-        let (action, release_point) = with_states(surface, |states| {
+-            let action = {
++        let (action, buf_kind, title, app_id, release_point) = with_states(surface, |states| {
++            let (action, buf_kind) = {
+                 let mut guard = states.cached_state.get::<SurfaceAttributes>();
+                 match guard.current().buffer.as_ref() {
+-                    Some(BufferAssignment::NewBuffer(_)) => BufferAction::Replaced,
+-                    Some(BufferAssignment::Removed) => BufferAction::Removed,
+-                    None => BufferAction::Unchanged,
++                    Some(BufferAssignment::NewBuffer(buf)) => {
++                        (BufferAction::Replaced, Some(buffer_type(buf)))
++                    }
++                    Some(BufferAssignment::Removed) => (BufferAction::Removed, None),
++                    None => (BufferAction::Unchanged, None),
+                 }
+             };
++            let (title, app_id) = states
++                .data_map
++                .get::<XdgToplevelSurfaceData>()
++                .and_then(|data| data.lock().ok())
++                .map(|data| (data.title.clone(), data.app_id.clone()))
++                .unwrap_or((None, None));
+             let mut cached = states.cached_state.get::<SyncobjSurfaceCachedState>();
+             let current = cached.current();
+             let _ = mem::take(&mut current.buffer_action);
+             let release = current.release_point.take();
+-            (action, release)
++            (action, buf_kind, title, app_id, release)
+         });
++        if let Some(kind) = buf_kind {
++            if self.surface_buffer_stats.contains_key(&surf_id)
++                || self.surface_buffer_stats.len() < MAX_TRACKED_SURFACES
++            {
++                let stats = self
++                    .surface_buffer_stats
++                    .entry(surf_id.clone())
++                    .or_default();
++                if stats.client_id.is_none() {
++                    stats.client_id = surface.client().map(|c| c.id());
++                }
++                if let Some(t) = title {
++                    stats.title = t;
++                }
++                if let Some(a) = app_id {
++                    stats.app_id = a;
++                }
++                match kind {
++                    Some(BufferType::Dma) => stats.dmabuf_commits += 1,
++                    Some(BufferType::Shm) => stats.shm_commits += 1,
++                    _ => stats.other_commits += 1,
++                }
++            }
++        }
+         match action {
+             BufferAction::Unchanged => {
+                 if let Some(release) = release_point {
+@@ -488,6 +544,52 @@
+         }
+     }
+ 
++    fn log_surface_buffer_stats(&self, stats: &SurfaceBufferStats) {
++        if stats.dmabuf_commits == 0 && stats.shm_commits == 0 && stats.other_commits == 0 {
++            return;
++        }
++        let client_imports = stats
++            .client_id
++            .as_ref()
++            .and_then(|cid| self.dmabuf_imports_by_client.get(cid))
++            .copied()
++            .unwrap_or(0);
++        info!(
++            "FERRION_SURFACE_BUFFERS title={:?} app_id={:?} dmabuf_commits={} shm_commits={} other_commits={} client_dmabuf_imports={}",
++            stats.title,
++            stats.app_id,
++            stats.dmabuf_commits,
++            stats.shm_commits,
++            stats.other_commits,
++            client_imports,
++        );
++    }
++
++    pub fn on_any_surface_destroyed(&mut self, surface: &WlSurface) {
++        let surf_id = surface.id();
++        if let Some(mut stats) = self.surface_buffer_stats.remove(&surf_id) {
++            with_states(surface, |states| {
++                if let Some(data) = states
++                    .data_map
++                    .get::<XdgToplevelSurfaceData>()
++                    .and_then(|d| d.lock().ok())
++                {
++                    if stats.title.is_empty() {
++                        if let Some(ref t) = data.title {
++                            stats.title = t.clone();
++                        }
++                    }
++                    if stats.app_id.is_empty() {
++                        if let Some(ref a) = data.app_id {
++                            stats.app_id = a.clone();
++                        }
++                    }
++                }
++            });
++            self.log_surface_buffer_stats(&stats);
++        }
++    }
++
+     pub fn on_surface_destroyed(
+         &mut self,
+         event_loop: &LoopHandle<'static, State>,
+@@ -555,6 +657,17 @@
+             self.dmabuf_owners.remove(&buf_id);
+         }
+         self.dmabufs_by_client.remove(client_id);
++        let doomed_stats: Vec<ObjectId> = self
++            .surface_buffer_stats
++            .iter()
++            .filter_map(|(sid, st)| (st.client_id.as_ref() == Some(client_id)).then_some(sid.clone()))
++            .collect();
++        for sid in doomed_stats {
++            if let Some(stats) = self.surface_buffer_stats.remove(&sid) {
++                self.log_surface_buffer_stats(&stats);
++            }
++        }
++        self.dmabuf_imports_by_client.remove(client_id);
+         assert!(self.total_client_dmabufs >= dmabufs_removed);
+         self.total_client_dmabufs -= dmabufs_removed;
+ 
+diff -ruN a/src/handlers/compositor.rs b/src/handlers/compositor.rs
+--- a/src/handlers/compositor.rs	2026-11-29 19:10:53.987567253 -0800
++++ b/src/handlers/compositor.rs	2026-11-29 19:10:54.012415729 -0800
+@@ -1,4 +1,4 @@
+-// Modified for FerrionOS on 2026-11-28; GPL-3.0-or-later (niri).
++// Modified for FerrionOS on 2026-11-28, 2026-11-29; GPL-3.0-or-later (niri).
+ use std::collections::hash_map::Entry;
+ 
+ use niri_ipc::PositionChange;
+@@ -515,6 +515,9 @@
+         if let Some(hook) = self.niri.dmabuf_pre_commit_hook.remove(surface) {
+             remove_pre_commit_hook(surface, &hook);
+         }
++
++        #[cfg(feature = "ferrion")]
++        self.niri.ferrion_syncobj.on_any_surface_destroyed(surface);
+     }
+ }
+ 
+diff -ruN a/src/main.rs b/src/main.rs
+--- a/src/main.rs	2026-11-29 20:16:38.259223606 -0800
++++ b/src/main.rs	2026-11-29 20:16:38.279787341 -0800
+@@ -1,4 +1,4 @@
+-// Modified for FerrionOS on 2026-11-21; GPL-3.0-or-later (niri).
++// Modified for FerrionOS on 2026-11-21, 2026-11-29; GPL-3.0-or-later (niri).
+ #[macro_use]
+ extern crate tracing;
+ 
+@@ -209,6 +209,19 @@
+         info!("IPC listening on: {}", socket_path.to_string_lossy());
+     }
+ 
++    #[cfg(feature = "ferrion")]
++    if state.niri.ferrion_syncobj.is_enabled() {
++        let user_override = env::var_os("MESA_VK_DEVICE_SELECT").is_some()
++            || env::var_os("MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE").is_some()
++            || env::var_os("DRI_PRIME").is_some();
++        if user_override {
++            info!("FERRION_PRESENTER client_device=user");
++        } else {
++            env::set_var("MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE", "1");
++            info!("FERRION_PRESENTER client_device=forced_default");
++        }
++    }
++
+     // Setup xwayland-satellite integration.
+     xwayland::satellite::setup(&mut state);
+     if let Some(satellite) = &state.niri.satellite {

@@ -21,6 +21,7 @@ patches = [
     "F2-idle-notify.patch",
     "0008-ferrion-mode-policy.patch",
     "0009-ferrion-dmabuf-syncobj.patch",
+    "0011-ferrion-surface-buffers.patch",
 ]
 script = """
 mkdir -p ferrion-vendor
