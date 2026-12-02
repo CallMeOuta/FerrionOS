@@ -4667,6 +4667,13 @@ def run_wgpu_window(args, out):
     return check(args, out, VM, root_shell, run_status)
 
 
+def run_wayland_egl_gpu(args, out):
+    """Checks Wayland EGL on ferrion-wm: default llvmpipe stays wl_shm, FERRION_WM_GPU=1 gets Zink on Venus with dmabuf commits, zero shm, non-software EGLDevice, eglGetDisplay(wl) and matching compositor device, and LIBGL_ALWAYS_SOFTWARE/MESA_LOADER_DRIVER_OVERRIDE stay llvmpipe; use --config wm-columns."""
+    from gpu_wayland_egl import run_wayland_egl_gpu as check
+
+    return check(args, out, VM, root_shell, run_status)
+
+
 def test_shm_read_back(vm, args):
     """Reads through a descriptor what a shared mapping wrote, while mapped and after munmap; size must stay."""
     if not root_shell(vm, args.timeout):
@@ -14576,6 +14583,7 @@ OWN_IMAGE["desktop-gpu"] = run_desktop_gpu
 OWN_IMAGE["gpu-dmabuf-client"] = run_gpu_dmabuf_client
 OWN_IMAGE["vkcube"] = run_vkcube
 OWN_IMAGE["wgpu-window"] = run_wgpu_window
+OWN_IMAGE["wayland-egl-gpu"] = run_wayland_egl_gpu
 OWN_IMAGE["mkfs-reuse"] = test_mkfs_reuse
 OWN_IMAGE["boot-gc-generation"] = test_boot_gc_generation
 OWN_IMAGE["x2apic-cpus"] = test_x2apic_cpus

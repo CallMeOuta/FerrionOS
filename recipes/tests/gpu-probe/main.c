@@ -317,6 +317,7 @@ int sdl_recreate(void);
 int vulkan_cpu(void);
 int vulkan_exact(void);
 int gl_exact(void);
+int wayland_egl_window(int frame_count);
 
 int main(int argc, char **argv)
 {
@@ -348,6 +349,10 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "wayland-egl") == 0) {
         return wayland_egl_check();
     }
-    fputs("Usage: gpu-probe egl-dispatch|sdl-lifecycle|sdl-recreate|pbuffer-sw|mesa-cpu|vk-exact|gl-exact|wayland-egl\n", stderr);
+    if ((argc == 2 || argc == 3) && strcmp(argv[1], "wayland-egl-window") == 0) {
+        int frames = argc == 3 ? atoi(argv[2]) : 0;
+        return wayland_egl_window(frames);
+    }
+    fputs("Usage: gpu-probe egl-dispatch|sdl-lifecycle|sdl-recreate|pbuffer-sw|mesa-cpu|vk-exact|gl-exact|wayland-egl|wayland-egl-window [frames]\n", stderr);
     return 2;
 }

@@ -4,11 +4,14 @@ dependencies = ["mesa"]
 
 [build]
 template = "custom"
-dependencies = ["mesa", "libglvnd", "sdl2", "libvulkan", "libwayland"]
+dependencies = ["mesa", "libglvnd", "sdl2", "libvulkan", "libwayland", "wayland-protocols"]
 script = """
 DYNAMIC_INIT
-${CC} ${CFLAGS} -std=c11 -Wall -Wextra "${COOKBOOK_RECIPE}/main.c" "${COOKBOOK_RECIPE}/sdl.c" "${COOKBOOK_RECIPE}/vulkan.c" "${COOKBOOK_RECIPE}/vk_exact.c" "${COOKBOOK_RECIPE}/gl_exact.c" \
-    ${LDFLAGS} $("${PKG_CONFIG}" --cflags --libs egl opengl sdl2 vulkan wayland-client) -o gpu-probe
+XDG_XML="${COOKBOOK_SYSROOT}/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"
+wayland-scanner client-header "${XDG_XML}" xdg-shell-client-protocol.h
+wayland-scanner private-code "${XDG_XML}" xdg-shell-protocol.c
+${CC} ${CFLAGS} -std=c11 -Wall -Wextra -I. "${COOKBOOK_RECIPE}/main.c" "${COOKBOOK_RECIPE}/sdl.c" "${COOKBOOK_RECIPE}/vulkan.c" "${COOKBOOK_RECIPE}/vk_exact.c" "${COOKBOOK_RECIPE}/gl_exact.c" "${COOKBOOK_RECIPE}/wayland_egl_window.c" xdg-shell-protocol.c \
+    ${LDFLAGS} $("${PKG_CONFIG}" --cflags --libs egl opengl sdl2 vulkan wayland-client wayland-egl) -o gpu-probe
 mkdir -p "${COOKBOOK_STAGE}/usr/bin"
 cp gpu-probe "${COOKBOOK_STAGE}/usr/bin/"
 """
