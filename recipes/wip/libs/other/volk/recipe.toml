@@ -1,7 +1,0 @@
-[source]
-tar = "https://www.libvolk.org/releases/volk-3.3.0.tar.gz"
-[build]
-template = "cmake"
-cmakeflags = [
-    "-DENABLE_TESTING=OFF"
-]
