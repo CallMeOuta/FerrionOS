@@ -600,9 +600,14 @@ class VM:
             sys.exit(f"vm-test: {mount_dir.relative_to(ROOT)} exists, so the image is mounted or was left "
                      f"mounted; run `make unmount ARCH={args.arch} CONFIG_NAME={args.config}` when it is free")
         self.out = out
-        qemu, gpu, _, render_node = qemu_settings(args, make)
+        qemu, gpu, vk_driver_files, render_node = qemu_settings(args, make)
         require_3d_host(qemu, gpu, args.arch)
         self.is_3d = gpu in ("venus", "virtio-gl")
+        if gpu == "venus":
+            vk_arg = vk_driver_files.strip()
+            self.vk_driver_mode = "all" if vk_arg == "all" else ("override" if vk_arg else "derived")
+        else:
+            self.vk_driver_mode = None
         self.capture_sources = set()
         self.last_capture_source = None
         self.trace_path = (out / "qemu-trace.log").resolve()
@@ -645,7 +650,9 @@ class VM:
                        f"ARCH={args.arch}", f"CONFIG_NAME={args.config}", *args.make, *make,
                        "QEMU_DISPLAY=egl-headless" if self.is_3d else "QEMU_DISPLAY=none"]
             if self.is_3d:
-                command.append("QEMU_RENDER_NODE=" + (render_node or boot_render_node()))
+                node = render_node or boot_render_node()
+                if node:
+                    command.append("QEMU_RENDER_NODE=" + node)
             self.start = time.monotonic()
             self.log = open(out / "serial.log", "wb")
             self._stack.callback(self.log.close)
@@ -14838,6 +14845,9 @@ def main():
                 else:
                     host = host_versions(qemu)
                     host["vk_driver_files"] = vk_driver_files or None
+                    if gpu == "venus":
+                        vk_arg = vk_driver_files.strip()
+                        host["vk_driver_mode"] = "all" if vk_arg == "all" else ("override" if vk_arg else "derived")
                     host["render_node"] = (render_node or boot_render_node()) if gpu in ("venus", "virtio-gl") else None
                 require_3d_host(qemu, gpu, args.arch)
                 if name in OWN_IMAGE:

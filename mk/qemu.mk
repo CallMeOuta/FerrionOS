@@ -10,7 +10,7 @@ QEMU_DISPLAY?=$(if $(filter venus virtio-gl,$(gpu)),gtk$(comma)gl=on,$(if $(filt
 QEMU_RENDER_NODE?=
 ## Options appended to the virtio display device of gpu=virtio and gpu=multi, such as ,xres=1920,yres=1080.
 QEMU_GPU_OPTS?=
-## Vulkan ICD selection for Venus; defaults to the host's VK_DRIVER_FILES.
+## Vulkan ICD selection for Venus; empty derives the single ICD matching QEMU_RENDER_NODE, a path list overrides it, and "all" exposes every host GPU (GP13).
 QEMU_VK_DRIVER_FILES?=$(VK_DRIVER_FILES)
 netboot?=no
 redoxer?=no
@@ -398,10 +398,12 @@ $(BUILD)/raspi3bp_uboot.rom:
 $(BUILD)/qemu_uboot.rom:
 	wget -O $@ https://gitlab.redox-os.org/Ivan/redox_firmware/-/raw/main/platform/qemu/qemu_arm64/u-boot-qemu-arm64.bin
 
-ifneq ($(strip $(QEMU_VK_DRIVER_FILES)),)
-qemu: export VK_DRIVER_FILES:=$(QEMU_VK_DRIVER_FILES)
+ifeq ($(gpu),venus)
+QEMU_VENUS_WRAPPER=python3 -I scripts/qemu-venus-icd.py --render-node "$(QEMU_RENDER_NODE)" --vk-driver-files "$(QEMU_VK_DRIVER_FILES)" --display "$(QEMU_DISPLAY)" --
+else
+QEMU_VENUS_WRAPPER=
 endif
 
 qemu: qemu-deps
 	FUMOUNT='$(FUMOUNT)' scripts/image-mount.sh unmount-if-mounted "$(MOUNT_DIR)"
-	$(VIRTIOFS_RUN) $(QEMU) $(QEMUFLAGS)
+	$(QEMU_VENUS_WRAPPER) $(VIRTIOFS_RUN) $(QEMU) $(QEMUFLAGS)
