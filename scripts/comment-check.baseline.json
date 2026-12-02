@@ -3738,7 +3738,7 @@
   "recipes/core/ferrion-wm-backend/crate/src/input.rs": 11,
   "recipes/core/ferrion-wm-backend/crate/src/lib.rs": 17,
   "recipes/core/ferrion-wm-backend/crate/src/platform.rs": 27,
-  "recipes/core/ferrion-wm-backend/crate/src/scheduler.rs": 6,
+  "recipes/core/ferrion-wm-backend/crate/src/scheduler.rs": 0,
   "recipes/core/ferrion-wm-backend/crate/src/smithay_input.rs": 2,
   "recipes/core/ferrion-wm-backend/recipe.toml": 2,
   "recipes/core/ferrion-wm-smoke/crate/Cargo.toml": 0,

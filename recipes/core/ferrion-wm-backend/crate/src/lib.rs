@@ -60,7 +60,7 @@ pub struct DmabufFbDesc {
 
 pub use mode_policy::{
     ModeRequest, ModeResolution, OutputMode, RequestedOutput, EQUAL_REFRESH_TOLERANCE_MHZ,
-    MAX_MODES_PER_OUTPUT, MAX_REDUCED_HBLANK,
+    MAX_MODES_PER_OUTPUT, MAX_PERIOD_NS, MAX_REDUCED_HBLANK, MIN_PERIOD_NS,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +80,17 @@ pub struct OutputInfo {
     pub modes: Vec<OutputMode>,
     pub current_mode: usize,
     pub preferred_mode: usize,
+}
+
+impl OutputInfo {
+    pub fn current_mode_info(&self) -> Option<&OutputMode> {
+        self.modes.get(self.current_mode)
+    }
+
+    pub fn refresh_interval(&self) -> Option<std::time::Duration> {
+        self.current_mode_info()
+            .and_then(|mode| mode.refresh_interval())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,7 +267,16 @@ impl Backend {
     pub fn now_us(&self) -> u64 {
         match *self {}
     }
+    pub fn now_ns(&self) -> u64 {
+        match *self {}
+    }
     pub fn refresh_period(&self) -> Option<std::time::Duration> {
+        match *self {}
+    }
+    pub fn refresh_period_for(
+        &self,
+        _output_id: u32,
+    ) -> std::io::Result<Option<std::time::Duration>> {
         match *self {}
     }
     pub fn framebuffer_mut(&mut self) -> &mut [u8] {

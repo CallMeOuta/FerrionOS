@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 use std::cmp::Reverse;
+use std::time::Duration;
 
 pub const MAX_MODES_PER_OUTPUT: usize = 64;
 pub const MAX_REDUCED_HBLANK: u32 = 160;
 pub const EQUAL_REFRESH_TOLERANCE_MHZ: u32 = 500;
+pub const MIN_PERIOD_NS: u64 = 1_000;
+pub const MAX_PERIOD_NS: u64 = 999_999_999;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputMode {
@@ -15,6 +18,28 @@ pub struct OutputMode {
     pub vtotal: u32,
     pub is_preferred: bool,
     pub reduced_blanking: bool,
+}
+
+impl OutputMode {
+    pub fn period_ns(self) -> Option<u64> {
+        let clock_khz = u128::from(self.clock_khz);
+        let htotal = u128::from(self.htotal);
+        let vtotal = u128::from(self.vtotal);
+        if clock_khz == 0 || htotal == 0 || vtotal == 0 {
+            return None;
+        }
+        let num = htotal.checked_mul(vtotal)?.checked_mul(1_000_000)?;
+        let period = (num + clock_khz / 2) / clock_khz;
+        let period_u64 = u64::try_from(period).ok()?;
+        if !(MIN_PERIOD_NS..=MAX_PERIOD_NS).contains(&period_u64) {
+            return None;
+        }
+        Some(period_u64)
+    }
+
+    pub fn refresh_interval(self) -> Option<Duration> {
+        self.period_ns().map(Duration::from_nanos)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

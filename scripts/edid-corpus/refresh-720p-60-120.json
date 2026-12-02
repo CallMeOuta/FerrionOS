@@ -1,0 +1,47 @@
+{
+  "name": "refresh-720p-60-120",
+  "origin": "generated (scripts/edid_fixtures.py)",
+  "description": "1280x720 and 640x480 base DTDs at 60 and 120 Hz",
+  "size_bytes": 128,
+  "sha256": "9d1302722164333d68ff8be12ce4df0a59588f7d2059111a47b5fe1c761c71cf",
+  "oracle_version": "edid-decode 1.32.0",
+  "malformed": null,
+  "preferred_divergence": null,
+  "edid_decode_preferred": {
+    "width": 1280,
+    "height": 720,
+    "refresh_mhz": 60000,
+    "preferred": true,
+    "source_block": "base-dtd"
+  },
+  "modes": [
+    {
+      "width": 1280,
+      "height": 720,
+      "refresh_mhz": 60000,
+      "preferred": true,
+      "source_block": "base-dtd"
+    },
+    {
+      "width": 1280,
+      "height": 720,
+      "refresh_mhz": 120000,
+      "preferred": false,
+      "source_block": "base-dtd"
+    },
+    {
+      "width": 640,
+      "height": 480,
+      "refresh_mhz": 60000,
+      "preferred": false,
+      "source_block": "base-dtd"
+    },
+    {
+      "width": 640,
+      "height": 480,
+      "refresh_mhz": 120000,
+      "preferred": false,
+      "source_block": "base-dtd"
+    }
+  ]
+}

@@ -189,6 +189,10 @@ def make_displayid_block(version: int, tag: int, timings: list[bytes]) -> bytes:
 
 
 def build_generated_fixtures() -> list[dict]:
+    dtd_480p_60 = encode_dtd(2520, 640, 160, 16, 96, 480, 45, 10, 2)
+    dtd_480p_120 = encode_dtd(5040, 640, 160, 16, 96, 480, 45, 10, 2)
+    dtd_720p_60 = encode_dtd(7425, 1280, 370, 110, 40, 720, 30, 5, 5)
+    dtd_720p_120 = encode_dtd(14850, 1280, 370, 110, 40, 720, 30, 5, 5)
     dtd_1080p_60 = encode_dtd(14850, 1920, 280, 88, 44, 1080, 45, 4, 5)
     dtd_1080p_120 = encode_dtd(29700, 1920, 280, 88, 44, 1080, 45, 4, 5)
     dtd_1080p_240 = encode_dtd(59400, 1920, 280, 88, 44, 1080, 45, 4, 5)
@@ -233,6 +237,13 @@ def build_generated_fixtures() -> list[dict]:
     overflow_did_b = with_edid_checksum(overflow_did)
 
     return [
+        {
+            "name": "refresh-720p-60-120",
+            "edid": make_base_block([dtd_720p_60, dtd_720p_120, dtd_480p_60, dtd_480p_120], 0),
+            "description": "1280x720 and 640x480 base DTDs at 60 and 120 Hz",
+            "malformed": None,
+            "preferred_divergence": None,
+        },
         {
             "name": "refresh-1080p-60-120-240",
             "edid": make_base_block([dtd_1080p_60, dtd_1080p_120, dtd_1080p_240], 0),

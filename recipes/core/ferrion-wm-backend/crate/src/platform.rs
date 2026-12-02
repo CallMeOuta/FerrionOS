@@ -311,11 +311,25 @@ impl Backend {
         elapsed_us(self.epoch)
     }
 
+    pub fn now_ns(&self) -> u64 {
+        elapsed_ns(self.epoch)
+    }
+
     pub fn refresh_period(&self) -> Option<Duration> {
         self.display
             .heads
             .first()
-            .and_then(|head| refresh_period_from_mhz(head.info.refresh_mhz))
+            .and_then(|head| head.info.refresh_interval())
+    }
+
+    pub fn refresh_period_for(&self, output_id: u32) -> io::Result<Option<Duration>> {
+        let head = self
+            .display
+            .heads
+            .iter()
+            .find(|head| head.info.id == output_id)
+            .ok_or_else(unknown_output_err)?;
+        Ok(head.info.refresh_interval())
     }
 
     pub fn framebuffer_mut(&mut self) -> &mut [u8] {
@@ -1199,25 +1213,17 @@ fn pick_crtc(
 }
 
 fn mode_refresh_mhz(mode: &drm::control::Mode) -> u32 {
-    let htotal = u64::from(mode.hsync().2);
-    let vtotal = u64::from(mode.vsync().2);
-    let clock_khz = u64::from(mode.clock());
+    let htotal = u128::from(mode.hsync().2);
+    let vtotal = u128::from(mode.vsync().2);
+    let clock_khz = u128::from(mode.clock());
     if clock_khz > 0 && htotal > 0 && vtotal > 0 {
         let denom = htotal.saturating_mul(vtotal);
         let mhz = (clock_khz.saturating_mul(1_000_000) + denom / 2) / denom;
-        if mhz > 0 && mhz <= u64::from(u32::MAX) {
+        if mhz > 0 && mhz <= u128::from(u32::MAX) {
             return mhz as u32;
         }
     }
-    mode.vrefresh().saturating_mul(1000)
-}
-
-fn refresh_period_from_mhz(refresh_mhz: u32) -> Option<Duration> {
-    if refresh_mhz == 0 {
-        return None;
-    }
-    let nanos = (1_000_000_000_000_u64 + u64::from(refresh_mhz) / 2) / u64::from(refresh_mhz);
-    Some(Duration::from_nanos(nanos.max(1)))
+    0
 }
 
 fn assign_layout(heads: &mut [Head]) -> ((u32, u32), Vec<OutputInfo>) {
@@ -1256,7 +1262,6 @@ fn modes_equal(a: &drm::control::Mode, b: &drm::control::Mode) -> bool {
         && a.clock() == b.clock()
         && a.hsync() == b.hsync()
         && a.vsync() == b.vsync()
-        && a.vrefresh() == b.vrefresh()
 }
 
 impl Display {
@@ -2014,6 +2019,10 @@ fn send(
 
 fn elapsed_us(epoch: Instant) -> u64 {
     epoch.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
+}
+
+fn elapsed_ns(epoch: Instant) -> u64 {
+    epoch.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
 fn stop_pipe() -> io::Result<(File, File)> {
