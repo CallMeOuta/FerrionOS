@@ -1,4 +1,4 @@
-"""RU3 check: live Rune CPU window, input, O3 scan, and GPU surface error under ferrion-wm as user."""
+"""RU3 check: live Rune CPU and GPU (lavapipe) windows, input, O3 scan, and clean close under ferrion-wm as user."""
 import base64
 import hashlib
 import io
@@ -13,7 +13,7 @@ WINDOW_MAP_TIMEOUT = 45
 SETTLE_TIMEOUT = 20
 SETTLE_STILL_S = 0.5
 INPUT_TIMEOUT = 20
-GPU_ERROR_TIMEOUT = 30
+CLOSE_TIMEOUT = 20
 FETCH_TIMEOUT = 120
 POLL_STEP_S = 0.25
 MAX_DIFF_SAMPLES = 16
@@ -71,20 +71,15 @@ def run_bash(vm, run_status, script, timeout=45):
     return st, raw.replace("\r\n", "\n")
 
 
-def fetch_guest_bytes(vm, remote_path, tag):
-    since = vm.mark()
-    vm.type(
-        f"echo RUNEWIN-\"\"{tag}-BEGIN; base64 -w 0 {shlex.quote(remote_path)} 2>/dev/null; "
-        f"echo; echo RUNEWIN-\"\"{tag}-END\n"
-    )
-    found = vm.wait_serial(
-        rf"RUNEWIN-{tag}-BEGIN\r?\n([A-Za-z0-9+/=\s]*?)RUNEWIN-{tag}-END",
+def fetch_guest_bytes(vm, run_status, remote_path):
+    st, out = run_status(
+        vm,
+        f"base64 -w 0 {shlex.quote(remote_path)} 2>/dev/null; rc=$?; echo; (exit $rc)",
         FETCH_TIMEOUT,
-        since,
     )
-    if not found:
+    if st != 0:
         return None
-    raw = "".join(found.group(1).split())
+    raw = "".join(out.split())
     if not raw:
         return None
     try:
@@ -175,7 +170,8 @@ def run_rune_window(vm, args, helpers):
         "o3_scan": None,
         "hello": {},
         "input": {},
-        "gpu_probe": {},
+        "gpu_hello": {},
+        "gpu_input": {},
         "problems": problems,
     }
 
@@ -293,6 +289,24 @@ def run_rune_window(vm, args, helpers):
             time.sleep(POLL_STEP_S)
         return None
 
+    def wait_for_window_gone(win_id, timeout):
+        dl = time.monotonic() + timeout
+        while time.monotonic() < dl:
+            if all(win.get("id") != win_id for win in wm_windows()):
+                return True
+            time.sleep(POLL_STEP_S)
+        return False
+
+    def wait_for_proc_gone(pattern, timeout):
+        dl = time.monotonic() + timeout
+        last = []
+        while time.monotonic() < dl:
+            last = context_owners(vm, run_status, pattern)
+            if not last:
+                return True, []
+            time.sleep(POLL_STEP_S)
+        return False, last
+
     o3_out_path = f"{runtime_dir}/o3-scan.txt"
     o3_done_path = f"{runtime_dir}/o3-scan.done"
     run_bash(vm, run_status, f"rm -f {o3_out_path} {o3_done_path}")
@@ -332,6 +346,8 @@ def run_rune_window(vm, args, helpers):
     if user_uid not in hello_euids or f"EUID={user_uid} " not in hello_env_text:
         problems.append(f"rune-hello not running as euid {user_uid}: euids={hello_euids} env={hello_env_text!r}")
 
+    ref_img = None
+    ref_tree = None
     if hello_win is not None:
         hid = hello_win["id"]
         wm_msg(f"action move-window-to-floating --id {hid}")
@@ -370,10 +386,10 @@ def run_rune_window(vm, args, helpers):
             )
             ref_ok, ref_done_text = wait_for_file(ref_done_path, "REF_DONE", 180)
             record["hello"]["ref_done"] = ref_done_text.strip()
-            ru2_png_bytes = fetch_guest_bytes(vm, ru2_png_path, "RU2PNG") if ref_ok else None
-            ru2_tree_bytes = fetch_guest_bytes(vm, ru2_tree_path, "RU2TREE") if ref_ok else None
-            ref_png_bytes = fetch_guest_bytes(vm, ref_png_path, "REFPNG") if ref_ok else None
-            ref_tree_bytes = fetch_guest_bytes(vm, ref_tree_path, "REFTREE") if ref_ok else None
+            ru2_png_bytes = fetch_guest_bytes(vm, run_status, ru2_png_path) if ref_ok else None
+            ru2_tree_bytes = fetch_guest_bytes(vm, run_status, ru2_tree_path) if ref_ok else None
+            ref_png_bytes = fetch_guest_bytes(vm, run_status, ref_png_path) if ref_ok else None
+            ref_tree_bytes = fetch_guest_bytes(vm, run_status, ref_tree_path) if ref_ok else None
 
             if ru2_png_bytes and ru2_tree_bytes:
                 got_p = hashlib.sha256(ru2_png_bytes).hexdigest()
@@ -387,7 +403,6 @@ def run_rune_window(vm, args, helpers):
             else:
                 problems.append("failed to render/fetch in-guest RU2 reference")
 
-            ref_tree = None
             if ref_png_bytes and ref_tree_bytes:
                 (vm.out / "hello-ref.png").write_bytes(ref_png_bytes)
                 (vm.out / "hello-ref.tree.json").write_bytes(ref_tree_bytes)
@@ -456,70 +471,160 @@ def run_rune_window(vm, args, helpers):
                                 problems.append("pointer click changed 0 pixels in hello window")
 
         wm_msg(f"action close-window --id {hid}")
-        time.sleep(0.5)
+        wait_for_window_gone(hid, CLOSE_TIMEOUT)
+        wait_for_proc_gone("rune-hello", CLOSE_TIMEOUT)
 
+    gpu_env = f"{runtime_dir}/gpu-hello-env.txt"
     gpu_out = f"{runtime_dir}/gpu-hello.out"
     gpu_err = f"{runtime_dir}/gpu-hello.err"
     gpu_done = f"{runtime_dir}/gpu-hello.done"
-    run_bash(vm, run_status, f"rm -f {gpu_out} {gpu_err} {gpu_done}")
+    run_bash(vm, run_status, f"rm -f {gpu_env} {gpu_out} {gpu_err} {gpu_done}")
     wm_spawn_sh(
-        f"rune-hello --borderless --theme dark > {gpu_out} 2> {gpu_err}; "
+        f"printf 'EUID=%s WAYLAND_DISPLAY=%s XDG_RUNTIME_DIR=%s\\n' \"$(id -u)\" \"$WAYLAND_DISPLAY\" \"$XDG_RUNTIME_DIR\" > {gpu_env}; "
+        f"RUNE_GPU_LOG=1 rune-hello --borderless --theme dark --log-switch > {gpu_out} 2> {gpu_err}; "
         f"printf 'GPU_EXIT=%s\\n' \"$?\" > {gpu_done}"
     )
-    gpu_finished, gpu_done_text = wait_for_file(gpu_done, "GPU_EXIT=", GPU_ERROR_TIMEOUT)
-    _, gpu_err_text = run_bash(vm, run_status, f"cat {gpu_err} 2>/dev/null")
-    _, gpu_out_text = run_bash(vm, run_status, f"cat {gpu_out} 2>/dev/null")
-    (vm.out / "gpu-hello.err").write_text(gpu_err_text)
-    (vm.out / "gpu-hello.out").write_text(gpu_out_text)
-    gpu_exit_m = re.search(r"GPU_EXIT=(\d+)", gpu_done_text)
-    gpu_exit = int(gpu_exit_m.group(1)) if gpu_exit_m else None
-    record["gpu_probe"] = {
-        "finished": gpu_finished,
-        "exit": gpu_exit,
-        "stderr": gpu_err_text.strip(),
-        "stdout": gpu_out_text.strip(),
-    }
-    if not gpu_finished:
-        gpu_win = wait_for_window("Hello", 3)
-        if gpu_win is not None:
-            record["gpu_probe"]["mapped_window"] = gpu_win
-            wm_msg(f"action close-window --id {gpu_win['id']}")
-        problems.append(f"GPU rune-hello did not exit with defined error within {GPU_ERROR_TIMEOUT}s")
-    else:
-        if gpu_exit != 1:
-            problems.append(f"GPU rune-hello exited {gpu_exit}, expected 1")
-        if "panicked at" in gpu_err_text:
-            problems.append(f"GPU rune-hello panicked: {gpu_err_text.strip()!r}")
-        if not gpu_err_text.strip():
-            problems.append("GPU rune-hello exited nonzero with empty stderr")
 
-    gpu_dbg_out = f"{runtime_dir}/gpu-hello-debug.out"
-    gpu_dbg_err = f"{runtime_dir}/gpu-hello-debug.err"
-    gpu_dbg_done = f"{runtime_dir}/gpu-hello-debug.done"
-    run_bash(vm, run_status, f"rm -f {gpu_dbg_out} {gpu_dbg_err} {gpu_dbg_done}")
-    wm_spawn_sh(
-        f"WAYLAND_DEBUG=client rune-hello --borderless --theme dark > {gpu_dbg_out} 2> {gpu_dbg_err}; "
-        f"printf 'GPU_DBG_EXIT=%s\\n' \"$?\" > {gpu_dbg_done}"
-    )
-    gpu_dbg_finished, gpu_dbg_done_text = wait_for_file(gpu_dbg_done, "GPU_DBG_EXIT=", GPU_ERROR_TIMEOUT)
-    gpu_dbg_bytes = fetch_guest_bytes(vm, gpu_dbg_err, "GPUDBG") if gpu_dbg_finished else None
-    if gpu_dbg_bytes is not None:
-        gpu_dbg_err_text = gpu_dbg_bytes.decode("utf-8", errors="replace")
-    else:
-        _, gpu_dbg_err_text = run_bash(vm, run_status, f"cat {gpu_dbg_err} 2>/dev/null")
-    (vm.out / "gpu-hello-debug.err").write_text(gpu_dbg_err_text)
-    gpu_dbg_m = re.search(r"GPU_DBG_EXIT=(\d+)", gpu_dbg_done_text)
-    gpu_dbg_exit = int(gpu_dbg_m.group(1)) if gpu_dbg_m else None
-    record["gpu_probe"]["wayland_debug_exit"] = gpu_dbg_exit
-    if not gpu_dbg_finished or gpu_dbg_exit != 1:
-        problems.append(f"WAYLAND_DEBUG GPU rune-hello exited {gpu_dbg_exit}, expected 1")
+    gpu_ready, gpu_out_text = wait_for_file(gpu_out, "HELLO_READY", WINDOW_MAP_TIMEOUT)
+    gpu_win = wait_for_window("Hello", WINDOW_MAP_TIMEOUT)
+    _, gpu_env_text = run_bash(vm, run_status, f"cat {gpu_env} 2>/dev/null")
+    _, gpu_err_text = run_bash(vm, run_status, f"cat {gpu_err} 2>/dev/null")
+    (vm.out / "gpu-hello.out").write_text(gpu_out_text)
+    (vm.out / "gpu-hello.err").write_text(gpu_err_text)
+    gpu_euids = context_owners(vm, run_status, "rune-hello")
+    record["gpu_hello"]["ready"] = gpu_ready
+    record["gpu_hello"]["env"] = gpu_env_text.strip()
+    record["gpu_hello"]["euids"] = gpu_euids
+    record["gpu_hello"]["stderr"] = gpu_err_text.strip()
+    if not gpu_ready:
+        problems.append(f"GPU rune-hello did not print HELLO_READY within {WINDOW_MAP_TIMEOUT}s")
+    if gpu_win is None:
+        problems.append(f"GPU rune-hello window did not map within {WINDOW_MAP_TIMEOUT}s")
+    elif not gpu_win.get("is_focused"):
+        problems.append(f"GPU rune-hello window mapped unfocused: {gpu_win!r}")
+    if user_uid not in gpu_euids or f"EUID={user_uid} " not in gpu_env_text:
+        problems.append(f"GPU rune-hello not running as euid {user_uid}: euids={gpu_euids} env={gpu_env_text!r}")
+    if "falling back to CPU presenter" in gpu_err_text:
+        problems.append(f"GPU rune-hello fell back to CPU presenter: {gpu_err_text.strip()!r}")
+    if "wgpu Vulkan" not in gpu_err_text or "llvmpipe" not in gpu_err_text:
+        problems.append(f"GPU rune-hello stderr did not report wgpu Vulkan on llvmpipe: {gpu_err_text.strip()!r}")
+
+    if gpu_win is not None:
+        gid = gpu_win["id"]
+        wm_msg(f"action move-window-to-floating --id {gid}")
+        wm_msg(f"action set-window-width --id {gid} {HELLO_W}")
+        wm_msg(f"action set-window-height --id {gid} {HELLO_H}")
+        wm_msg(f"action move-floating-window --id {gid} --x {HELLO_X} --y {HELLO_Y}")
+        wm_msg(f"action focus-window --id {gid}")
+        qmp_move_px(qmp, IDLE_POINTER_PX[0], IDLE_POINTER_PX[1], screen_w, screen_h)
+        time.sleep(0.5)
+
+        gpu_win_after = wait_for_window("Hello", 10) or gpu_win
+        record["gpu_hello"]["window"] = gpu_win_after
+        if not gpu_win_after.get("is_focused"):
+            problems.append(f"GPU rune-hello window lost focus after placement: {gpu_win_after!r}")
+        gx, gy, gw, gh = window_content_rect(gpu_win_after, screen_w, screen_h)
+        record["gpu_hello"]["content_rect"] = [gx, gy, gw, gh]
+
+        gpu_live_frame = capture_settled(vm, timeout=SETTLE_TIMEOUT, still=SETTLE_STILL_S)
+        if gpu_live_frame is None:
+            problems.append(f"GPU rune-hello frame did not settle within {SETTLE_TIMEOUT}s")
+        else:
+            gpu_live_frame.save_png(vm.out / "gpu-hello-live.png")
+            gpu_crop_rgb = crop_frame_rgb(gpu_live_frame, gx, gy, gw, gh)
+            save_rgb_png(vm.out / "gpu-hello-crop.png", gw, gh, gpu_crop_rgb)
+
+            if ref_img is None:
+                problems.append("headless scale-1 hello reference unavailable for GPU comparison")
+            elif (ref_img.width, ref_img.height) != (gw, gh):
+                problems.append(f"ref PNG size {ref_img.width}x{ref_img.height} != GPU window {gw}x{gh}")
+            else:
+                gpu_px_cmp = compare_rgb_exact(gw, gh, gpu_crop_rgb, ref_img.tobytes())
+                record["gpu_hello"]["pixel_compare"] = gpu_px_cmp
+                if gpu_px_cmp["differing_pixels"] != 0:
+                    problems.append(
+                        f"GPU hello live vs ref diff {gpu_px_cmp['differing_pixels']}/{gpu_px_cmp['total_pixels']} "
+                        f"(max_ch={gpu_px_cmp['max_channel_diff']})"
+                    )
+
+            wm_msg(f"action focus-window --id {gid}")
+            time.sleep(0.2)
+            vm.command("sendkey tab")
+            time.sleep(0.2)
+            vm.command("sendkey spc")
+            gpu_key_ok, _ = wait_for_file(gpu_out, "HELLO_SWITCH state=on", INPUT_TIMEOUT)
+            record["gpu_input"]["key_toggle_logged"] = gpu_key_ok
+            if not gpu_key_ok:
+                problems.append(f"GPU Tab+Space did not log HELLO_SWITCH state=on within {INPUT_TIMEOUT}s")
+            else:
+                qmp_move_px(qmp, IDLE_POINTER_PX[0], IDLE_POINTER_PX[1], screen_w, screen_h)
+                gpu_on_frame = capture_settled(vm, timeout=SETTLE_TIMEOUT, still=SETTLE_STILL_S)
+                if gpu_on_frame is None:
+                    problems.append("GPU hello on-state frame did not settle")
+                else:
+                    gpu_on_frame.save_png(vm.out / "gpu-hello-on.png")
+                    gpu_on_crop = crop_frame_rgb(gpu_on_frame, gx, gy, gw, gh)
+                    gpu_on_diff = compare_rgb_exact(gw, gh, gpu_on_crop, gpu_crop_rgb)
+                    record["gpu_input"]["key_changed_pixels"] = gpu_on_diff["differing_pixels"]
+                    if gpu_on_diff["differing_pixels"] == 0:
+                        problems.append("GPU Tab+Space changed 0 pixels in hello window")
+
+                gpu_switch_x, gpu_switch_y = gx + gw // 2, gy + int(gh * 0.58)
+                if ref_tree is not None:
+                    for el in ref_tree.get("elements", []):
+                        if el.get("key") == "switch" and isinstance(el.get("rect"), list) and len(el["rect"]) == 4:
+                            rx, ry, rw, rh = el["rect"]
+                            gpu_switch_x = gx + int(round(rx + rw / 2.0))
+                            gpu_switch_y = gy + int(round(ry + rh / 2.0))
+                            break
+                record["gpu_input"]["switch_click_px"] = [gpu_switch_x, gpu_switch_y]
+                qmp_click_px(qmp, gpu_switch_x, gpu_switch_y, screen_w, screen_h)
+                gpu_click_ok, gpu_out_after_click = wait_for_file(gpu_out, "HELLO_SWITCH state=off", INPUT_TIMEOUT)
+                (vm.out / "gpu-hello.out").write_text(gpu_out_after_click)
+                record["gpu_input"]["click_toggle_logged"] = gpu_click_ok
+                if not gpu_click_ok:
+                    problems.append(f"GPU pointer click at ({gpu_switch_x},{gpu_switch_y}) did not log HELLO_SWITCH state=off within {INPUT_TIMEOUT}s")
+                else:
+                    qmp_move_px(qmp, IDLE_POINTER_PX[0], IDLE_POINTER_PX[1], screen_w, screen_h)
+                    gpu_off_frame = capture_settled(vm, timeout=SETTLE_TIMEOUT, still=SETTLE_STILL_S)
+                    if gpu_off_frame is not None:
+                        gpu_off_frame.save_png(vm.out / "gpu-hello-off.png")
+                        gpu_off_crop = crop_frame_rgb(gpu_off_frame, gx, gy, gw, gh)
+                        if gpu_on_frame is not None:
+                            gpu_back_diff = compare_rgb_exact(gw, gh, gpu_off_crop, gpu_on_crop)
+                            record["gpu_input"]["click_changed_pixels"] = gpu_back_diff["differing_pixels"]
+                            if gpu_back_diff["differing_pixels"] == 0:
+                                problems.append("GPU pointer click changed 0 pixels in hello window")
+
+        wm_msg(f"action close-window --id {gid}")
+        gpu_closed, gpu_done_text = wait_for_file(gpu_done, "GPU_EXIT=", CLOSE_TIMEOUT)
+        gpu_win_gone = wait_for_window_gone(gid, CLOSE_TIMEOUT)
+        gpu_proc_gone, gpu_euids_after = wait_for_proc_gone("rune-hello", CLOSE_TIMEOUT)
+        _, gpu_err_final = run_bash(vm, run_status, f"cat {gpu_err} 2>/dev/null")
+        (vm.out / "gpu-hello.err").write_text(gpu_err_final)
+        gpu_exit_m = re.search(r"GPU_EXIT=(\d+)", gpu_done_text)
+        gpu_exit = int(gpu_exit_m.group(1)) if gpu_exit_m else None
+        record["gpu_hello"]["closed"] = gpu_closed
+        record["gpu_hello"]["exit"] = gpu_exit
+        record["gpu_hello"]["window_gone"] = gpu_win_gone
+        record["gpu_hello"]["proc_gone"] = gpu_proc_gone
+        record["gpu_hello"]["euids_after_close"] = gpu_euids_after
+        record["gpu_hello"]["stderr"] = gpu_err_final.strip()
+        if not gpu_closed or gpu_exit != 0:
+            problems.append(f"GPU rune-hello did not exit cleanly on close (closed={gpu_closed} exit={gpu_exit})")
+        if not gpu_win_gone or not gpu_proc_gone:
+            problems.append(f"GPU rune-hello lingered after close (window_gone={gpu_win_gone} euids={gpu_euids_after})")
+        if "panicked at" in gpu_err_final:
+            problems.append(f"GPU rune-hello panicked: {gpu_err_final.strip()!r}")
 
     save_record()
     if problems:
         return False, "; ".join(problems) + f"; see {vm.out / 'rune-window.json'}"
     px = record["hello"].get("pixel_compare", {})
+    gpx = record["gpu_hello"].get("pixel_compare", {})
     return (
         True,
         f"euid={user_uid} o3=0-restricted hello_diff={px.get('differing_pixels')}/{px.get('total_pixels')} "
-        f"key+click=ok gpu_exit={record['gpu_probe'].get('exit')}; see {vm.out / 'rune-window.json'}",
+        f"gpu_diff={gpx.get('differing_pixels')}/{gpx.get('total_pixels')} "
+        f"key+click=ok gpu_exit={record['gpu_hello'].get('exit')}; see {vm.out / 'rune-window.json'}",
     )

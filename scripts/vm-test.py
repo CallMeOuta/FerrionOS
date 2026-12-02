@@ -14320,7 +14320,7 @@ OWN_IMAGE["session-login"] = run_session_login_check
 
 
 def run_rune_window_check(args, out):
-    """RU3 check: live Rune CPU window under user-owned ferrion-wm (O3 scan, exact settled 0-px ref check, key+click switch toggle, and GPU surface error with WAYLAND_DEBUG teardown; use --config wm-session-rune)."""
+    """RU3 check: live Rune CPU and GPU (lavapipe) windows under user-owned ferrion-wm (O3 scan, exact settled 0-px ref check, key+click switch toggle on both, and clean close; use --config wm-session-rune)."""
     import rune_window
     with tempfile.TemporaryDirectory(prefix="ferrion-rune-qmp-") as directory:
         path = Path(directory) / "qmp.sock"
