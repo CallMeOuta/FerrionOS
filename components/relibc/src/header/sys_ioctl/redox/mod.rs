@@ -1,12 +1,12 @@
 use core::{mem, ptr, slice};
-use redox_protocols::protocol::{ProcCall, TtyCall};
+use redox_protocols::protocol::TtyCall;
 use syscall::{self, flag::CallFlags};
 
 use crate::{
     error::{Errno, Result},
     header::{
         bits_winsize::winsize,
-        errno::{EINVAL, ENOTTY, EPERM},
+        errno::{EINVAL, ENOTTY},
         fcntl,
         sys_ioctl::constants::{
             FIONBIO, SIOCATMARK, TCFLSH, TCGETS, TCSBRK, TCSETS, TCSETSF, TCSETSW, TCXONC,
@@ -24,6 +24,8 @@ use crate::{
 // TODO: Find a better way to represent whether each call is read or write
 const REQ_READ: u64 = 0;
 const REQ_WRITE: u64 = 1;
+const REQ_ATTACH_CTTY: u64 = 2;
+const REQ_ATTACH_CTTY_STEAL: u64 = 3;
 
 mod drm;
 mod sync;
@@ -139,49 +141,24 @@ pub unsafe fn ioctl_inner(fd: c_int, request: c_ulong, out: *mut c_void) -> Resu
             sys_call_write(fd, TtyCall::Flow, &arg)?;
         }
         TIOCSCTTY => {
-            let should_steal = match out as usize {
-                0 => 0,
-                1 => 1,
+            let req_code = match out as usize {
+                0 => REQ_ATTACH_CTTY,
+                1 => REQ_ATTACH_CTTY_STEAL,
                 _ => return Err(Errno(EINVAL)),
             };
-            let pid = unistd::getpid();
-            let sid = unistd::getsid(0);
-            if pid != sid {
-                return Err(Errno(EPERM));
-            }
             if unistd::isatty(fd) == 0 {
                 return Err(Errno(ENOTTY));
             }
-            let procfd_usize = redox_rt::current_proc_fd().as_raw_fd();
-            let target_group = usize::try_from(pid).expect("positive and within bounds");
-            match redox_rt::sys::openat(procfd_usize, format!("pgrp/{target_group}"), 0, 0) {
-                Err(e) if Errno(ENOTTY) == e.into() => {
-                    let proc_obj = redox_rt::sys::dup(procfd_usize, b"proc-obj")?;
-                    let ctrl_res = redox_rt::sys::sys_call_wo(
-                        proc_obj,
-                        &(fd as usize).to_ne_bytes(),
-                        CallFlags::FD | CallFlags::FD_CLONE,
-                        &[(ProcCall::ControlTerm as u64) | (should_steal << 32)],
-                    );
-                    let _ = redox_rt::sys::close(proc_obj);
-                    ctrl_res?;
-                    let pgrp_obj = redox_rt::sys::dup(procfd_usize, b"pgrp-obj")?;
-                    let pgrp_res = redox_rt::sys::sys_call_wo(
-                        fd as usize,
-                        &pgrp_obj.to_ne_bytes(),
-                        CallFlags::FD | CallFlags::FD_CLONE,
-                        &[],
-                    );
-                    let _ = redox_rt::sys::close(pgrp_obj);
-                    pgrp_res?;
-                    sys_call_write(fd, TtyCall::Pgrp, &pid)?;
-                }
-                Ok(pgrpobj_handle) => {
-                    let _ = unistd::close(pgrpobj_handle as c_int);
-                    return Err(Errno(EPERM));
-                }
-                Err(e) => return Err(Errno::from(e)),
-            }
+            redox_rt::sys::sys_call_wo(
+                fd as usize,
+                &[],
+                CallFlags::empty(),
+                &[TtyCall::Pgrp as u64, req_code],
+            )
+            .map_err(|err| match err.errno {
+                syscall::ENOSYS | syscall::EOPNOTSUPP => Errno(ENOTTY),
+                _ => Errno::from(err),
+            })?;
         }
         // tcgetpgrp() and tcgetsid()
         TIOCGPGRP | TIOCGSID => {

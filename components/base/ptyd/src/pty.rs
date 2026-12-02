@@ -21,6 +21,7 @@ pub struct Pty {
     pub timeout_count: u64,
     pub timeout_character: Option<u64>,
     pub pgrp_handle: Option<libredox::Fd>,
+    pub ctty_sid: Option<usize>,
     /// Open subterminal handles.
     pub subterms: usize,
     /// Whether a subterminal was ever opened, so a new PTY is not hung up.
@@ -44,6 +45,7 @@ impl Pty {
             timeout_count: 0,
             timeout_character: None,
             pgrp_handle: None,
+            ctty_sid: None,
             subterms: 0,
             subterm_opened: false,
         }

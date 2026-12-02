@@ -37,6 +37,8 @@ pub struct Service {
     pub hardware: bool,
     #[serde(default)]
     pub ready_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub pty_authority: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -64,7 +66,11 @@ impl Service {
         Ok(())
     }
 
-    pub fn spawn(&self, base_envs: &BTreeMap<String, OsString>) {
+    pub fn spawn(
+        &self,
+        base_envs: &BTreeMap<String, OsString>,
+        pty_authority_fd: &mut Option<RawFd>,
+    ) {
         let mut command = Command::new(&self.cmd);
         command.args(self.args.iter().map(|arg| subst_env(arg)));
         command.env_clear();
@@ -81,6 +87,16 @@ impl Service {
         let (mut read_pipe, write_pipe) = io::pipe().unwrap();
         unsafe { pass_fd(&mut command, "INIT_NOTIFY", write_pipe.as_raw_fd()) };
 
+        let handed_pty_authority = if self.pty_authority {
+            let taken = pty_authority_fd.take();
+            if let Some(fd) = taken {
+                unsafe { pass_fd(&mut command, "PTY_AUTHORITY_FD", fd) };
+            }
+            taken
+        } else {
+            None
+        };
+
         if let Some(priority) = self.priority {
             unsafe {
                 command.pre_exec(move || {
@@ -96,11 +112,17 @@ impl Service {
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(err) => {
+                if let Some(fd) = handed_pty_authority {
+                    unsafe { libc::close(fd) };
+                }
                 eprintln!("init: failed to execute {:?}: {}", command, err);
                 return;
             }
         };
         drop(write_pipe);
+        if let Some(fd) = handed_pty_authority {
+            unsafe { libc::close(fd) };
+        }
 
         match &self.type_ {
             ServiceType::Notify => match self.ready_timeout_ms {

@@ -7,7 +7,7 @@ use libredox::protocol::TtyCall;
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult, Socket};
 use syscall::data::Stat;
-use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, EIO, ENOENT, EPIPE};
+use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, EIO, ENOENT, ENOTTY, EPIPE};
 use syscall::flag::{EventFlags, MODE_CHR, O_RDWR};
 use syscall::schemev2::NewFdFlags;
 use syscall::FobtainFdFlags;
@@ -78,9 +78,9 @@ fn pty_open_allowed(
     if caller_pid == 0 {
         return Err(Error::new(EACCES));
     }
-    let procfd = crate::pgrp::current_procfd();
+    let auth_fd = crate::pty_authority_fd();
     let path = format!("pty-open-allows/{caller_pid}/{creator_uid}/{creator_sid}/{pty_id}");
-    let fd = libredox::call::openat(procfd, &path, libredox::flag::O_CLOEXEC, 0)
+    let fd = libredox::call::openat(auth_fd, &path, libredox::flag::O_CLOEXEC, 0)
         .map_err(|_| Error::new(EACCES))?;
     drop(libredox::Fd::new(fd));
     Ok(())
@@ -353,10 +353,29 @@ impl SchemeSync for PtyScheme {
                 }
             }
             TtyCall::Pgrp => {
-                let mut pgrp = PtyPgrp::new(old_resource.pty(), old_resource.flags());
+                const REQ_ATTACH_CTTY: u64 = 2;
+                const REQ_ATTACH_CTTY_STEAL: u64 = 3;
                 match request {
-                    REQ_READ => pgrp.read(payload),
-                    REQ_WRITE => pgrp.write_for_caller(payload, ctx.pid),
+                    REQ_READ => {
+                        let mut pgrp = PtyPgrp::new(old_resource.pty(), old_resource.flags());
+                        pgrp.read(payload)
+                    }
+                    REQ_WRITE => {
+                        let mut pgrp = PtyPgrp::new(old_resource.pty(), old_resource.flags());
+                        pgrp.write_for_caller(payload, ctx.pid)
+                    }
+                    REQ_ATTACH_CTTY | REQ_ATTACH_CTTY_STEAL => {
+                        if !old_resource.is_sub_term() {
+                            return Err(Error::new(ENOTTY));
+                        }
+                        let pty_lock = old_resource.pty().upgrade().ok_or(Error::new(EPIPE))?;
+                        PtyPgrp::attach_ctty_for_caller(
+                            &pty_lock,
+                            ctx.pid,
+                            request == REQ_ATTACH_CTTY_STEAL,
+                        )?;
+                        Ok(0)
+                    }
                     _ => Err(Error::new(EINVAL)),
                 }
             }

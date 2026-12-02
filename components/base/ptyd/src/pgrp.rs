@@ -9,14 +9,6 @@ use syscall::flag::{EventFlags, F_GETFL, F_SETFL, O_ACCMODE};
 use crate::pty::Pty;
 use crate::resource::Resource;
 
-extern "C" {
-    fn redox_cur_procfd_v0() -> usize;
-}
-
-pub(crate) fn current_procfd() -> usize {
-    unsafe { redox_cur_procfd_v0() }
-}
-
 /// Read side of a pipe
 pub struct PtyPgrp {
     pty: Weak<RefCell<Pty>>,
@@ -28,6 +20,29 @@ impl PtyPgrp {
         PtyPgrp { pty, flags }
     }
 
+    pub fn attach_ctty_for_caller(
+        pty_lock: &Rc<RefCell<Pty>>,
+        caller_pid: usize,
+        steal: bool,
+    ) -> Result<()> {
+        let pty_id = pty_lock.borrow().id;
+        let auth_fd = crate::pty_authority_fd();
+        let steal_arg = usize::from(steal);
+        let path = format!("attach-ctty/{caller_pid}/{pty_id}/{steal_arg}");
+        let handle_fd = libredox::call::openat(auth_fd, &path, libredox::flag::O_CLOEXEC, 0)
+            .map_err(|e| Error::new(e.errno()))?;
+        let handle = libredox::Fd::new(handle_fd);
+        let mut pty = pty_lock.borrow_mut();
+        if pty.ctty_sid == Some(caller_pid) && pty.pgrp_handle.is_some() {
+            drop(handle);
+        } else {
+            pty.pgrp_handle = Some(handle);
+            pty.pgrp = caller_pid;
+            pty.ctty_sid = Some(caller_pid);
+        }
+        Ok(())
+    }
+
     pub fn set_pgrp_for_caller(
         pty_lock: &Rc<RefCell<Pty>>,
         caller_pid: usize,
@@ -37,9 +52,9 @@ impl PtyPgrp {
             return Err(Error::new(EINVAL));
         }
         let pty_id = pty_lock.borrow().id;
-        let procfd = unsafe { redox_cur_procfd_v0() };
+        let auth_fd = crate::pty_authority_fd();
         let path = format!("pgrp-for/{caller_pid}/{new_pgrp}/{pty_id}");
-        let handle_fd = libredox::call::openat(procfd, &path, libredox::flag::O_CLOEXEC, 0)
+        let handle_fd = libredox::call::openat(auth_fd, &path, libredox::flag::O_CLOEXEC, 0)
             .map_err(|e| Error::new(e.errno()))?;
         let mut pty = pty_lock.borrow_mut();
         pty.pgrp_handle = Some(libredox::Fd::new(handle_fd));

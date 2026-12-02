@@ -36,7 +36,7 @@
   "components/base/bootstrap/src/initfs.rs": 17,
   "components/base/bootstrap/src/initnsmgr.rs": 23,
   "components/base/bootstrap/src/main.rs": 0,
-  "components/base/bootstrap/src/procmgr.rs": 210,
+  "components/base/bootstrap/src/procmgr.rs": 201,
   "components/base/bootstrap/src/riscv64.rs": 4,
   "components/base/bootstrap/src/start.rs": 8,
   "components/base/bootstrap/src/x86_64.rs": 3,

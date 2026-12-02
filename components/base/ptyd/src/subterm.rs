@@ -48,6 +48,10 @@ impl Resource for PtySubTerm {
         self.flags
     }
 
+    fn is_sub_term(&self) -> bool {
+        true
+    }
+
     fn path(&mut self, buf: &mut [u8]) -> Result<usize> {
         if let Some(pty_lock) = self.pty.upgrade() {
             pty_lock.borrow_mut().path(buf)

@@ -12,6 +12,9 @@ pub trait Resource {
     fn is_control_term(&self) -> bool {
         false
     }
+    fn is_sub_term(&self) -> bool {
+        false
+    }
 
     fn path(&mut self, buf: &mut [u8]) -> Result<usize>;
     fn read(&mut self, buf: &mut [u8]) -> Result<usize>;

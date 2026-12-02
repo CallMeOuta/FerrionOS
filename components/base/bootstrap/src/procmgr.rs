@@ -68,11 +68,21 @@ pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) -> 
     let cap_fd = socket
         .create_this_scheme_fd(0, new_id, 0, 0)
         .expect("failed to issue procmgr root fd");
+    let pty_auth_id = scheme.handles.insert(Handle::PtyAuthority);
+    let pty_auth_fd = socket
+        .create_this_scheme_fd(0, pty_auth_id, 0, 0)
+        .expect("failed to issue pty authority fd");
 
     log::debug!("process manager started");
     let _ = redox_rt::sys::sys_call_wo(
         write_fd.as_raw_fd(),
         &cap_fd.to_ne_bytes(),
+        CallFlags::FD,
+        &[],
+    );
+    let _ = redox_rt::sys::sys_call_wo(
+        write_fd.as_raw_fd(),
+        &pty_auth_fd.to_ne_bytes(),
         CallFlags::FD,
         &[],
     );
@@ -217,7 +227,14 @@ fn handle_scheme<'a>(
             };
             match op {
                 Op::OpenAt(op) => Ready(Response::open_dup_like(
-                    scheme.on_openat(op.fd, op.path(), *op.flags(), op.fcntl_flags, &caller),
+                    scheme.on_openat(
+                        op.fd,
+                        op.path(),
+                        *op.flags(),
+                        op.fcntl_flags,
+                        &caller,
+                        awoken,
+                    ),
                     op,
                 )),
                 Op::Dup(op) => Ready(Response::open_dup_like(scheme.on_dup(op.fd, op.buf()), op)),
@@ -240,9 +257,11 @@ fn handle_scheme<'a>(
                     awoken,
                 ),
                 Op::Fpath(mut op) => {
-                    //TODO: fill in useful path?
+                    let scheme_path: &[u8] = match &scheme.handles[op.fd] {
+                        Handle::PtyAuthority => b"/scheme/proc/pty-authority",
+                        _ => b"/scheme/proc/",
+                    };
                     let buf = op.buf();
-                    let scheme_path = b"/scheme/proc/";
                     let scheme_bytes = core::cmp::min(scheme_path.len(), buf.len());
                     buf[..scheme_bytes].copy_from_slice(&scheme_path[..scheme_bytes]);
                     Response::ready_ok(scheme_bytes, op)
@@ -526,10 +545,7 @@ struct Pgrp {
 
 #[derive(Debug)]
 struct ControllingTerm {
-    _fd: FdGuard,
-    dev: u64,
-    ino: u64,
-    pty_id: Option<usize>,
+    pty_id: usize,
 }
 
 struct Session {
@@ -610,6 +626,7 @@ enum Handle {
 
     // A handle that grants the holder the capability to open process scheme resource.
     SchemeRoot,
+    PtyAuthority,
     PtyAccessCheck,
 }
 
@@ -687,13 +704,6 @@ impl<'a> ProcScheme<'a> {
         self.next_id.0 += 1;
         id
     }
-    fn parse_pty_id(fd: &FdGuard) -> Option<usize> {
-        let mut path_buf = [0u8; 64];
-        let len = syscall::fpath(fd.as_raw_fd(), &mut path_buf).ok()?;
-        let path = core::str::from_utf8(&path_buf[..len]).ok()?;
-        let id_str = path.strip_prefix("/scheme/pty/")?;
-        id_str.parse::<usize>().ok()
-    }
     fn session_signal_allowed(
         &self,
         creator_sid: ProcessId,
@@ -731,7 +741,7 @@ impl<'a> ProcScheme<'a> {
             .sessions
             .get(&req_sid)
             .and_then(|s| s.controlling_term.as_ref())
-            .is_some_and(|term| term.pty_id == Some(pty_id));
+            .is_some_and(|term| term.pty_id == pty_id);
         if owns_pty {
             return Ok(());
         }
@@ -740,11 +750,87 @@ impl<'a> ProcScheme<'a> {
         }
         Err(Error::new(EACCES))
     }
+    fn attach_controlling_term(
+        &mut self,
+        caller_pid: ProcessId,
+        pty_id: usize,
+        should_steal: bool,
+        awoken: &mut VecDeque<VirtualId>,
+    ) -> Result<OpenResult> {
+        let (caller_sid, caller_euid, caller_ruid) = {
+            let caller_proc_rc = self.processes.get(&caller_pid).ok_or(Error::new(ESRCH))?;
+            let caller_proc = caller_proc_rc.borrow();
+            (caller_proc.sid, caller_proc.euid, caller_proc.ruid)
+        };
+        if caller_sid != caller_pid {
+            return Err(Error::new(EPERM));
+        }
+        if let Some(session) = self.sessions.get(&caller_pid)
+            && let Some(term) = &session.controlling_term
+        {
+            if term.pty_id == pty_id {
+                return Ok(OpenResult::ThisScheme {
+                    number: self.handles.insert(Handle::PgrpObj {
+                        pgid: caller_pid,
+                        creator_sid: caller_pid,
+                        creator_euid: caller_euid,
+                        creator_ruid: caller_ruid,
+                    }),
+                    flags: NewFdFlags::empty(),
+                });
+            }
+            return Err(Error::new(EPERM));
+        }
+        let existing_sid = self.sessions.iter().find_map(|(sid, session)| {
+            session
+                .controlling_term
+                .as_ref()
+                .filter(|term| term.pty_id == pty_id)
+                .map(|_| *sid)
+        });
+        if let Some(other_sid) = existing_sid {
+            if should_steal && caller_euid == 0 {
+                if let Some(session) = self.sessions.get_mut(&other_sid) {
+                    session.controlling_term = None;
+                }
+                if let Some(other_proc_rc) = self.processes.get(&other_sid) {
+                    let other_pid = other_proc_rc.borrow().pid;
+                    for signal in [SIGCONT, SIGHUP] {
+                        let _ = self.on_send_sig(
+                            other_pid,
+                            KillTarget::Proc(other_pid),
+                            signal as u8,
+                            &mut false,
+                            KillMode::Idempotent,
+                            false,
+                            false,
+                            awoken,
+                        );
+                    }
+                }
+            } else {
+                return Err(Error::new(EPERM));
+            }
+        }
+        let Some(session) = self.sessions.get_mut(&caller_pid) else {
+            return Err(Error::new(ESRCH));
+        };
+        session.controlling_term = Some(ControllingTerm { pty_id });
+        Ok(OpenResult::ThisScheme {
+            number: self.handles.insert(Handle::PgrpObj {
+                pgid: caller_pid,
+                creator_sid: caller_pid,
+                creator_euid: caller_euid,
+                creator_ruid: caller_ruid,
+            }),
+            flags: NewFdFlags::empty(),
+        })
+    }
     fn on_sendfd(
         &mut self,
         socket: &Socket,
         req: SendFdRequest,
-        awoken: &mut VecDeque<VirtualId>,
+        _awoken: &mut VecDeque<VirtualId>,
     ) -> Response {
         match self.handles[req.id()] {
             ref mut st @ Handle::Init => {
@@ -822,104 +908,12 @@ impl<'a> ProcScheme<'a> {
                 *st = Handle::Proc(INIT_PID);
                 Response::ok(0, req)
             }
-            Handle::ProcObj { pid, .. } => {
+            Handle::ProcObj { .. } => {
                 let metadata = req.metadata();
                 let raw_meta = metadata.first().copied().unwrap_or(0);
                 let verb_raw = (raw_meta & 0xffff_ffff) as usize;
                 match ProcCall::try_from_raw(verb_raw) {
-                    Some(ProcCall::ControlTerm) => {
-                        if ProcessId(req.caller().pid) != pid {
-                            return Response::new(Err(Error::new(EPERM)), req);
-                        }
-                        let caller_euid = {
-                            let Some(caller_proc_rc) = self.processes.get(&pid) else {
-                                return Response::new(Err(Error::new(EINVAL)), req);
-                            };
-                            let caller_proc = caller_proc_rc.borrow();
-                            // Only a session leader should be able to acquire a controlling terminal
-                            if caller_proc.sid != caller_proc.pid {
-                                return Response::new(Err(Error::new(EPERM)), req);
-                            }
-                            caller_proc.euid
-                        };
-                        const _: () = assert!(usize::BITS == 64);
-                        // Only 0 and 1 are valid values for `arg` in `ioctl(fd, TIOCSCTTY, arg)`
-                        let should_steal = match raw_meta >> 32 {
-                            0 => false,
-                            1 => true,
-                            _ => return Response::new(Err(Error::new(EINVAL)), req),
-                        };
-                        let mut fd_out = usize::MAX;
-                        if let Err(e) = req.obtain_fd(
-                            socket,
-                            FobtainFdFlags::empty(),
-                            core::slice::from_mut(&mut fd_out),
-                        ) {
-                            return Response::new(Err(e), req);
-                        };
-                        let cont_term_fd = FdGuard::new(fd_out);
-                        let mut stat = syscall::Stat::default();
-                        if cont_term_fd.fstat(&mut stat).is_err() {
-                            return Response::new(Err(Error::new(ENOTTY)), req);
-                        }
-                        let dev = stat.st_dev;
-                        let ino = stat.st_ino;
-                        let pty_id = Self::parse_pty_id(&cont_term_fd);
-                        // Can only assign a controlling terminal if the calling session doesn't have one
-                        if let Some(session) = self.sessions.get(&pid)
-                            && let Some(term) = &session.controlling_term
-                        {
-                            if term.dev == dev && term.ino == ino {
-                                return Response::ok(0, req);
-                            }
-                            return Response::new(Err(Error::new(EPERM)), req);
-                        }
-                        // Search through all sessions to see if the terminal already belongs to a different one
-                        let existing_sid = self.sessions.iter().find_map(|(sid, session)| {
-                            session
-                                .controlling_term
-                                .as_ref()
-                                .filter(|term| term.dev == dev && term.ino == ino)
-                                .map(|_| *sid)
-                        });
-                        if let Some(other_sid) = existing_sid {
-                            if should_steal && caller_euid == 0 {
-                                // Remove controlling terminal from the session we are stealing from
-                                if let Some(session) = self.sessions.get_mut(&other_sid) {
-                                    session.controlling_term = None;
-                                }
-                                if let Some(other_proc_rc) = self.processes.get(&other_sid) {
-                                    let other_pid = other_proc_rc.borrow().pid;
-                                    // Send signals to the session leader we are stealing from
-                                    for signal in [SIGCONT, SIGHUP] {
-                                        let _ = self.on_send_sig(
-                                            other_pid,
-                                            KillTarget::Proc(other_pid),
-                                            signal as u8,
-                                            &mut false,
-                                            KillMode::Idempotent,
-                                            false,
-                                            false, // check_permission
-                                            awoken,
-                                        );
-                                    }
-                                }
-                            } else {
-                                // `arg` was 0 so not allowed to steal
-                                return Response::new(Err(Error::new(EPERM)), req);
-                            }
-                        }
-                        let Some(session) = self.sessions.get_mut(&pid) else {
-                            return Response::new(Err(Error::new(ESRCH)), req);
-                        };
-                        session.controlling_term = Some(ControllingTerm {
-                            _fd: cont_term_fd,
-                            dev,
-                            ino,
-                            pty_id,
-                        });
-                        Response::ok(0, req)
-                    }
+                    Some(ProcCall::ControlTerm) => Response::err(ENOSYS, req),
                     _ => Response::err(EINVAL, req),
                 }
             }
@@ -1094,6 +1088,7 @@ impl<'a> ProcScheme<'a> {
         flags: usize,
         _fcntl_flags: u32,
         ctx: &CallerCtx,
+        awoken: &mut VecDeque<VirtualId>,
     ) -> Result<OpenResult> {
         match self.handles[fd] {
             Handle::SchemeRoot => {
@@ -1130,23 +1125,35 @@ impl<'a> ProcScheme<'a> {
                     _ => Err(Error::new(ENOENT)),
                 }
             }
-            Handle::Proc(pid) => {
-                // The caller should be the process that wants to create a new handle
-                if ProcessId(ctx.pid) != pid {
-                    return Err(Error::new(EACCES));
-                }
-                let (caller_sid, caller_euid, caller_ruid) = {
-                    // The process needs to exist
-                    let Some(caller_proc_rc) = self.processes.get(&pid) else {
+            Handle::PtyAuthority => {
+                if let Some(rest) = path.strip_prefix("attach-ctty/") {
+                    let mut parts = rest.split('/');
+                    let Some(caller_str) = parts.next() else {
                         return Err(Error::new(EINVAL));
                     };
-                    let caller_proc = caller_proc_rc.borrow();
-                    (caller_proc.sid, caller_proc.euid, caller_proc.ruid)
-                };
-                if let Some(rest) = path.strip_prefix("pgrp-for/") {
-                    if caller_euid != 0 {
-                        return Err(Error::new(EACCES));
+                    let Some(pty_str) = parts.next() else {
+                        return Err(Error::new(EINVAL));
+                    };
+                    let Some(steal_str) = parts.next() else {
+                        return Err(Error::new(EINVAL));
+                    };
+                    if parts.next().is_some() {
+                        return Err(Error::new(EINVAL));
                     }
+                    let caller_pid = ProcessId(
+                        caller_str
+                            .parse::<usize>()
+                            .map_err(|_| Error::new(EINVAL))?,
+                    );
+                    let pty_id = pty_str.parse::<usize>().map_err(|_| Error::new(EINVAL))?;
+                    let should_steal = match steal_str {
+                        "0" => false,
+                        "1" => true,
+                        _ => return Err(Error::new(EINVAL)),
+                    };
+                    return self.attach_controlling_term(caller_pid, pty_id, should_steal, awoken);
+                }
+                if let Some(rest) = path.strip_prefix("pgrp-for/") {
                     let mut parts = rest.split('/');
                     let Some(setter_str) = parts.next() else {
                         return Err(Error::new(EINVAL));
@@ -1177,7 +1184,7 @@ impl<'a> ProcScheme<'a> {
                         .sessions
                         .get(&setter_sid)
                         .and_then(|s| s.controlling_term.as_ref())
-                        .is_some_and(|term| term.pty_id == Some(pty_id));
+                        .is_some_and(|term| term.pty_id == pty_id);
                     if !owns_pty {
                         return Err(Error::new(ENOTTY));
                     }
@@ -1221,9 +1228,6 @@ impl<'a> ProcScheme<'a> {
                     });
                 }
                 if let Some(rest) = path.strip_prefix("pty-open-allows/") {
-                    if caller_euid != 0 {
-                        return Err(Error::new(EACCES));
-                    }
                     let mut parts = rest.split('/');
                     let Some(req_pid_str) = parts.next() else {
                         return Err(Error::new(EINVAL));
@@ -1255,6 +1259,21 @@ impl<'a> ProcScheme<'a> {
                         flags: NewFdFlags::empty(),
                     });
                 }
+                Err(Error::new(ENOENT))
+            }
+            Handle::Proc(pid) => {
+                // The caller should be the process that wants to create a new handle
+                if ProcessId(ctx.pid) != pid {
+                    return Err(Error::new(EACCES));
+                }
+                let (caller_sid, caller_euid, caller_ruid) = {
+                    // The process needs to exist
+                    let Some(caller_proc_rc) = self.processes.get(&pid) else {
+                        return Err(Error::new(EINVAL));
+                    };
+                    let caller_proc = caller_proc_rc.borrow();
+                    (caller_proc.sid, caller_proc.euid, caller_proc.ruid)
+                };
                 // Only a session leader should be able to create a new handle
                 if caller_sid != pid {
                     return Err(Error::new(EPERM));
@@ -1366,6 +1385,7 @@ impl<'a> ProcScheme<'a> {
             | Handle::Thread(_)
             | Handle::ProcCredsCapability
             | Handle::SchemeRoot
+            | Handle::PtyAuthority
             | Handle::PtyAccessCheck => Err(Error::new(EBADF)),
         }
     }
@@ -1447,6 +1467,7 @@ impl<'a> ProcScheme<'a> {
             | Handle::Ps(_)
             | Handle::ProcCredsCapability
             | Handle::SchemeRoot
+            | Handle::PtyAuthority
             | Handle::PtyAccessCheck
             | Handle::ProcObj { .. }
             | Handle::PgrpObj { .. } => Err(Error::new(EBADF)),
@@ -1664,7 +1685,7 @@ impl<'a> ProcScheme<'a> {
                             op,
                         ))
                     }
-                    ProcCall::ControlTerm => Response::ready_err(EINVAL, op),
+                    ProcCall::ControlTerm => Response::ready_err(ENOSYS, op),
                 }
             }
             Handle::ProcObj {
@@ -1796,7 +1817,9 @@ impl<'a> ProcScheme<'a> {
                     _ => Response::ready_err(EINVAL, op),
                 }
             }
-            Handle::SchemeRoot | Handle::PtyAccessCheck => Response::ready_err(EBADF, op),
+            Handle::SchemeRoot | Handle::PtyAuthority | Handle::PtyAccessCheck => {
+                Response::ready_err(EBADF, op)
+            }
         }
     }
     fn on_getpgid(&mut self, caller_pid: ProcessId, target_pid: ProcessId) -> Result<ProcessId> {

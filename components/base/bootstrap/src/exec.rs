@@ -129,13 +129,14 @@ pub fn main() -> ! {
             .get() as usize
     };
 
-    let (scheme_creation_cap, auth, kernel_schemes, initfs_fd) = spawn(
+    let (scheme_creation_cap, auth, kernel_schemes, initfs_fd, _) = spawn(
         "initfs daemon",
         "initfs",
         auth,
         this_thr_fd,
         scheme_creation_cap,
         kernel_schemes,
+        false,
         false,
         |write_fd, socket, _, _| unsafe {
             crate::initfs::run(
@@ -158,13 +159,14 @@ pub fn main() -> ! {
         .unwrap();
     }
 
-    let (scheme_creation_cap, auth, kernel_schemes, proc_fd) = spawn(
+    let (scheme_creation_cap, auth, kernel_schemes, proc_fd, pty_auth_fd) = spawn(
         "process manager",
         "procmgr",
         auth,
         this_thr_fd,
         scheme_creation_cap,
         kernel_schemes,
+        true,
         true,
         |write_fd, socket, auth, mut kernel_schemes| {
             let event = kernel_schemes
@@ -175,11 +177,13 @@ pub fn main() -> ! {
             crate::procmgr::run(write_fd, socket, auth, event)
         },
     );
+    let pty_auth_fd = pty_auth_fd.expect("failed to receive pty authority fd");
+    let pty_auth_raw = pty_auth_fd.as_raw_fd();
 
     let scheme_creation_cap_dup = scheme_creation_cap
         .dup(b"")
         .expect("failed to dup scheme creation cap");
-    let (_, _, _, initns_fd) = spawn(
+    let (_, _, _, initns_fd, _) = spawn(
         "init namespace manager",
         "initnsmgr",
         auth,
@@ -187,7 +191,9 @@ pub fn main() -> ! {
         scheme_creation_cap,
         kernel_schemes,
         false,
+        false,
         |write_fd, socket, _, kernel_schemes| {
+            drop(FdGuard::new(pty_auth_raw));
             let mut schemes = HashMap::default();
             for (scheme, fd) in kernel_schemes.0.into_iter() {
                 schemes.insert(scheme.as_str().to_string(), Arc::new(fd));
@@ -230,6 +236,17 @@ pub fn main() -> ! {
         filetable_fd: Some(filetable_binary_fd.as_raw_fd()),
         same_process: true,
     };
+
+    let pty_auth_init_fd = redox_rt::sys::fdcntl(
+        pty_auth_fd.as_raw_fd(),
+        Some(3),
+        syscall::FileTableVerb::Move,
+        0,
+    )
+    .expect("failed to move pty authority fd for init");
+    let _ = pty_auth_fd.take();
+    let pty_auth_env = alloc::format!("INIT_PTY_AUTHORITY={pty_auth_init_fd}");
+    envs.push(pty_auth_env.as_bytes());
 
     let exe_path = "/scheme/initfs/bin/init";
     let exe_reference = "bin/init";
@@ -292,8 +309,9 @@ pub(crate) fn spawn(
     scheme_creation_cap: FdGuard,
     kernel_schemes: KernelSchemeMap,
     nonblock: bool,
+    extra_fd: bool,
     inner: impl FnOnce(FdGuard, Socket, FdGuard, KernelSchemeMap) -> !,
-) -> (FdGuard, FdGuard, KernelSchemeMap, FdGuard) {
+) -> (FdGuard, FdGuard, KernelSchemeMap, FdGuard, Option<FdGuard>) {
     let read = FdGuard::new(
         redox_rt::sys::openat(
             kernel_schemes
@@ -348,11 +366,43 @@ pub(crate) fn spawn(
                 &[],
             ) {}
 
+            let extra = if extra_fd {
+                let mut extra_raw = usize::MAX;
+                let extra_bytes = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        core::slice::from_mut(&mut extra_raw).as_mut_ptr() as *mut u8,
+                        core::mem::size_of::<usize>(),
+                    )
+                };
+                const MAX_EXTRA_FD_RETRIES: usize = 16;
+                let mut received = false;
+                for _ in 0..MAX_EXTRA_FD_RETRIES {
+                    match redox_rt::sys::sys_call_ro(
+                        read.as_raw_fd(),
+                        extra_bytes,
+                        CallFlags::FD | CallFlags::FD_UPPER,
+                        &[],
+                    ) {
+                        Err(Error { errno: EINTR }) => continue,
+                        Ok(_) => {
+                            received = true;
+                            break;
+                        }
+                        Err(err) => panic!("failed to receive extra fd: {err}"),
+                    }
+                }
+                assert!(received, "exceeded retries receiving extra fd");
+                Some(FdGuard::new(extra_raw))
+            } else {
+                None
+            };
+
             (
                 scheme_creation_cap,
                 auth,
                 kernel_schemes,
                 FdGuard::new(new_fd),
+                extra,
             )
         }
     }

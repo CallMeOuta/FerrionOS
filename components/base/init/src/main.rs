@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::{env, fs, io};
 
@@ -30,6 +31,7 @@ struct InitConfig {
     skip_cmd: Vec<String>,
     envs: BTreeMap<String, OsString>,
     cwd: OsString,
+    pty_authority_fd: Option<RawFd>,
 }
 
 impl InitConfig {
@@ -40,12 +42,34 @@ impl InitConfig {
             Ok(v) if !v.is_empty() => v.split(',').map(|s| s.to_string()).collect(),
             _ => Vec::new(),
         };
+        let pty_authority_fd = match env::var("INIT_PTY_AUTHORITY") {
+            Ok(val) => {
+                unsafe { env::remove_var("INIT_PTY_AUTHORITY") };
+                match val.parse::<RawFd>() {
+                    Ok(fd) if fd >= 0 => {
+                        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+                            eprintln!("init: failed to set FD_CLOEXEC on INIT_PTY_AUTHORITY");
+                            unsafe { libc::close(fd) };
+                            None
+                        } else {
+                            Some(fd)
+                        }
+                    }
+                    _ => {
+                        eprintln!("init: invalid INIT_PTY_AUTHORITY={val:?}");
+                        None
+                    }
+                }
+            }
+            Err(_) => None,
+        };
 
         Self {
             log_debug,
             skip_cmd,
             envs: BTreeMap::from([("RUST_BACKTRACE".to_owned(), "1".into())]),
             cwd: "/scheme/initfs".into(),
+            pty_authority_fd,
         }
     }
 }

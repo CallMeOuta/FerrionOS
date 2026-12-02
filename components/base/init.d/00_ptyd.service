@@ -4,3 +4,4 @@ description = "PTY daemon"
 [service]
 cmd = "ptyd"
 type = "notify"
+pty_authority = true

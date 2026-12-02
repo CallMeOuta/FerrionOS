@@ -1,4 +1,5 @@
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use event::{user_data, EventFlags, EventQueue};
 use libredox::{flag, Fd};
@@ -23,7 +24,47 @@ mod winsize;
 
 use crate::scheme::{Handle, PtyScheme};
 
+static PTY_AUTHORITY_FD: OnceLock<usize> = OnceLock::new();
+
+pub(crate) fn pty_authority_fd() -> usize {
+    *PTY_AUTHORITY_FD
+        .get()
+        .expect("ptyd: PTY_AUTHORITY_FD not initialized")
+}
+
+fn init_pty_authority_fd() -> usize {
+    let raw = match std::env::var("PTY_AUTHORITY_FD") {
+        Ok(val) => {
+            std::env::remove_var("PTY_AUTHORITY_FD");
+            val
+        }
+        Err(_) => {
+            eprintln!("ptyd: missing PTY_AUTHORITY_FD capability");
+            std::process::exit(1);
+        }
+    };
+    let Ok(fd) = raw.parse::<libc::c_int>() else {
+        eprintln!("ptyd: invalid PTY_AUTHORITY_FD={raw:?}");
+        std::process::exit(1);
+    };
+    if fd < 0 {
+        eprintln!("ptyd: negative PTY_AUTHORITY_FD={fd}");
+        std::process::exit(1);
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        eprintln!(
+            "ptyd: failed to set FD_CLOEXEC on PTY_AUTHORITY_FD={fd}: {}",
+            std::io::Error::last_os_error()
+        );
+        std::process::exit(1);
+    }
+    let fd_usize = fd as usize;
+    let _ = PTY_AUTHORITY_FD.set(fd_usize);
+    fd_usize
+}
+
 fn main() {
+    let _ = init_pty_authority_fd();
     daemon::Daemon::new(daemon);
 }
 
