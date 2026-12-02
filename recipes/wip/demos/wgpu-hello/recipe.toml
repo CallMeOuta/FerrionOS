@@ -2,6 +2,7 @@
 description = "wgpu triangle, headless to a PNG and in a winit window, through Vulkan"
 dependencies = [
     "libvulkan",
+    "libwayland",
     "mesa",
 ]
 

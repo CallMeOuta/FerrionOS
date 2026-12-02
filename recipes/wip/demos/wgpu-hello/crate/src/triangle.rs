@@ -1,4 +1,3 @@
-
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 const SHADER: &str = r#"
@@ -30,8 +29,8 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
 
 pub struct Gpu {
     pub adapter_info: wgpu::AdapterInfo,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -48,6 +47,13 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|err| format!("no Vulkan adapter: {err}"))?;
+        Self::from_adapter(adapter, FORMAT)
+    }
+
+    pub fn from_adapter(
+        adapter: wgpu::Adapter,
+        format: wgpu::TextureFormat,
+    ) -> Result<Gpu, String> {
         let adapter_info = adapter.get_info();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("wgpu-hello"),
@@ -105,7 +111,7 @@ impl Gpu {
                 module: &module,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[Some(FORMAT.into())],
+                targets: &[Some(format.into())],
             }),
             primitive: Default::default(),
             depth_stencil: None,
@@ -122,6 +128,40 @@ impl Gpu {
             uniform,
             bind_group,
         })
+    }
+
+    pub fn encode_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        angle: f32,
+    ) {
+        self.queue.write_buffer(
+            &self.uniform,
+            0,
+            &[angle.to_ne_bytes(), [0; 4], [0; 4], [0; 4]].concat(),
+        );
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.05,
+                        g: 0.07,
+                        b: 0.15,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     pub fn render(&self, width: u32, height: u32, angle: f32) -> Vec<u8> {
@@ -148,32 +188,8 @@ impl Gpu {
             mapped_at_creation: false,
         });
 
-        self.queue
-            .write_buffer(&self.uniform, 0, &[angle.to_ne_bytes(), [0; 4], [0; 4], [0; 4]].concat());
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.05,
-                            g: 0.07,
-                            b: 0.15,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
+        self.encode_pass(&mut encoder, &view, angle);
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -189,7 +205,9 @@ impl Gpu {
         self.queue.submit([encoder.finish()]);
 
         let slice = readback.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |result| result.expect("map readback buffer"));
+        slice.map_async(wgpu::MapMode::Read, |result| {
+            result.expect("map readback buffer")
+        });
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("wait for the GPU");
