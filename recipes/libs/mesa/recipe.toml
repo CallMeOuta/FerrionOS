@@ -17,6 +17,7 @@ patches = [
     "ferrion-zink.patch",
     "ferrion-gbm.patch",
     "ferrion-wayland-clock.patch",
+    "ferrion-wayland-egl.patch",
 ]
 
 [build]
