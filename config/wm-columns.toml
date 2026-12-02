@@ -9,6 +9,7 @@ desktop-layout-probe = "source"
 gpu-probe = "source"
 gpu-dmabuf-client = "source"
 vulkan-tools = {}
+wgpu-hello = "source"
 shm-reuse-probe = "source"
 wayland-deny-probe = "source"
 xkeyboard-config = {}
