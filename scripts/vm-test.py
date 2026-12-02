@@ -4639,6 +4639,13 @@ def run_gpu_dmabuf_client(args, out):
     return check(args, out, VM, root_shell, run_status)
 
 
+def run_vkcube(args, out):
+    """Checks vkcube --c 600 on Venus with dma-buf import/commit counts, zero shm, VNC motion and frame time; use --config wm-columns."""
+    from gpu_vkcube import run_vkcube as check
+
+    return check(args, out, VM, root_shell, run_status)
+
+
 def test_shm_read_back(vm, args):
     """Reads through a descriptor what a shared mapping wrote, while mapped and after munmap; size must stay."""
     if not root_shell(vm, args.timeout):
@@ -14545,6 +14552,7 @@ OWN_IMAGE["display-mode-policy"] = run_display_mode_policy
 OWN_IMAGE["gpu-heads"] = run_gpu_heads
 OWN_IMAGE["desktop-gpu"] = run_desktop_gpu
 OWN_IMAGE["gpu-dmabuf-client"] = run_gpu_dmabuf_client
+OWN_IMAGE["vkcube"] = run_vkcube
 OWN_IMAGE["mkfs-reuse"] = test_mkfs_reuse
 OWN_IMAGE["boot-gc-generation"] = test_boot_gc_generation
 OWN_IMAGE["x2apic-cpus"] = test_x2apic_cpus

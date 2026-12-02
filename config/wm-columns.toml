@@ -8,6 +8,7 @@ ferrion-wm = "source"
 desktop-layout-probe = "source"
 gpu-probe = "source"
 gpu-dmabuf-client = "source"
+vulkan-tools = {}
 shm-reuse-probe = "source"
 wayland-deny-probe = "source"
 xkeyboard-config = {}
@@ -39,5 +40,8 @@ exec ferrion-wm --config /etc/ferrion-wm/config.kdl -- /bin/bash /usr/lib/ferrio
 path = "/usr/lib/ferrion-wm-test-ready"
 data = """
 printf 'export XDG_RUNTIME_DIR=%q\\nexport WAYLAND_DISPLAY=%q\\nexport FERRION_WM_SOCKET=%q\\n' "$XDG_RUNTIME_DIR" "$WAYLAND_DISPLAY" "$FERRION_WM_SOCKET" > /tmp/ferrion-wm-session
+if [ -n "${MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE:-}" ]; then
+    printf 'export MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=%q\\n' "$MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE" >> /tmp/ferrion-wm-session
+fi
 printf 'DD2_SESSION_READY\\n'
 """
