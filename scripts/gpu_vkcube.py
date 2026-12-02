@@ -152,6 +152,7 @@ def run_vkcube(args, out, vm_cls, root_shell, run_status):
         directory, vm, qmp_sock, qmp_stream, _ = open_vm_and_shell(
             args, out, "venus", TRACE_EVENTS, vm_cls, root_shell
         )
+        record["checks"]["vk_driver_mode"] = getattr(vm, "vk_driver_mode", None)
 
         if not wait_for_session(vm, run_status, args.timeout, out):
             record["problems"].append("initial llvmpipe session did not start")
@@ -220,6 +221,34 @@ def run_vkcube(args, out, vm_cls, root_shell, run_status):
             record["checks"]["vkcube_binary"] = {"status": st_bin, "path": out_bin.strip()}
             if st_bin != 0:
                 record["problems"].append("vkcube binary not installed in image")
+
+        if not record["problems"]:
+            run_status(vm, "rm -f /tmp/vkcube-bad.out /tmp/vkcube-bad.rc", 20)
+            bad_cmd = (
+                "source /tmp/ferrion-wm-session; "
+                "env -u MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE "
+                "VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.x86_64.json "
+                "vkcube --gpu_number 1 --c 60 --wsi wayland > /tmp/vkcube-bad.out 2>&1; "
+                "printf '%d\\n' \"$?\" > /tmp/vkcube-bad.rc"
+            )
+            run_status(vm, "bash -c " + shlex.quote(bad_cmd), 60)
+            _, raw_bad_rc = run_status(vm, "cat /tmp/vkcube-bad.rc 2>/dev/null || true", 15)
+            _, bad_out = run_status(vm, "cat /tmp/vkcube-bad.out 2>/dev/null || true", 15)
+            (out / "vkcube-gpu1.out").write_text(bad_out)
+            bad_rc_match = re.search(r"(-?\d+)", raw_bad_rc)
+            bad_rc = int(bad_rc_match.group(1)) if bad_rc_match else None
+            st_wm_ipc, _ = guest_run("ferrion-wm msg --json outputs >/dev/null", check=False, timeout=20)
+            record["checks"]["cross_device_probe"] = {
+                "gpu_number": 1,
+                "rc": bad_rc,
+                "wm_ipc_alive": st_wm_ipc == 0,
+            }
+            if bad_rc is None or bad_rc == 0:
+                record["problems"].append(
+                    f"expected vkcube --gpu_number 1 under Venus to fail on its own, got rc={bad_rc}"
+                )
+            if st_wm_ipc != 0:
+                record["problems"].append("ferrion-wm stopped responding after vkcube --gpu_number 1")
 
         if not record["problems"]:
             bg_frame = vm.screenshot()
