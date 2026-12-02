@@ -424,6 +424,7 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, (u64, u64, u64)>
                 tv_sec_hi,
                 tv_sec_lo,
                 tv_nsec,
+                refresh,
                 seq_hi,
                 seq_lo,
                 ..
@@ -432,7 +433,7 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, (u64, u64, u64)>
                     * 1_000_000_000
                     + u64::from(tv_nsec);
                 let output_frame = (u64::from(seq_hi) << 32) | u64::from(seq_lo);
-                println!("DD2_PRESENT role={} frame={} key={} commit_ns={} presented_ns={} output_frame={}", state.role, data.0, data.2, data.1, presented_ns, output_frame);
+                println!("DD2_PRESENT role={} frame={} key={} commit_ns={} presented_ns={} output_frame={} refresh_ns={}", state.role, data.0, data.2, data.1, presented_ns, output_frame, refresh);
             }
             wp_presentation_feedback::Event::Discarded => {
                 println!("DD2_DISCARDED role={} frame={}", state.role, data.0)

@@ -1,0 +1,314 @@
+From: CallMeOuta <105896574+CallMeOuta@users.noreply.github.com>
+Subject: [PATCH] ferrion: Wire exact per-output pacing, FrameClock and DirtyFb refresh
+
+Compute each head period directly from (clock_khz, htotal, vtotal) via
+FrameScheduler::from_timing and OutputInfo::refresh_interval, pace in
+nanoseconds without arming a zero-duration timer when already due, only
+call record_render on Submitted frames, wire FrameClock::presented on
+both PageFlip (flip event tv, HwCompletion) and DirtyFb (completion
+time, no HwCompletion or Vsync), report Refresh::Fixed on DirtyFb, and
+append clock_now_ns, target_ns and period_ns to FERRION_FRAME without
+adding a second per-frame log write.
+---
+diff --git a/src/backend/ferrion.rs b/src/backend/ferrion.rs
+index dd9edc93..ca2b0026 100644
+--- a/src/backend/ferrion.rs
++++ b/src/backend/ferrion.rs
+@@ -400,22 +400,26 @@ struct DisplayMode {
+     width: u32,
+     height: u32,
+     refresh_mhz: u32,
++    clock_khz: u32,
++    htotal: u32,
++    vtotal: u32,
+     refresh_interval: Option<Duration>,
+ }
+ 
+ impl DisplayMode {
+     fn from_output_info(info: &OutputInfo) -> Self {
+-        let refresh_interval = if info.refresh_mhz > 0 {
+-            let nanos = (1_000_000_000_000_u64 + u64::from(info.refresh_mhz) / 2)
+-                / u64::from(info.refresh_mhz);
+-            Some(Duration::from_nanos(nanos.max(1)))
+-        } else {
+-            None
+-        };
++        let (clock_khz, htotal, vtotal) = info
++            .current_mode_info()
++            .map(|mode| (mode.clock_khz, mode.htotal, mode.vtotal))
++            .unwrap_or((0, 0, 0));
++        let refresh_interval = info.refresh_interval();
+         Self {
+             width: info.width,
+             height: info.height,
+             refresh_mhz: info.refresh_mhz,
++            clock_khz,
++            htotal,
++            vtotal,
+             refresh_interval,
+         }
+     }
+@@ -424,6 +428,11 @@ impl DisplayMode {
+         self.refresh_interval.unwrap_or(DEFAULT_FRAME_PERIOD)
+     }
+ 
++    fn build_scheduler(self) -> FrameScheduler {
++        FrameScheduler::from_timing(self.clock_khz, self.htotal, self.vtotal, FRAME_MARGIN)
++            .unwrap_or_else(|| FrameScheduler::new(self.scheduler_period(), FRAME_MARGIN))
++    }
++
+     fn output_mode(self) -> Mode {
+         let refresh = if self.refresh_mhz > 0 {
+             self.refresh_mhz.min(i32::MAX as u32) as i32
+@@ -452,6 +461,8 @@ struct PendingFlip {
+     sync_wait_us: u64,
+     copy_us: u64,
+     readback_us: u64,
++    clock_now_ns: u64,
++    target_ns: u64,
+     inputs: Vec<u64>,
+     feedbacks: OutputPresentationFeedback,
+     swapchain_slot: Option<(u64, usize)>,
+@@ -727,7 +738,7 @@ fn build_head(
+         damage,
+         buffer_valid: false,
+         cursor: CursorPlane::Unknown,
+-        scheduler: FrameScheduler::new(mode.scheduler_period(), FRAME_MARGIN),
++        scheduler: mode.build_scheduler(),
+         pacing: Pacing::Idle,
+         consecutive_flip_busy: 0,
+         frame: 0,
+@@ -902,7 +913,7 @@ impl Ferrion {
+                     }
+                     Ok(Some(BackendEvent::FlipComplete(flip))) => {
+                         let ferrion = state.backend.ferrion();
+-                        if let Err(err) = ferrion.on_flip_complete(flip) {
++                        if let Err(err) = ferrion.on_flip_complete(&mut state.niri, flip) {
+                             error!("page flip completion failed: {err:#}");
+                             state.niri.stop_signal.stop();
+                             drained = true;
+@@ -1160,7 +1171,10 @@ impl Ferrion {
+         }
+         let size = dmabuf.size();
+         if size.w <= 0 || size.h <= 0 || size.w > 16384 || size.h > 16384 {
+-            warn!("client dmabuf import rejected: invalid dimensions {:?}", size);
++            warn!(
++                "client dmabuf import rejected: invalid dimensions {:?}",
++                size
++            );
+             return false;
+         }
+         let Some(min_stride) = (size.w as u32).checked_mul(4) else {
+@@ -1262,7 +1276,7 @@ impl Ferrion {
+         head.swapchain = None;
+         head.buffer_valid = false;
+         head.cursor = CursorPlane::Unknown;
+-        head.scheduler = FrameScheduler::new(next_mode.scheduler_period(), FRAME_MARGIN);
++        head.scheduler = next_mode.build_scheduler();
+         head.mode = next_mode;
+         {
+             let mut ipc_outputs = self.ipc_outputs.lock().unwrap();
+@@ -1480,7 +1494,7 @@ impl Ferrion {
+         let Some(idx) = self.head_index(output) else {
+             return RedrawGate::Wait;
+         };
+-        let now = self.native.now_us();
++        let now_ns = self.native.now_ns();
+         let head = &mut self.heads[idx];
+         match head.pacing {
+             Pacing::Due => {
+@@ -1489,12 +1503,16 @@ impl Ferrion {
+             }
+             Pacing::Armed(_) | Pacing::FlipPending(_) => RedrawGate::Wait,
+             Pacing::Idle => {
+-                let start = head.scheduler.next_start(now);
++                let start_ns = head.scheduler.next_start_ns(now_ns);
++                let wait_ns = start_ns.saturating_sub(now_ns);
++                if wait_ns == 0 {
++                    return RedrawGate::Render;
++                }
+                 let head_id = head.id;
+                 let token = niri
+                     .event_loop
+                     .insert_source(
+-                        Timer::from_duration(Duration::from_micros(start - now)),
++                        Timer::from_duration(Duration::from_nanos(wait_ns)),
+                         move |_, _, state| {
+                             let backend = state.backend.ferrion();
+                             if let Some(head) = backend.heads.iter_mut().find(|h| h.id == head_id) {
+@@ -1633,7 +1651,7 @@ impl Ferrion {
+                 head.texture = texture;
+                 head.buffer_valid = false;
+                 head.cursor = CursorPlane::Unknown;
+-                head.scheduler = FrameScheduler::new(next_mode.scheduler_period(), FRAME_MARGIN);
++                head.scheduler = next_mode.build_scheduler();
+                 head.mode = next_mode;
+                 {
+                     let mut ipc_outputs = self.ipc_outputs.lock().unwrap();
+@@ -1671,7 +1689,7 @@ impl Ferrion {
+         Ok(())
+     }
+ 
+-    fn on_flip_complete(&mut self, flip: FlipCompletion) -> anyhow::Result<()> {
++    fn on_flip_complete(&mut self, niri: &mut Niri, flip: FlipCompletion) -> anyhow::Result<()> {
+         let matched = self.native.complete_flip_for(flip.crtc)?;
+         let Some(head) = self.heads.iter_mut().find(|head| head.crtc == flip.crtc) else {
+             warn!("ignoring stale page flip completion for crtc {}", flip.crtc);
+@@ -1693,8 +1711,13 @@ impl Ferrion {
+         }
+         head.consecutive_flip_busy = 0;
+         let present_us = flip.completed_us.saturating_sub(pending.started_us);
++        let period_ns = head
++            .mode
++            .scheduler_period()
++            .as_nanos()
++            .min(u128::from(u64::MAX)) as u64;
+         info!(
+-            "FERRION_FRAME frame={} started_us={} completed_us={} mode=flip composite_us={} sync_wait_us={} copy_us={} readback_us={} present_us={} output={}",
++            "FERRION_FRAME frame={} started_us={} completed_us={} mode=flip composite_us={} sync_wait_us={} copy_us={} readback_us={} present_us={} output={} clock_now_ns={} target_ns={} period_ns={}",
+             pending.frame,
+             pending.started_us,
+             flip.completed_us,
+@@ -1703,7 +1726,10 @@ impl Ferrion {
+             pending.copy_us,
+             pending.readback_us,
+             present_us,
+-            head.output.name()
++            head.output.name(),
++            pending.clock_now_ns,
++            pending.target_ns,
++            period_ns
+         );
+         for read_us in pending.inputs {
+             info!(
+@@ -1712,6 +1738,9 @@ impl Ferrion {
+             );
+         }
+         let presentation_time = Duration::from_micros(flip.tv_us);
++        if let Some(output_state) = niri.output_state.get_mut(&head.output) {
++            output_state.frame_clock.presented(presentation_time);
++        }
+         pending.feedbacks.presented::<_, smithay::utils::Monotonic>(
+             presentation_time,
+             head.mode
+@@ -1812,7 +1841,12 @@ impl Ferrion {
+         Ok(false)
+     }
+ 
+-    pub fn render(&mut self, niri: &mut Niri, output: &Output) -> RenderResult {
++    pub fn render(
++        &mut self,
++        niri: &mut Niri,
++        output: &Output,
++        target_presentation_time: Duration,
++    ) -> RenderResult {
+         let Some(head_idx) = self.head_index(output) else {
+             return RenderResult::Skipped;
+         };
+@@ -1832,11 +1866,19 @@ impl Ferrion {
+             output_state.redraw_state = RedrawState::Queued;
+             return RenderResult::Skipped;
+         }
++        let clock_now_ns = get_monotonic_time()
++            .as_nanos()
++            .min(u128::from(u64::MAX)) as u64;
++        let target_ns = target_presentation_time
++            .as_nanos()
++            .min(u128::from(u64::MAX)) as u64;
+         let started = Instant::now();
+-        let result = self.render_frame(niri, output, head_idx, started);
++        let result = self.render_frame(niri, output, head_idx, started, clock_now_ns, target_ns);
+         match result {
+             Ok(result) => {
+-                if !matches!(self.heads[head_idx].pacing, Pacing::FlipPending(_)) {
++                if result == RenderResult::Submitted
++                    && !matches!(self.heads[head_idx].pacing, Pacing::FlipPending(_))
++                {
+                     self.heads[head_idx]
+                         .scheduler
+                         .record_render(started.elapsed());
+@@ -1893,6 +1935,8 @@ impl Ferrion {
+         output: &Output,
+         head_idx: usize,
+         frame_started: Instant,
++        clock_now_ns: u64,
++        target_ns: u64,
+     ) -> anyhow::Result<RenderResult> {
+         assert!(!self.change_pending);
+         let software_cursor = self.update_cursor(niri, head_idx)?;
+@@ -2000,6 +2044,8 @@ impl Ferrion {
+                 sync_wait_us,
+                 copy_us,
+                 readback_us,
++                clock_now_ns,
++                target_ns,
+                 inputs,
+                 feedbacks,
+                 swapchain_slot: Some((swapchain_gen, slot_idx)),
+@@ -2083,6 +2129,8 @@ impl Ferrion {
+                 sync_wait_us,
+                 copy_us,
+                 readback_us,
++                clock_now_ns,
++                target_ns,
+                 inputs,
+                 feedbacks,
+                 swapchain_slot: None,
+@@ -2090,9 +2138,22 @@ impl Ferrion {
+             return Ok(RenderResult::Submitted);
+         }
+         let presentation_time = get_monotonic_time();
++        let refresh = head
++            .mode
++            .refresh_interval
++            .map(Refresh::Fixed)
++            .unwrap_or(Refresh::Unknown);
++        let period_ns = head
++            .mode
++            .scheduler_period()
++            .as_nanos()
++            .min(u128::from(u64::MAX)) as u64;
++        if let Some(output_state) = niri.output_state.get_mut(output) {
++            output_state.frame_clock.presented(presentation_time);
++        }
+         let present_us = presented.completed_us.saturating_sub(presented.started_us);
+         info!(
+-            "FERRION_FRAME frame={} started_us={} completed_us={} mode={} composite_us={} sync_wait_us={} copy_us={} readback_us={} present_us={} output={}",
++            "FERRION_FRAME frame={} started_us={} completed_us={} mode={} composite_us={} sync_wait_us={} copy_us={} readback_us={} present_us={} output={} clock_now_ns={} target_ns={} period_ns={}",
+             frame_no,
+             presented.started_us,
+             presented.completed_us,
+@@ -2102,7 +2163,10 @@ impl Ferrion {
+             copy_us,
+             readback_us,
+             present_us,
+-            output_name
++            output_name,
++            clock_now_ns,
++            target_ns,
++            period_ns
+         );
+         for read_us in self.pending_inputs.drain(..) {
+             info!(
+@@ -2113,7 +2177,7 @@ impl Ferrion {
+         let mut feedbacks = feedbacks;
+         feedbacks.presented::<_, smithay::utils::Monotonic>(
+             presentation_time,
+-            Refresh::Unknown,
++            refresh,
+             frame_no,
+             wp_presentation_feedback::Kind::empty(),
+         );
+diff --git a/src/backend/mod.rs b/src/backend/mod.rs
+index fb39e26c..fa7dfa81 100644
+--- a/src/backend/mod.rs
++++ b/src/backend/mod.rs
+@@ -143,7 +143,7 @@ impl Backend {
+             #[cfg(feature = "winit")]
+             Backend::Winit(winit) => winit.render(niri, output),
+             #[cfg(feature = "ferrion")]
+-            Backend::Ferrion(ferrion) => ferrion.render(niri, output),
++            Backend::Ferrion(ferrion) => ferrion.render(niri, output, target_presentation_time),
+             Backend::Headless(headless) => headless.render(niri, output),
+         }
+     }
