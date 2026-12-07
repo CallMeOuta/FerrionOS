@@ -1,18 +1,18 @@
-use alloc::sync::Arc;
+use alloc::{collections::VecDeque, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use hashbrown::{
     hash_map::{DefaultHashBuilder, Entry},
     HashMap,
 };
 use smallvec::SmallVec;
-use syscall::{data::GlobalSchemes, EAGAIN, EINTR};
+use syscall::{data::GlobalSchemes, EAGAIN, EINTR, EINVAL};
 
 use crate::{
     context,
     scheme::{self, FileHandle, SchemeExt, SchemeId},
     sync::{
-        CleanLockToken, LockToken, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, WaitQueue, L0,
-        L1, L2,
+        CleanLockToken, LockToken, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        WaitCondition, L0, L1, L2,
     },
     syscall::{
         data::Event,
@@ -26,6 +26,8 @@ int_like!(EventQueueId, AtomicEventQueueId, usize, AtomicUsize);
 
 const MAX_EVENT_REGISTRATIONS: usize = 65_536;
 const MAX_EVENT: usize = 8;
+const RECEIVE_BATCH_CAP: usize = 16;
+const MAX_PENDING_REPEATS: u32 = 4096;
 const STAMP_FLAGS: [EventFlags; 4] = [
     EventFlags::EVENT_READ,
     EventFlags::EVENT_WRITE,
@@ -40,6 +42,8 @@ const MAX_TRIGGER_PASSES: usize = (MAX_EVENT_REGISTRATIONS * STAMP_FLAGS.len()) 
 
 static NEXT_TRIGGER_SEQ: AtomicU64 = AtomicU64::new(1);
 static TRIGGER_BOUND_LOGGED: AtomicBool = AtomicBool::new(false);
+static EVENT_QUEUE_OVERFLOW_LOGGED: AtomicBool = AtomicBool::new(false);
+static EVENT_REPEAT_CAP_LOGGED: AtomicBool = AtomicBool::new(false);
 
 fn next_trigger_seq() -> u64 {
     let seq = NEXT_TRIGGER_SEQ.fetch_add(1, Ordering::SeqCst);
@@ -71,21 +75,291 @@ impl Drop for EventQueueSlot {
     }
 }
 
+struct EventRegSlot(Arc<AtomicUsize>);
+
+impl EventRegSlot {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Result<Self> {
+        counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_EVENT_REGISTRATIONS).then_some(n + 1)
+            })
+            .map_err(|_| Error::new(ENOMEM))?;
+        Ok(Self(Arc::clone(counter)))
+    }
+}
+
+impl Drop for EventRegSlot {
+    fn drop(&mut self) {
+        let prev = self.0.fetch_sub(1, Ordering::Release);
+        assert!(prev > 0);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingEvent {
+    event: Event,
+    repeats: u32,
+}
+
+struct PendingEvents {
+    order: VecDeque<usize>,
+    by_id: HashMap<usize, PendingEvent>,
+}
+
+impl PendingEvents {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            by_id: HashMap::with_hasher(DefaultHashBuilder::new()),
+        }
+    }
+}
+
+struct PendingEventQueue {
+    inner: Mutex<L2, PendingEvents>,
+    condition: WaitCondition,
+}
+
+impl PendingEventQueue {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(PendingEvents::new()),
+            condition: WaitCondition::new(),
+        }
+    }
+
+    fn is_currently_empty(&self, token: &mut CleanLockToken) -> bool {
+        let inner = self.inner.lock(token.token());
+        assert_eq!(inner.order.len(), inner.by_id.len());
+        inner.order.is_empty()
+    }
+
+    fn clear(&self, token: &mut CleanLockToken) -> usize {
+        let mut inner = self.inner.lock(token.token());
+        assert_eq!(inner.order.len(), inner.by_id.len());
+        let count = inner.order.len();
+        inner.order.clear();
+        inner.by_id.clear();
+        count
+    }
+
+    fn purge_id(&self, id: usize, token: &mut CleanLockToken) {
+        let mut inner = self.inner.lock(token.token());
+        assert_eq!(inner.order.len(), inner.by_id.len());
+        if inner.by_id.remove(&id).is_some() {
+            inner.order.retain(|&queued_id| queued_id != id);
+        }
+        assert_eq!(inner.order.len(), inner.by_id.len());
+    }
+
+    fn reserve_for_registration(
+        &self,
+        reg_count: usize,
+        token: &mut CleanLockToken,
+    ) -> Result<()> {
+        let mut inner = self.inner.lock(token.token());
+        assert_eq!(inner.order.len(), inner.by_id.len());
+        let target = inner
+            .by_id
+            .len()
+            .saturating_add(reg_count)
+            .saturating_add(1)
+            .min(MAX_EVENT_REGISTRATIONS);
+        let by_id_add = target.saturating_sub(inner.by_id.len());
+        let order_add = target.saturating_sub(inner.order.len());
+        crate::percpu::user_charged(|| inner.by_id.try_reserve(by_id_add))
+            .map_err(|_| Error::new(ENOMEM))?;
+        crate::percpu::user_charged(|| inner.order.try_reserve(order_add))
+            .map_err(|_| Error::new(ENOMEM))?;
+        assert!(inner.by_id.capacity() >= target);
+        assert!(inner.order.capacity() >= target);
+        Ok(())
+    }
+
+    fn send_coalesced_locked(&self, event: Event, mut token: LockToken<'_, L1>) -> (bool, bool) {
+        let (should_notify, new_or_flags, repeat_incremented) = {
+            let mut inner = self.inner.lock(token.token());
+            assert_eq!(inner.order.len(), inner.by_id.len());
+            if let Some(existing) = inner.by_id.get_mut(&event.id) {
+                let prev_flags = existing.event.flags;
+                existing.event.flags |= event.flags;
+                existing.event.data = event.data;
+                let repeat_incremented = if existing.repeats < MAX_PENDING_REPEATS {
+                    existing.repeats += 1;
+                    true
+                } else {
+                    if !EVENT_REPEAT_CAP_LOGGED.swap(true, Ordering::Relaxed) {
+                        warn!(
+                            "event::PendingEventQueue repeat cap reached: id={} cap={}",
+                            event.id, MAX_PENDING_REPEATS
+                        );
+                    }
+                    false
+                };
+                (true, existing.event.flags != prev_flags, repeat_incremented)
+            } else if inner.by_id.len() < inner.by_id.capacity()
+                && inner.order.len() < inner.order.capacity()
+            {
+                inner
+                    .by_id
+                    .insert(event.id, PendingEvent { event, repeats: 0 });
+                inner.order.push_back(event.id);
+                assert_eq!(inner.order.len(), inner.by_id.len());
+                (true, true, false)
+            } else {
+                if !EVENT_QUEUE_OVERFLOW_LOGGED.swap(true, Ordering::Relaxed) {
+                    warn!(
+                        "event::PendingEventQueue capacity clamp reached: pending={} cap={}",
+                        inner.by_id.len(),
+                        inner.by_id.capacity()
+                    );
+                }
+                (false, false, false)
+            }
+        };
+        if should_notify {
+            self.condition.notify_locked(token);
+        }
+        (new_or_flags, repeat_incremented)
+    }
+
+    fn receive_into_user(
+        &self,
+        buf: UserSliceWo,
+        block: bool,
+        reason: &'static str,
+        token: &mut CleanLockToken,
+    ) -> Result<usize> {
+        loop {
+            let inner = self.inner.lock(token.token());
+            let (mut inner, mut token) = inner.into_split();
+            assert_eq!(inner.order.len(), inner.by_id.len());
+
+            if inner.order.is_empty() {
+                if block {
+                    if !self.condition.wait_inner(inner, reason, &mut token) {
+                        return Err(Error::new(EINTR));
+                    }
+                    continue;
+                } else if buf.is_empty() {
+                    return Ok(0);
+                } else if buf.len() < size_of::<Event>() {
+                    return Err(Error::new(EINVAL));
+                } else {
+                    return Err(Error::new(EAGAIN));
+                }
+            }
+
+            let mut total_bytes = 0usize;
+            let mut rem = Some(buf);
+            let zero_event = Event {
+                id: 0,
+                flags: EventFlags::empty(),
+                data: 0,
+            };
+
+            while let Some(dst) = rem {
+                let max_events = (dst.len() / size_of::<Event>()).min(RECEIVE_BATCH_CAP);
+                if max_events == 0 || inner.order.is_empty() {
+                    break;
+                }
+                let mut batch = [zero_event; RECEIVE_BATCH_CAP];
+                let mut filled = 0usize;
+                for &id in inner.order.iter() {
+                    let pending = inner
+                        .by_id
+                        .get(&id)
+                        .expect("pending event id missing from map");
+                    let avail = (pending.repeats as usize) + 1;
+                    let take = avail.min(max_events - filled);
+                    for slot in &mut batch[filled..filled + take] {
+                        *slot = pending.event;
+                    }
+                    filled += take;
+                    if filled == max_events {
+                        break;
+                    }
+                }
+                assert!(filled > 0 && filled <= max_events);
+                let byte_len = filled * size_of::<Event>();
+                let batch_bytes = unsafe {
+                    core::slice::from_raw_parts(batch.as_ptr().cast::<u8>(), byte_len)
+                };
+                let copied = match dst.copy_common_bytes_from_slice(batch_bytes) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        if total_bytes > 0 {
+                            return Ok(total_bytes);
+                        }
+                        return Err(err);
+                    }
+                };
+                let popped = copied / size_of::<Event>();
+                let mut to_consume = popped;
+                while to_consume > 0 {
+                    let front_id = *inner
+                        .order
+                        .front()
+                        .expect("pending event order underflow");
+                    let avail = {
+                        let pending = inner
+                            .by_id
+                            .get(&front_id)
+                            .expect("pending event id missing from map");
+                        (pending.repeats as usize) + 1
+                    };
+                    if to_consume >= avail {
+                        to_consume -= avail;
+                        let id = inner
+                            .order
+                            .pop_front()
+                            .expect("pending event order underflow");
+                        let removed = inner.by_id.remove(&id);
+                        assert!(removed.is_some());
+                    } else {
+                        let pending = inner
+                            .by_id
+                            .get_mut(&front_id)
+                            .expect("pending event id missing from map");
+                        pending.repeats -= to_consume as u32;
+                        to_consume = 0;
+                    }
+                }
+                assert_eq!(inner.order.len(), inner.by_id.len());
+                total_bytes += copied;
+                if popped < filled {
+                    break;
+                }
+                rem = dst.advance(copied);
+            }
+
+            return Ok(total_bytes);
+        }
+    }
+}
+
 pub struct EventQueue {
     id: EventQueueId,
-    queue: WaitQueue<Event>,
+    queue: PendingEventQueue,
     timeout_opt: Mutex<L1, Option<usize>>,
+    reg_count: Arc<AtomicUsize>,
     _owner_slot: EventQueueSlot,
 }
 
 impl EventQueue {
-    pub fn new(id: EventQueueId, owner_slot: EventQueueSlot) -> EventQueue {
-        EventQueue {
-            id,
-            queue: WaitQueue::new(),
-            timeout_opt: Mutex::new(None),
-            _owner_slot: owner_slot,
-        }
+    pub fn try_new(id: EventQueueId, owner_slot: EventQueueSlot) -> Result<Arc<EventQueue>> {
+        let reg_count = crate::percpu::user_charged(|| Arc::try_new(AtomicUsize::new(0)))
+            .map_err(|_| Error::new(ENOMEM))?;
+        crate::percpu::user_charged(|| {
+            Arc::try_new(EventQueue {
+                id,
+                queue: PendingEventQueue::new(),
+                timeout_opt: Mutex::new(None),
+                reg_count,
+                _owner_slot: owner_slot,
+            })
+        })
+        .map_err(|_| Error::new(ENOMEM))
     }
 
     pub fn is_currently_empty(&self, token: &mut CleanLockToken) -> bool {
@@ -207,13 +481,23 @@ impl EventQueue {
                 flags: event.flags,
                 data: event.data,
             };
-            let prev = register(RegKey { scheme, number }, queue_key, reg_val, token)?;
+            if !event.flags.is_empty() {
+                self.queue
+                    .reserve_for_registration(self.reg_count.load(Ordering::Acquire), token)?;
+            }
+            let prev = register(
+                RegKey { scheme, number },
+                queue_key,
+                reg_val,
+                &self.reg_count,
+                token,
+            )?;
 
             let flags = match sync(RegKey { scheme, number }, token) {
                 Ok(flags) => flags,
                 Err(err) => {
                     if event.flags.is_empty() {
-                        self.queue.retain(|queued| queued.id != event.id, token);
+                        self.queue.purge_id(event.id, token);
                     } else {
                         restore_registration(
                             &RegKey { scheme, number },
@@ -227,13 +511,13 @@ impl EventQueue {
                 }
             };
             if event.flags.is_empty() || prev.is_some() {
-                self.queue.retain(|queued| queued.id != event.id, token);
+                self.queue.purge_id(event.id, token);
             }
             if !event.flags.is_empty() {
                 let always_deliver = EventFlags::EVENT_HUP | EventFlags::EVENT_ERR;
                 let common_flags = flags & (event.flags | always_deliver);
                 if !common_flags.is_empty() {
-                    self.queue.send_locked(
+                    let _ = self.queue.send_coalesced_locked(
                         Event {
                             id: event.id,
                             flags: common_flags,
@@ -305,10 +589,11 @@ struct RegEntry {
     flags: EventFlags,
     data: usize,
     stamps: [AtomicU64; STAMP_FLAGS.len()],
+    _reg_slot: EventRegSlot,
 }
 
 impl RegEntry {
-    fn new(val: RegValue, init_seq: u64) -> Self {
+    fn new(val: RegValue, init_seq: u64, reg_slot: EventRegSlot) -> Self {
         Self {
             flags: val.flags,
             data: val.data,
@@ -318,6 +603,7 @@ impl RegEntry {
                 AtomicU64::new(init_seq),
                 AtomicU64::new(init_seq),
             ],
+            _reg_slot: reg_slot,
         }
     }
 
@@ -338,6 +624,7 @@ pub fn register(
     reg_key: RegKey,
     queue_key: QueueKey,
     entry_val: RegValue,
+    reg_count: &Arc<AtomicUsize>,
     token: &mut CleanLockToken,
 ) -> Result<Option<RegValue>> {
     let mut registry = REGISTRY.write(token.token());
@@ -373,18 +660,20 @@ pub fn register(
                 if entry.len() >= MAX_EVENT_REGISTRATIONS {
                     return Err(Error::new(ENOMEM));
                 }
+                let reg_slot = EventRegSlot::acquire(reg_count)?;
                 crate::percpu::user_charged(|| entry.try_reserve(1))
                     .map_err(|_| Error::new(ENOMEM))?;
                 let init_seq = initial_trigger_stamp();
-                entry.insert(queue_key, RegEntry::new(entry_val, init_seq));
+                entry.insert(queue_key, RegEntry::new(entry_val, init_seq, reg_slot));
                 None
             }
         }
         Entry::Vacant(vac) => {
+            let reg_slot = EventRegSlot::acquire(reg_count)?;
             let mut inner = HashMap::default();
             crate::percpu::user_charged(|| inner.try_reserve(1)).map_err(|_| Error::new(ENOMEM))?;
             let init_seq = initial_trigger_stamp();
-            inner.insert(queue_key, RegEntry::new(entry_val, init_seq));
+            inner.insert(queue_key, RegEntry::new(entry_val, init_seq, reg_slot));
             vac.insert(inner);
             None
         }
@@ -542,7 +831,7 @@ fn trigger_inner(
         };
 
         todo.push(queue_key.queue);
-        queue.queue.send_locked(event, token.token());
+        let _ = queue.queue.send_coalesced_locked(event, token.token());
         if let Some(queue) = Arc::into_inner(queue) {
             queue.into_drop(token.token());
         }
