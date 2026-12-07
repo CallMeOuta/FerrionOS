@@ -17,6 +17,12 @@ pub const NETWORK_SCHEMES: [&str; 5] = ["ip", "icmp", "tcp", "udp", "netstatus"]
 
 pub const AUDIO_SCHEMES: [&str; 1] = ["audio"];
 
+pub const GPU_SCHEME_PREFIX: &str = "gpu.";
+
+pub fn is_gpu_scheme(name: &str) -> bool {
+    name.starts_with(GPU_SCHEME_PREFIX) && name.len() > GPU_SCHEME_PREFIX.len()
+}
+
 pub const MANIFEST_DIR: &str = "/usr/share/ferrion/apps";
 
 pub const GRANTS_DIR: &str = "/var/lib/ferrion/grants";
@@ -105,6 +111,10 @@ system holds only what the session was given. Every path keeps its real name.
                      client: windows, input to its own windows, paste with
                      focus; no capture, input emulation, clipboard monitoring,
                      layer surfaces or lock; it can see the person's idle state.
+  --gpu              PROGRAM gets the caller's gpu.* render schemes. WARNING: with
+                     --gpu a session sends opaque command streams to the GPU driver
+                     and host renderer; per-handle and per-uid quotas bound it, not
+                     isolation.
 Options may repeat; ferrion-run holds at most 32 folders and files.
 
 Besides these, every session gets read-only /usr, /bin and /lib (executable),
@@ -127,9 +137,9 @@ is not listed. The namespace holds the `file` scheme
 of the session, a session-private `shm` prefix (each session's shared-memory
 objects live under its own prefix and it cannot reach any object outside it),
 and event, memory, pipe, time, rand, null, zero, sys, proc,
-uds_stream, uds_dgram, eventfd and timerfd, plus the network schemes and pty as
-above; never sudo, file-scope, debug, log, chan, audio, the display schemes or
-a disk. Through sys PROGRAM still reads the list of processes and the paths of the
+uds_stream, uds_dgram, eventfd and timerfd, plus the network schemes, pty and
+gpu.* as above; never sudo, file-scope, debug, log, chan, audio, the display
+schemes or a disk. Through sys PROGRAM still reads the list of processes and the paths of the
 descriptors every process holds. PROGRAM's environment holds PATH, TERM, LANG,
 LC_ALL, LC_CTYPE, TZ, COLUMNS, LINES, USER, LOGNAME, HOME, TMPDIR and the --env
 variables, nothing else. It starts in the caller's folder when that folder is in
@@ -147,12 +157,12 @@ canonical system path of PROGRAM (/usr or /bin) replaces profiles: grants come
 from the intersection of that manifest and /var/lib/ferrion/grants/<uid>.toml
 (root-owned; missing file uses class defaults, malformed file is refused).
 Under a manifest, --files, --exec-written, --read-only, --clone, --pty,
---display and --pass-fd are refused; HOME is a persistent per-app folder
+--display, --gpu and --pass-fd are refused; HOME is a persistent per-app folder
 (~/.local/share/ferrion/apps/<id>/home, executable only when code-exec-written
 is declared and granted; shared user folders stay non-executable);
 granted folders are advertised in XDG_*_DIR and $HOME/.config/user-dirs.dirs;
 display grants the compositor's Wayland socket as wayland-0 in a private
-XDG_RUNTIME_DIR; network-internet gates ip, icmp, tcp, udp and netstatus (network-local
+XDG_RUNTIME_DIR; gpu gates gpu.* render schemes; network-internet gates ip, icmp, tcp, udp and netstatus (network-local
 and network-loopback-shared fail closed until netstack views land);
 audio-playback gates the audio scheme (capture still requires audiod's grant);
 sudo is never passed.
@@ -198,6 +208,7 @@ pub struct Options {
     pub pty: bool,
     pub pass_fd: Option<usize>,
     pub display: bool,
+    pub gpu: bool,
     pub grants: Vec<(GrantKind, PathBuf)>,
     pub env: Vec<OsString>,
     pub program: OsString,
@@ -256,6 +267,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
     let mut pty = false;
     let mut pass_fd = None;
     let mut display = false;
+    let mut gpu = false;
     let mut grants = Vec::new();
     let mut env = Vec::new();
     let program = loop {
@@ -293,6 +305,10 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
                 display = true;
                 continue;
             }
+            Some("--gpu") => {
+                gpu = true;
+                continue;
+            }
             Some("--env") => {
                 let name = args.next().ok_or("--env needs a variable name")?;
                 env.push(name);
@@ -324,6 +340,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
         pty,
         pass_fd,
         display,
+        gpu,
         grants,
         env,
         program,
@@ -372,6 +389,7 @@ pub struct ManifestPolicy {
     pub allow_network: bool,
     pub allow_audio: bool,
     pub allow_display: bool,
+    pub allow_gpu: bool,
     pub granted_folders: Vec<(&'static str, &'static str, &'static str)>,
     pub allow_home: bool,
     pub allow_exec_written: bool,
@@ -392,7 +410,12 @@ pub fn manifest_policy(
     options: &Options,
     resolved_exec: PathBuf,
 ) -> Result<ManifestPolicy, String> {
-    if !options.grants.is_empty() || options.pty || options.display || options.pass_fd.is_some() {
+    if !options.grants.is_empty()
+        || options.pty
+        || options.display
+        || options.gpu
+        || options.pass_fd.is_some()
+    {
         return Err(format!(
             "grants for {} come from the grant record, not command-line flags",
             manifest.id
@@ -402,6 +425,7 @@ pub fn manifest_policy(
         effective_grant(manifest, grants, "network-internet") && !options.no_network;
     let allow_audio = effective_grant(manifest, grants, "audio-playback");
     let allow_display = effective_grant(manifest, grants, "display");
+    let allow_gpu = effective_grant(manifest, grants, "gpu");
     let granted_folders = FOLDER_CAPABILITIES
         .iter()
         .copied()
@@ -416,6 +440,7 @@ pub fn manifest_policy(
         allow_network,
         allow_audio,
         allow_display,
+        allow_gpu,
         granted_folders,
         allow_home,
         allow_exec_written,
@@ -453,6 +478,7 @@ pub fn child_schemes(
     allow_sudo: bool,
     pty: bool,
     allow_audio: bool,
+    allow_gpu: bool,
 ) -> Vec<String> {
     caller
         .iter()
@@ -463,6 +489,7 @@ pub fn child_schemes(
                 || (allow_sudo && name == "sudo")
                 || (pty && name == "pty")
                 || (allow_audio && AUDIO_SCHEMES.contains(&name))
+                || (allow_gpu && is_gpu_scheme(name))
         })
         .cloned()
         .collect()

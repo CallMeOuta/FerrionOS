@@ -96,6 +96,7 @@ schemes = [
   "file-scope",
   # Display schemes
   "display*",
+  "gpu*",
   # Other schemes
   "proc",
   "pty",

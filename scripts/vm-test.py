@@ -10594,6 +10594,12 @@ def test_gpu_gbm(vm, args):
                   f"{bo_line.group(1)}, {export_line.group(1)}, {passed} checks passed")
 
 
+def test_gpu_grant(vm, args):
+    """GP12c gpu-grant (use --config mesa-cpu on x86_64): verifies Option 1 user login gpu.* access, CPU fallback with zero Venus submits and zero errors under default ferrion-run and agent sessions, opt-in --gpu, nested anti-widening (exit 125), and manifest [capabilities.gpu] grant and revocation."""
+    from gpu_grant import test_gpu_grant as check
+    return check(vm, args, fenced_run, read_user_uid, SCOPE_SCHEMES)
+
+
 def test_gpu_hostile(vm, args):
     """Logs in as root on the serial console and runs gpu-probe-hostile on gpu=venus (use --config mesa-cpu on x86_64): sends malformed, overflowing, out-of-bounds, KMS-on-render, cross-scheme PRIME/syncobj, read-only write mmap, double-close, closed-context and closed-syncobj-table sync-file requests, then runs gpu-scanout and gpu-share in the same boot to prove the driver stays healthy."""
     tag = "gpu-probe-hostile"
@@ -14560,6 +14566,7 @@ TESTS["gpu-flip"] = test_gpu_flip
 TESTS["gpu-share"] = test_gpu_share
 TESTS["gpu-scanout"] = test_gpu_scanout
 TESTS["gpu-hostile"] = test_gpu_hostile
+TESTS["gpu-grant"] = test_gpu_grant
 TESTS["gpu-gbm"] = test_gpu_gbm
 TESTS["vk-exact"] = test_vk_exact
 TESTS["wgpu-headless"] = test_wgpu_headless
@@ -15373,7 +15380,7 @@ def main():
             elif name == "gpu-flip":
                 if not any(assignment.startswith("gpu=") for assignment in args.make):
                     make = ("gpu=virtio",)
-            elif name in ("vk-exact", "wgpu-headless"):
+            elif name in ("vk-exact", "wgpu-headless", "gpu-grant"):
                 if not any(assignment.startswith("gpu=") for assignment in args.make):
                     make = ("gpu=venus",)
                 run_args = argparse.Namespace(**{**vars(args), "trace": [*args.trace, *VK_EXACT_TRACE]})

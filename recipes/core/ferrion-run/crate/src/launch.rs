@@ -18,8 +18,8 @@ use crate::sessions::{CLONE_PREFIX, PID, clone_dirs, state_root};
 use crate::{
     FOLDER_CAPABILITIES, GrantKind, LaunchPolicy, ManifestPolicy, NESTED_LIVENESS_POLL_MS, Options,
     PASSED_VARIABLES, SYSTEM_DATA_PATHS, SYSTEM_EXEC_PATHS, check_pass_fd, check_stdio,
-    child_schemes, format_user_dirs, is_valid_wayland_display, new_handles, parse_snapshot,
-    to_close,
+    child_schemes, format_user_dirs, is_gpu_scheme, is_valid_wayland_display, new_handles,
+    parse_snapshot, to_close,
 };
 
 const SCOPE_SERVICE: &str = "/scheme/file-scope/new";
@@ -702,6 +702,9 @@ fn prepare_nested_session(
             if p.allow_audio && !caller.iter().any(|s| s == "audio") {
                 return Err("wider-than-parent: audio".to_owned());
             }
+            if p.allow_gpu && !caller.iter().any(|s| is_gpu_scheme(s)) {
+                return Err("wider-than-parent: gpu".to_owned());
+            }
             if p.allow_display && std::env::var_os("WAYLAND_DISPLAY").is_some() {
                 Some(
                     validate_display_socket()
@@ -717,6 +720,9 @@ fn prepare_nested_session(
             }
             if *allow_sudo && !caller.iter().any(|s| s == "sudo") {
                 return Err("wider-than-parent: sudo".to_owned());
+            }
+            if options.gpu && !caller.iter().any(|s| is_gpu_scheme(s)) {
+                return Err("wider-than-parent: gpu".to_owned());
             }
             if options.display {
                 Some(
@@ -1415,14 +1421,35 @@ fn launch(
     pending: PendingSession,
     prepared: &mut Prepared,
 ) -> Outcome {
-    let (withhold_network, allow_sudo, pty, allow_audio, manifest_mode) = match policy {
-        LaunchPolicy::Manifest(p) => (!p.allow_network, false, false, p.allow_audio, true),
+    let (withhold_network, allow_sudo, pty, allow_audio, allow_gpu, manifest_mode) = match policy {
+        LaunchPolicy::Manifest(p) => (
+            !p.allow_network,
+            false,
+            false,
+            p.allow_audio,
+            p.allow_gpu,
+            true,
+        ),
         LaunchPolicy::Legacy {
             withhold_network,
             allow_sudo,
-        } => (*withhold_network, *allow_sudo, options.pty, false, false),
+        } => (
+            *withhold_network,
+            *allow_sudo,
+            options.pty,
+            false,
+            options.gpu,
+            false,
+        ),
     };
-    let schemes = child_schemes(caller, withhold_network, allow_sudo, pty, allow_audio);
+    let schemes = child_schemes(
+        caller,
+        withhold_network,
+        allow_sudo,
+        pty,
+        allow_audio,
+        allow_gpu,
+    );
     let mut proxy = match pending.configure(&prepared.scope) {
         Ok(proxy) => proxy,
         Err(reason) => return Outcome::Refused(reason),
