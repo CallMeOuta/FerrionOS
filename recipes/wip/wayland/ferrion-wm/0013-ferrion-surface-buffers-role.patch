@@ -1,0 +1,188 @@
+From: FerrionOS contributors <contributors@ferrion.invalid>
+Subject: [PATCH] ferrion: Log surface role and root toplevel app_id
+
+Walk subsurface parents with a bounded depth limit so FERRION_SURFACE_BUFFERS
+records role=toplevel|subsurface|other and the owning root toplevel's app_id
+and title for Wayland subsurfaces such as Firefox's WebRender surface.
+---
+--- a/src/backend/ferrion_syncobj.rs
++++ b/src/backend/ferrion_syncobj.rs
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+-// Added for FerrionOS on 2026-11-26, modified 2026-11-28, 2026-11-29, to niri's backend interface.
++// Added for FerrionOS on 2026-11-26, modified 2026-11-28, 2026-11-29, 2026-12-06, to niri's backend interface.
+ use std::cell::RefCell;
+ use std::collections::HashMap;
+ use std::ffi::CString;
+@@ -23,7 +23,7 @@
+     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak as WlWeak,
+ };
+ use smithay::wayland::compositor::{
+-    add_blocker, add_destruction_hook, add_pre_commit_hook, remove_destruction_hook,
++    add_blocker, add_destruction_hook, add_pre_commit_hook, get_parent, remove_destruction_hook,
+     remove_pre_commit_hook, with_states, Blocker, BlockerState, BufferAssignment, Cacheable,
+     CompositorHandler, HookId, SurfaceAttributes,
+ };
+@@ -41,6 +41,7 @@
+ pub const MAX_BLOCKED_COMMITS_PER_SURFACE: usize = 4;
+ pub const MAX_PENDING_ACQUIRE_WAITERS_PER_CLIENT: usize = 16;
+ pub const MAX_TRACKED_SURFACES: usize = 1024;
++pub const MAX_SUBSURFACE_PARENT_DEPTH: usize = 16;
+ 
+ const _: () = assert!(
+     MAX_TOTAL_CLIENT_DMABUFS + MAX_DMABUF_FBS_PER_HEAD * MAX_OUTPUTS <= DRIVER_MAX_BLOBS_PER_HANDLE
+@@ -281,11 +282,42 @@
+ #[derive(Debug, Default)]
+ struct SurfaceBufferStats {
+     client_id: Option<ClientId>,
++    role: &'static str,
+     title: String,
+     app_id: String,
+     dmabuf_commits: u64,
+     shm_commits: u64,
+     other_commits: u64,
++}
++
++fn surface_role_and_toplevel(surface: &WlSurface) -> (&'static str, Option<String>, Option<String>) {
++    let mut root = surface.clone();
++    let mut depth: usize = 0;
++    while depth < MAX_SUBSURFACE_PARENT_DEPTH {
++        let Some(parent) = get_parent(&root) else {
++            break;
++        };
++        root = parent;
++        depth += 1;
++    }
++    let (has_toplevel, title, app_id) = with_states(&root, |states| {
++        match states
++            .data_map
++            .get::<XdgToplevelSurfaceData>()
++            .and_then(|data| data.lock().ok())
++        {
++            Some(data) => (true, data.title.clone(), data.app_id.clone()),
++            None => (false, None, None),
++        }
++    });
++    let role = if depth > 0 {
++        "subsurface"
++    } else if has_toplevel {
++        "toplevel"
++    } else {
++        "other"
++    };
++    (role, title, app_id)
+ }
+ 
+ pub struct FerrionSyncobjState {
+@@ -461,7 +493,7 @@
+ 
+     pub fn on_surface_committed(&mut self, surface: &WlSurface) {
+         let surf_id = surface.id();
+-        let (action, buf_kind, title, app_id, release_point) = with_states(surface, |states| {
++        let (action, buf_kind, release_point) = with_states(surface, |states| {
+             let (action, buf_kind) = {
+                 let mut guard = states.cached_state.get::<SurfaceAttributes>();
+                 match guard.current().buffer.as_ref() {
+@@ -472,19 +504,14 @@
+                     None => (BufferAction::Unchanged, None),
+                 }
+             };
+-            let (title, app_id) = states
+-                .data_map
+-                .get::<XdgToplevelSurfaceData>()
+-                .and_then(|data| data.lock().ok())
+-                .map(|data| (data.title.clone(), data.app_id.clone()))
+-                .unwrap_or((None, None));
+             let mut cached = states.cached_state.get::<SyncobjSurfaceCachedState>();
+             let current = cached.current();
+             let _ = mem::take(&mut current.buffer_action);
+             let release = current.release_point.take();
+-            (action, buf_kind, title, app_id, release)
++            (action, buf_kind, release)
+         });
+         if let Some(kind) = buf_kind {
++            let (role, title, app_id) = surface_role_and_toplevel(surface);
+             if self.surface_buffer_stats.contains_key(&surf_id)
+                 || self.surface_buffer_stats.len() < MAX_TRACKED_SURFACES
+             {
+@@ -495,11 +522,18 @@
+                 if stats.client_id.is_none() {
+                     stats.client_id = surface.client().map(|c| c.id());
+                 }
++                if stats.role.is_empty() || (stats.role == "other" && role != "other") {
++                    stats.role = role;
++                }
+                 if let Some(t) = title {
+-                    stats.title = t;
++                    if !t.is_empty() {
++                        stats.title = t;
++                    }
+                 }
+                 if let Some(a) = app_id {
+-                    stats.app_id = a;
++                    if !a.is_empty() {
++                        stats.app_id = a;
++                    }
+                 }
+                 match kind {
+                     Some(BufferType::Dma) => stats.dmabuf_commits += 1,
+@@ -554,38 +588,40 @@
+             .and_then(|cid| self.dmabuf_imports_by_client.get(cid))
+             .copied()
+             .unwrap_or(0);
++        let role = if stats.role.is_empty() {
++            "other"
++        } else {
++            stats.role
++        };
+         info!(
+-            "FERRION_SURFACE_BUFFERS title={:?} app_id={:?} dmabuf_commits={} shm_commits={} other_commits={} client_dmabuf_imports={}",
++            "FERRION_SURFACE_BUFFERS title={:?} app_id={:?} dmabuf_commits={} shm_commits={} other_commits={} client_dmabuf_imports={} role={}",
+             stats.title,
+             stats.app_id,
+             stats.dmabuf_commits,
+             stats.shm_commits,
+             stats.other_commits,
+             client_imports,
++            role,
+         );
+     }
+ 
+     pub fn on_any_surface_destroyed(&mut self, surface: &WlSurface) {
+         let surf_id = surface.id();
+         if let Some(mut stats) = self.surface_buffer_stats.remove(&surf_id) {
+-            with_states(surface, |states| {
+-                if let Some(data) = states
+-                    .data_map
+-                    .get::<XdgToplevelSurfaceData>()
+-                    .and_then(|d| d.lock().ok())
+-                {
+-                    if stats.title.is_empty() {
+-                        if let Some(ref t) = data.title {
+-                            stats.title = t.clone();
+-                        }
+-                    }
+-                    if stats.app_id.is_empty() {
+-                        if let Some(ref a) = data.app_id {
+-                            stats.app_id = a.clone();
+-                        }
+-                    }
+-                }
+-            });
++            let (role, title, app_id) = surface_role_and_toplevel(surface);
++            if stats.role.is_empty() || (stats.role == "other" && role != "other") {
++                stats.role = role;
++            }
++            if stats.title.is_empty() {
++                if let Some(t) = title {
++                    stats.title = t;
++                }
++            }
++            if stats.app_id.is_empty() {
++                if let Some(a) = app_id {
++                    stats.app_id = a;
++                }
++            }
+             self.log_surface_buffer_stats(&stats);
+         }
+     }

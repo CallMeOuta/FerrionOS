@@ -109,7 +109,7 @@ def parse_surface_buffers(wm_log):
     pattern = re.compile(
         r'FERRION_SURFACE_BUFFERS\s+title="([^"]*)"\s+app_id="([^"]*)"\s+'
         r"dmabuf_commits=(\d+)\s+shm_commits=(\d+)\s+other_commits=(\d+)\s+"
-        r"client_dmabuf_imports=(\d+)"
+        r"client_dmabuf_imports=(\d+)(?:\s+role=(\S+))?"
     )
     for match in pattern.finditer(wm_log):
         rows.append(
@@ -120,6 +120,7 @@ def parse_surface_buffers(wm_log):
                 "shm_commits": int(match.group(4)),
                 "other_commits": int(match.group(5)),
                 "client_dmabuf_imports": int(match.group(6)),
+                "role": match.group(7) or "",
             }
         )
     return rows

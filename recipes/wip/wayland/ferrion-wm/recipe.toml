@@ -24,6 +24,7 @@ patches = [
     "0010-ferrion-exact-pacing.patch",
     "0011-ferrion-surface-buffers.patch",
     "0012-ferrion-transform-cursor.patch",
+    "0013-ferrion-surface-buffers-role.patch",
 ]
 script = """
 mkdir -p ferrion-vendor
