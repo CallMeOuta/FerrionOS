@@ -159,6 +159,7 @@ pub struct AddrSpaceWrapper {
     pub used_by: LogicalCpuSet,
     pub pipe_count: Arc<AtomicUsize>,
     pub event_queue_count: Arc<AtomicUsize>,
+    pub proc_handle_count: Arc<AtomicUsize>,
     pub futex_waiters: AtomicUsize,
 }
 impl AddrSpaceWrapper {
@@ -172,6 +173,7 @@ impl AddrSpaceWrapper {
             used_by: LogicalCpuSet::empty(),
             pipe_count: Arc::new(AtomicUsize::new(0)),
             event_queue_count: Arc::new(AtomicUsize::new(0)),
+            proc_handle_count: Arc::new(AtomicUsize::new(0)),
             futex_waiters: AtomicUsize::new(0),
         }))
     }

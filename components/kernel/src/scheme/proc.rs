@@ -246,9 +246,49 @@ struct Handle {
     kind: ContextHandle,
 }
 
+const MAX_PROC_HANDLES_PER_PROCESS: usize = 4096;
+const MAX_PROC_HANDLES_TOTAL: usize = 65_536;
+
+struct ProcHandleSlot(Option<Arc<AtomicUsize>>);
+
+impl ProcHandleSlot {
+    fn acquire() -> Result<Self> {
+        let Ok(addrsp) = AddrSpace::current() else {
+            return Ok(Self(None));
+        };
+        let counter = Arc::clone(&addrsp.proc_handle_count);
+        counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_PROC_HANDLES_PER_PROCESS).then_some(n + 1)
+            })
+            .map_err(|_| Error::new(EMFILE))?;
+        Ok(Self(Some(counter)))
+    }
+
+    const fn untracked() -> Self {
+        Self(None)
+    }
+}
+
+impl Drop for ProcHandleSlot {
+    fn drop(&mut self) {
+        if let Some(ref counter) = self.0 {
+            let prev = counter.fetch_sub(1, Ordering::Release);
+            assert!(prev > 0);
+        }
+    }
+}
+
+struct TableEntry {
+    handle: Handle,
+    _slot: ProcHandleSlot,
+    user_counted: bool,
+}
+
 struct HandleTable {
-    map: HashMap<usize, Handle>,
+    map: HashMap<usize, TableEntry>,
     owned_filetables: usize,
+    user_handles: usize,
 }
 
 impl HandleTable {
@@ -256,51 +296,113 @@ impl HandleTable {
         Self {
             map: HashMap::with_hasher(DefaultHashBuilder::new()),
             owned_filetables: 0,
+            user_handles: 0,
         }
     }
 
     fn get(&self, id: &usize) -> Option<&Handle> {
-        self.map.get(id)
+        self.map.get(id).map(|entry| &entry.handle)
     }
 
     #[cfg(feature = "debugger")]
-    fn iter(&self) -> hashbrown::hash_map::Iter<'_, usize, Handle> {
-        self.map.iter()
+    fn iter(&self) -> impl Iterator<Item = (&usize, &Handle)> {
+        self.map.iter().map(|(id, entry)| (id, &entry.handle))
     }
 
-    fn insert(&mut self, id: usize, handle: Handle) -> Option<Handle> {
-        if handle.kind.owns_filetable() {
+    fn try_reserve_one(&mut self) -> Result<()> {
+        crate::percpu::user_charged(|| self.map.try_reserve(1)).map_err(|_| Error::new(ENOMEM))
+    }
+
+    fn insert_entry(&mut self, id: usize, entry: TableEntry) -> Option<Handle> {
+        if entry.handle.kind.owns_filetable() {
             self.owned_filetables = self
                 .owned_filetables
                 .checked_add(1)
                 .expect("owned filetable count overflow");
         }
-        let prev = self.map.insert(id, handle);
-        if let Some(ref old) = prev
-            && old.kind.owns_filetable()
-        {
-            assert!(self.owned_filetables > 0);
-            self.owned_filetables -= 1;
+        if entry.user_counted {
+            self.user_handles = self
+                .user_handles
+                .checked_add(1)
+                .expect("user handle count overflow");
+            assert!(self.user_handles <= MAX_PROC_HANDLES_TOTAL);
         }
-        prev
+        let prev = self.map.insert(id, entry);
+        if let Some(old) = prev {
+            if old.handle.kind.owns_filetable() {
+                assert!(self.owned_filetables > 0);
+                self.owned_filetables -= 1;
+            }
+            if old.user_counted {
+                assert!(self.user_handles > 0);
+                self.user_handles -= 1;
+            }
+            return Some(old.handle);
+        }
+        None
+    }
+
+    fn try_insert_user(
+        &mut self,
+        id: usize,
+        handle: Handle,
+        slot: ProcHandleSlot,
+    ) -> core::result::Result<Option<Handle>, (Error, Handle)> {
+        if self.user_handles >= MAX_PROC_HANDLES_TOTAL {
+            return Err((Error::new(ENFILE), handle));
+        }
+        if let Err(err) = self.try_reserve_one() {
+            return Err((err, handle));
+        }
+        Ok(self.insert_entry(
+            id,
+            TableEntry {
+                handle,
+                _slot: slot,
+                user_counted: true,
+            },
+        ))
+    }
+
+    fn try_insert_authority(
+        &mut self,
+        id: usize,
+        handle: Handle,
+    ) -> core::result::Result<Option<Handle>, (Error, Handle)> {
+        if let Err(err) = self.try_reserve_one() {
+            return Err((err, handle));
+        }
+        Ok(self.insert_entry(
+            id,
+            TableEntry {
+                handle,
+                _slot: ProcHandleSlot::untracked(),
+                user_counted: false,
+            },
+        ))
     }
 
     fn remove(&mut self, id: &usize) -> Option<Handle> {
         let prev = self.map.remove(id);
-        if let Some(ref old) = prev
-            && old.kind.owns_filetable()
-        {
-            assert!(self.owned_filetables > 0);
-            self.owned_filetables -= 1;
+        if let Some(old) = prev {
+            if old.handle.kind.owns_filetable() {
+                assert!(self.owned_filetables > 0);
+                self.owned_filetables -= 1;
+            }
+            if old.user_counted {
+                assert!(self.user_handles > 0);
+                self.user_handles -= 1;
+            }
+            return Some(old.handle);
         }
-        prev
+        None
     }
 
     fn replace(&mut self, id: usize, handle: Handle) -> Option<Handle> {
         let entry = self.map.get_mut(&id)?;
-        let old_owned = entry.kind.owns_filetable();
+        let old_owned = entry.handle.kind.owns_filetable();
         let new_owned = handle.kind.owns_filetable();
-        let old = core::mem::replace(entry, handle);
+        let old = core::mem::replace(&mut entry.handle, handle);
         match (old_owned, new_owned) {
             (false, true) => {
                 self.owned_filetables = self
@@ -319,7 +421,7 @@ impl HandleTable {
 
     fn set_filetable_data(&mut self, id: usize, new_data: Box<[u8]>) -> Option<()> {
         let entry = self.map.get_mut(&id)?;
-        if let ContextHandle::Filetable { ref mut data, .. } = entry.kind {
+        if let ContextHandle::Filetable { ref mut data, .. } = entry.handle.kind {
             *data = new_data;
         }
         Some(())
@@ -358,13 +460,119 @@ pub fn foreach_addrsp(
     }
 }
 
+fn decimal_len(mut n: usize) -> usize {
+    let mut len = 1;
+    while n >= 10 {
+        n /= 10;
+        len += 1;
+    }
+    len
+}
+
+fn build_filetable_data(
+    filetable: &LockedFdTbl,
+    binary_format: bool,
+    token: &mut CleanLockToken,
+) -> Result<Box<[u8]>> {
+    let ft = filetable.read(token.token());
+    if binary_format {
+        let count = ft.enumerate_fds().count();
+        let total_bytes = count
+            .checked_mul(size_of::<u64>())
+            .ok_or(Error::new(ENOMEM))?;
+        let mut data = Vec::new();
+        crate::percpu::user_charged(|| data.try_reserve_exact(total_bytes))
+            .map_err(|_| Error::new(ENOMEM))?;
+        for (index, _) in ft.enumerate_fds() {
+            data.extend_from_slice(&(index as u64).to_le_bytes());
+        }
+        assert_eq!(data.len(), total_bytes);
+        assert_eq!(data.capacity(), total_bytes);
+        Ok(data.into_boxed_slice())
+    } else {
+        use core::fmt::Write;
+        let mut total_bytes: usize = 0;
+        for (index, _) in ft.enumerate_fds() {
+            total_bytes = total_bytes
+                .checked_add(decimal_len(index) + 1)
+                .ok_or(Error::new(ENOMEM))?;
+        }
+        let mut data = String::new();
+        crate::percpu::user_charged(|| data.try_reserve_exact(total_bytes))
+            .map_err(|_| Error::new(ENOMEM))?;
+        for (index, _) in ft.enumerate_fds() {
+            writeln!(data, "{}", index).unwrap();
+        }
+        assert_eq!(data.len(), total_bytes);
+        assert_eq!(data.capacity(), total_bytes);
+        Ok(data.into_bytes().into_boxed_slice())
+    }
+}
+
+fn try_clone_boxed_slice(src: &[u8]) -> Result<Box<[u8]>> {
+    let mut buf = Vec::new();
+    crate::percpu::user_charged(|| buf.try_reserve_exact(src.len()))
+        .map_err(|_| Error::new(ENOMEM))?;
+    buf.extend_from_slice(src);
+    assert_eq!(buf.len(), src.len());
+    assert_eq!(buf.capacity(), src.len());
+    Ok(buf.into_boxed_slice())
+}
+
+fn cleanup_uninserted_handle(handle: Handle, token: &mut CleanLockToken) {
+    match handle.kind {
+        ContextHandle::AddrSpace { addrspace } | ContextHandle::MmapMinAddr(addrspace) => {
+            if let Some(addrspace) = Arc::into_inner(addrspace) {
+                addrspace.into_drop(token);
+            }
+        }
+        ContextHandle::NewFiletable { filetable, .. } => {
+            if let Some(ft) = Arc::into_inner(filetable) {
+                let _ = crate::context::file::close_item(
+                    crate::context::file::CloseItem::Filetable {
+                        table: ft.into_inner(),
+                        detach: false,
+                    },
+                    token,
+                );
+            }
+        }
+        _ => (),
+    }
+}
+
 fn new_handle(
     (handle, fl): (Handle, InternalFlags),
+    is_authority: bool,
     token: &mut CleanLockToken,
 ) -> Result<(usize, InternalFlags)> {
+    let slot = if is_authority {
+        ProcHandleSlot::untracked()
+    } else {
+        match ProcHandleSlot::acquire() {
+            Ok(slot) => slot,
+            Err(err) => {
+                cleanup_uninserted_handle(handle, token);
+                return Err(err);
+            }
+        }
+    };
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let _ = HANDLES.write(token.token()).insert(id, handle);
-    Ok((id, fl))
+    let insert_res = {
+        let mut handles = HANDLES.write(token.token());
+        if is_authority {
+            handles.try_insert_authority(id, handle)
+        } else {
+            handles.try_insert_user(id, handle, slot)
+        }
+    };
+    match insert_res {
+        Ok(_) => Ok((id, fl)),
+        Err((err, handle)) => {
+            cleanup_uninserted_handle(handle, token);
+            Err(err)
+        }
+    }
 }
 
 enum OpenTy {
@@ -467,6 +675,7 @@ impl ProcScheme {
         token: &mut CleanLockToken,
     ) -> Result<(usize, InternalFlags)> {
         let operation_name = operation_str.ok_or(Error::new(EINVAL))?;
+        let is_authority = matches!(ty, OpenTy::Auth) || operation_name.starts_with("auth-");
         let (mut handle, positioned) = match ty {
             OpenTy::Ctxt(context) => match self.openat_context(operation_name, &context, token)? {
                 Some((kind, positioned)) => (Handle { context, kind }, positioned),
@@ -484,16 +693,32 @@ impl ProcScheme {
                 }
                 let context = match operation_str.ok_or(Error::new(ENOENT))? {
                     "new-context" => {
+                        HANDLES.write(token.token()).try_reserve_one()?;
                         let id = NonZeroUsize::new(NEXT_ID.fetch_add(1, Ordering::Relaxed))
                             .ok_or(Error::new(EMFILE))?;
                         let context = context::spawn(true, Some(id), ret, token)?;
-                        HANDLES.write(token.token()).insert(
+                        let insert_res = HANDLES.write(token.token()).try_insert_authority(
                             id.get(),
                             Handle {
-                                context,
+                                context: Arc::clone(&context),
                                 kind: ContextHandle::OpenViaDup,
                             },
                         );
+                        if let Err((err, _)) = insert_res {
+                            let _ = context::contexts_mut(token.downgrade())
+                                .remove(&context::ContextRef(Arc::clone(&context)));
+                            let addrsp = {
+                                let mut guard = context.write(token.token());
+                                let (ctx, ctoken) = guard.token_split();
+                                ctx.set_addr_space(None, ctoken)
+                            };
+                            if let Some(addrsp) = addrsp
+                                && let Some(addrsp) = Arc::into_inner(addrsp)
+                            {
+                                addrsp.into_drop(token);
+                            }
+                            return Err(err);
+                        }
                         return Ok((id.get(), InternalFlags::empty()));
                     }
                     "cur-context" => Arc::clone(&*context::current()),
@@ -537,41 +762,20 @@ impl ProcScheme {
                 _ => None,
             };
             if let Some((filetable, binary_format, data)) = filetable_opt {
-                *data = if binary_format {
-                    let mut data = Vec::new();
-                    for index in filetable
-                        .read(token.token())
-                        .enumerate_fds()
-                        .map(|(i, _)| i)
-                    {
-                        data.extend((index as u64).to_le_bytes());
-                    }
-                    data.into_boxed_slice()
-                } else {
-                    use core::fmt::Write;
-
-                    let mut data = String::new();
-                    for index in filetable
-                        .read(token.token())
-                        .enumerate_fds()
-                        .map(|(i, _)| i)
-                    {
-                        writeln!(data, "{}", index).unwrap();
-                    }
-                    data.into_bytes().into_boxed_slice()
-                };
+                *data = build_filetable_data(&filetable, binary_format, token)?;
             }
         };
 
         let (id, int_fl) = new_handle(
             (
-                handle.clone(),
+                handle,
                 if positioned {
                     InternalFlags::POSITIONED
                 } else {
                     InternalFlags::empty()
                 },
             ),
+            is_authority,
             token,
         )?;
 
@@ -714,14 +918,17 @@ impl ProcScheme {
 impl KernelScheme for ProcScheme {
     fn scheme_root(&self, token: &mut CleanLockToken) -> Result<usize> {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        HANDLES.write(token.token()).insert(
-            id,
-            Handle {
-                // TODO: placeholder
-                context: Arc::clone(&*context::current()),
-                kind: ContextHandle::Authority,
-            },
-        );
+        HANDLES
+            .write(token.token())
+            .try_insert_authority(
+                id,
+                Handle {
+                    // TODO: placeholder
+                    context: Arc::clone(&*context::current()),
+                    kind: ContextHandle::Authority,
+                },
+            )
+            .map_err(|(err, _)| err)?;
         Ok(id)
     }
 
@@ -1025,14 +1232,22 @@ impl KernelScheme for ProcScheme {
                         b"copy" => {
                             let filetable = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
 
-                            let new_filetable =
-                                Arc::new(RwLock::new(filetable.read(token.token()).try_clone()?));
+                            let mut ft_slot = crate::percpu::user_charged(|| {
+                                Arc::<LockedFdTbl>::try_new_uninit()
+                            })
+                            .map_err(|_| Error::new(ENOMEM))?;
+                            let cloned_data = try_clone_boxed_slice(data)?;
+                            let cloned_ft = filetable.read(token.token()).try_clone()?;
+                            Arc::get_mut(&mut ft_slot)
+                                .expect("fresh Arc::try_new_uninit is unique")
+                                .write(RwLock::new(cloned_ft));
+                            let new_filetable = unsafe { ft_slot.assume_init() };
 
                             Handle {
                                 kind: ContextHandle::NewFiletable {
                                     filetable: new_filetable,
                                     binary_format,
-                                    data: data.clone(),
+                                    data: cloned_data,
                                 },
                                 context,
                             }
@@ -1040,28 +1255,7 @@ impl KernelScheme for ProcScheme {
                         b"refresh" => {
                             let filetable = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
 
-                            let new_data = if binary_format {
-                                let mut data = Vec::new();
-                                for index in filetable
-                                    .read(token.token())
-                                    .enumerate_fds()
-                                    .map(|(i, _)| i)
-                                {
-                                    data.extend((index as u64).to_le_bytes());
-                                }
-                                data.into_boxed_slice()
-                            } else {
-                                use core::fmt::Write;
-                                let mut data = String::new();
-                                for index in filetable
-                                    .read(token.token())
-                                    .enumerate_fds()
-                                    .map(|(i, _)| i)
-                                {
-                                    writeln!(data, "{}", index).unwrap();
-                                }
-                                data.into_bytes().into_boxed_slice()
-                            };
+                            let new_data = build_filetable_data(&filetable, binary_format, token)?;
                             Handle {
                                 kind: ContextHandle::Filetable {
                                     filetable: Arc::downgrade(&filetable),
@@ -1122,6 +1316,7 @@ impl KernelScheme for ProcScheme {
                 }
                 _ => return Err(Error::new(EINVAL)),
             },
+            false,
             token,
         )
         .map(|(r, fl)| OpenResult::SchemeLocal(r, fl))
@@ -1989,28 +2184,7 @@ impl ContextHandle {
                     FileTableVerb::Refresh => {
                         let filetable = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
 
-                        let new_data = if *binary_format {
-                            let mut data = Vec::new();
-                            for index in filetable
-                                .read(token.token())
-                                .enumerate_fds()
-                                .map(|(i, _)| i)
-                            {
-                                data.extend((index as u64).to_le_bytes());
-                            }
-                            data.into_boxed_slice()
-                        } else {
-                            use core::fmt::Write;
-                            let mut data = String::new();
-                            for index in filetable
-                                .read(token.token())
-                                .enumerate_fds()
-                                .map(|(i, _)| i)
-                            {
-                                writeln!(data, "{}", index).unwrap();
-                            }
-                            data.into_bytes().into_boxed_slice()
-                        };
+                        let new_data = build_filetable_data(&filetable, *binary_format, token)?;
 
                         let mut handles = HANDLES.write(token.token());
                         handles
