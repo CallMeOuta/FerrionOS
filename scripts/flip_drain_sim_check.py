@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic host simulation check for ferrion-wm-backend flip_drain."""
+"""Deterministic host simulation check for ferrion-wm-backend EventQueue::drain_flip."""
 import argparse
 import json
 import shlex
@@ -11,231 +11,147 @@ from pathlib import Path
 RUSTC_TIMEOUT_S = 60
 HARNESS_TIMEOUT_S = 15
 
-SIM_DRIVER_FIXED = r'''
-mod flip_drain;
-use flip_drain::{drain_flip_channel, DrainOutcome, FlipEventKind, MAX_PENDING_EVENTS};
-use std::collections::VecDeque;
-use std::sync::mpsc;
+SIM_DRIVER = r'''
+use ferrion_wm_backend::event_queue::{
+    EventQueue, INPUT_QUEUE_HIGH_WATER, MAX_INPUT_QUEUE_LEN,
+};
+use ferrion_wm_backend::flip_drain::DrainOutcome;
+use ferrion_wm_backend::{
+    BackendEvent, CursorTiming, FlipCompletion, Input, KeyEvent, MotionEvent,
+};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SimEvent {
-    Pointer(u32),
-    Flip(u32),
-    DisplayChanged,
+fn motion(i: i32) -> Input {
+    Input::Motion(MotionEvent {
+        time_us: i as u64,
+        x: i,
+        y: i * 2,
+        width: 3840,
+        height: 2160,
+    })
 }
 
-fn classify(ev: &SimEvent) -> FlipEventKind {
-    match ev {
-        SimEvent::Flip(1) => FlipEventKind::TargetFlip,
-        SimEvent::DisplayChanged => FlipEventKind::DisplayChanged,
-        SimEvent::Pointer(_) | SimEvent::Flip(_) => FlipEventKind::Other,
-    }
+fn key(i: u32) -> Input {
+    Input::Key(KeyEvent {
+        time_us: u64::from(i),
+        code: i,
+        pressed: true,
+        count: 1,
+    })
 }
 
 fn main() {
     let mut results: Vec<String> = Vec::new();
 
     {
-        let (tx, rx) = mpsc::sync_channel::<SimEvent>(1024);
-        let mut pending = VecDeque::new();
-        for i in 0..32_u32 {
-            tx.send(SimEvent::Pointer(i)).unwrap();
+        let queue = Arc::new(EventQueue::new());
+        for i in 0..2000_i32 {
+            queue.push_cursor_timing(CursorTiming {
+                read_us: i as u64,
+                completed_us: i as u64 + 5,
+                x: i,
+                y: i * 2,
+            });
+            queue.push_input(motion(i));
         }
-        let tx_flip = tx.clone();
+        let q_flip = Arc::clone(&queue);
         let producer = thread::spawn(move || {
             thread::sleep(Duration::from_millis(15));
-            let _ = tx_flip.send(SimEvent::Flip(1));
+            q_flip.push_flip(FlipCompletion {
+                crtc: 1,
+                completed_us: 15_000,
+                sequence: 42,
+                tv_us: 15_000,
+            });
         });
         let started = Instant::now();
-        let outcome = drain_flip_channel(
-            &mut pending,
-            &rx,
-            Duration::from_millis(500),
-            MAX_PENDING_EVENTS,
-            classify,
-        );
+        let (outcome, has_more) = queue.drain_flip(1, Duration::from_millis(500));
         let elapsed_ms = started.elapsed().as_millis();
         producer.join().unwrap();
-        let order_ok = pending.len() == 32
-            && pending
-                .iter()
-                .enumerate()
-                .all(|(i, e)| *e == SimEvent::Pointer(i as u32));
-        let ok = outcome == DrainOutcome::Completed && order_ok && elapsed_ms < 250;
+        let ev1 = queue.pop_event().unwrap().event;
+        let mut timings = Vec::new();
+        while let Some(ev) = queue.pop_event().unwrap().event {
+            timings.push(ev);
+        }
+        let last_ok = matches!(ev1, Some(BackendEvent::Input(Input::Motion(m))) if m.x == 1999)
+            && !timings.is_empty()
+            && matches!(timings.last(), Some(BackendEvent::CursorTiming(t)) if t.x == 1999);
+        let ok = outcome == DrainOutcome::Completed && has_more && last_ok && elapsed_ms < 250;
         results.push(format!(
-            "{{\"case\":\"pointer_storm_before_flip\",\"ok\":{},\"outcome\":\"{:?}\",\"pending_len\":{},\"elapsed_ms\":{}}}",
-            ok, outcome, pending.len(), elapsed_ms
+            "{{\"case\":\"pointer_storm_before_flip\",\"ok\":{},\"outcome\":\"{:?}\",\"has_more\":{},\"elapsed_ms\":{}}}",
+            ok, outcome, has_more, elapsed_ms
         ));
     }
 
     {
-        let (tx, rx) = mpsc::sync_channel::<SimEvent>(1024);
-        let mut pending = VecDeque::new();
-        for i in 0..20_u32 {
-            tx.send(SimEvent::Pointer(i)).unwrap();
+        let queue = EventQueue::new();
+        for i in 0..20_i32 {
+            queue.push_input(motion(i));
         }
-        tx.send(SimEvent::DisplayChanged).unwrap();
-        let outcome = drain_flip_channel(
-            &mut pending,
-            &rx,
-            Duration::from_millis(500),
-            MAX_PENDING_EVENTS,
-            classify,
-        );
+        queue.push_display_changed();
+        let (outcome, has_more) = queue.drain_flip(1, Duration::from_millis(500));
+        let first = queue.pop_event().unwrap().event;
+        let second = queue.pop_event().unwrap().event;
         let ok = outcome == DrainOutcome::DisplayChanged
-            && pending.len() == 21
-            && pending.back() == Some(&SimEvent::DisplayChanged);
+            && has_more
+            && first == Some(BackendEvent::DisplayChanged)
+            && matches!(second, Some(BackendEvent::Input(Input::Motion(m))) if m.x == 19);
         results.push(format!(
-            "{{\"case\":\"display_changed_after_storm\",\"ok\":{},\"outcome\":\"{:?}\",\"pending_len\":{}}}",
-            ok, outcome, pending.len()
+            "{{\"case\":\"display_changed_after_storm\",\"ok\":{},\"outcome\":\"{:?}\",\"has_more\":{}}}",
+            ok, outcome, has_more
         ));
     }
 
     {
-        let (tx, rx) = mpsc::sync_channel::<SimEvent>(2048);
-        let mut pending = VecDeque::new();
-        for i in 0..(MAX_PENDING_EVENTS as u32 + 5) {
-            tx.send(SimEvent::Pointer(i)).unwrap();
+        let queue = EventQueue::new();
+        for i in 0..INPUT_QUEUE_HIGH_WATER as u32 {
+            queue.push_input(key(i));
         }
-        let outcome = drain_flip_channel(
-            &mut pending,
-            &rx,
-            Duration::from_millis(500),
-            MAX_PENDING_EVENTS,
-            classify,
-        );
-        let ok = outcome == DrainOutcome::PendingFull && pending.len() == MAX_PENDING_EVENTS;
+        assert!(queue.is_input_paused());
+        assert!(queue.input_len() < MAX_INPUT_QUEUE_LEN);
+        queue.push_flip(FlipCompletion {
+            crtc: 7,
+            completed_us: 99,
+            sequence: 7,
+            tv_us: 99,
+        });
+        let (outcome, has_more) = queue.drain_flip(7, Duration::from_millis(500));
+        let ok = outcome == DrainOutcome::Completed
+            && has_more
+            && queue.input_len() == INPUT_QUEUE_HIGH_WATER;
         results.push(format!(
-            "{{\"case\":\"pending_overflow_bounded\",\"ok\":{},\"outcome\":\"{:?}\",\"pending_len\":{},\"cap\":{}}}",
-            ok, outcome, pending.len(), MAX_PENDING_EVENTS
+            "{{\"case\":\"flip_during_high_water_keys\",\"ok\":{},\"outcome\":\"{:?}\",\"input_len\":{}}}",
+            ok, outcome, queue.input_len()
         ));
     }
 
     {
-        let (_tx, rx) = mpsc::sync_channel::<SimEvent>(16);
-        let mut pending = VecDeque::new();
+        let queue = EventQueue::new();
         let started = Instant::now();
-        let outcome = drain_flip_channel(
-            &mut pending,
-            &rx,
-            Duration::from_millis(80),
-            MAX_PENDING_EVENTS,
-            classify,
-        );
+        let (outcome, has_more) = queue.drain_flip(1, Duration::from_millis(80));
         let elapsed_ms = started.elapsed().as_millis();
-        let ok = outcome == DrainOutcome::TimedOut && elapsed_ms >= 75;
+        let ok = outcome == DrainOutcome::TimedOut && !has_more && elapsed_ms >= 75;
         results.push(format!(
             "{{\"case\":\"true_deadline_timeout\",\"ok\":{},\"outcome\":\"{:?}\",\"elapsed_ms\":{}}}",
             ok, outcome, elapsed_ms
         ));
     }
 
-    println!("[{}]", results.join(","));
-}
-'''
-
-SIM_DRIVER_LEGACY = r'''
-use std::collections::VecDeque;
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
-
-const MAX_DRAIN_POLL_ROUNDS: usize = 16;
-const DRAIN_POLL_TIMEOUT_MS: u64 = 100;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SimEvent {
-    Pointer(u32),
-    Flip(u32),
-    DisplayChanged,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DrainOutcome {
-    Completed,
-    DisplayChanged,
-    PendingFull,
-    TimedOut,
-    Disconnected,
-}
-
-fn legacy_drain_flip(pending: &mut VecDeque<SimEvent>, receiver: &mpsc::Receiver<SimEvent>) -> DrainOutcome {
-    if let Some(pos) = pending.iter().position(|e| matches!(e, SimEvent::Flip(1))) {
-        pending.remove(pos);
-        return DrainOutcome::Completed;
-    }
-    for _ in 0..MAX_DRAIN_POLL_ROUNDS {
-        match receiver.recv_timeout(Duration::from_millis(DRAIN_POLL_TIMEOUT_MS)) {
-            Ok(SimEvent::Flip(1)) => return DrainOutcome::Completed,
-            Ok(SimEvent::DisplayChanged) => {
-                pending.push_back(SimEvent::DisplayChanged);
-                return DrainOutcome::DisplayChanged;
-            }
-            Ok(event) => {
-                pending.push_back(event);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return DrainOutcome::Disconnected,
-        }
-    }
-    DrainOutcome::TimedOut
-}
-
-fn main() {
-    let mut results: Vec<String> = Vec::new();
-
     {
-        let (tx, rx) = mpsc::sync_channel::<SimEvent>(1024);
-        let mut pending = VecDeque::new();
-        for i in 0..32_u32 {
-            tx.send(SimEvent::Pointer(i)).unwrap();
-        }
-        let tx_flip = tx.clone();
-        let producer = thread::spawn(move || {
+        let queue = Arc::new(EventQueue::new());
+        let q_close = Arc::clone(&queue);
+        let closer = thread::spawn(move || {
             thread::sleep(Duration::from_millis(15));
-            let _ = tx_flip.send(SimEvent::Flip(1));
+            q_close.close();
         });
-        let started = Instant::now();
-        let outcome = legacy_drain_flip(&mut pending, &rx);
-        let elapsed_ms = started.elapsed().as_millis();
-        producer.join().unwrap();
-        let ok = outcome == DrainOutcome::Completed && pending.len() == 32 && elapsed_ms < 250;
+        let (outcome, _) = queue.drain_flip(1, Duration::from_millis(500));
+        closer.join().unwrap();
+        let ok = outcome == DrainOutcome::Disconnected;
         results.push(format!(
-            "{{\"case\":\"pointer_storm_before_flip\",\"ok\":{},\"outcome\":\"{:?}\",\"pending_len\":{},\"elapsed_ms\":{}}}",
-            ok, outcome, pending.len(), elapsed_ms
-        ));
-    }
-
-    {
-        let (tx, rx) = mpsc::sync_channel::<SimEvent>(1024);
-        let mut pending = VecDeque::new();
-        for i in 0..20_u32 {
-            tx.send(SimEvent::Pointer(i)).unwrap();
-        }
-        tx.send(SimEvent::DisplayChanged).unwrap();
-        let outcome = legacy_drain_flip(&mut pending, &rx);
-        let ok = outcome == DrainOutcome::DisplayChanged
-            && pending.len() == 21
-            && pending.back() == Some(&SimEvent::DisplayChanged);
-        results.push(format!(
-            "{{\"case\":\"display_changed_after_storm\",\"ok\":{},\"outcome\":\"{:?}\",\"pending_len\":{}}}",
-            ok, outcome, pending.len()
-        ));
-    }
-
-    {
-        let (tx, rx) = mpsc::sync_channel::<SimEvent>(2048);
-        let mut pending = VecDeque::new();
-        for i in 0..1029_u32 {
-            tx.send(SimEvent::Pointer(i)).unwrap();
-        }
-        let outcome = legacy_drain_flip(&mut pending, &rx);
-        let ok = outcome == DrainOutcome::PendingFull && pending.len() == 1024;
-        results.push(format!(
-            "{{\"case\":\"pending_overflow_bounded\",\"ok\":{},\"outcome\":\"{:?}\",\"pending_len\":{},\"cap\":1024}}",
-            ok, outcome, pending.len()
+            "{{\"case\":\"disconnected_on_close\",\"ok\":{},\"outcome\":\"{:?}\"}}",
+            ok, outcome
         ));
     }
 
@@ -246,10 +162,9 @@ fn main() {
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=("fixed", "before"), default="fixed")
     parser.add_argument(
-        "--flip-drain-rs",
-        default="recipes/core/ferrion-wm-backend/crate/src/flip_drain.rs",
+        "--backend-lib-rs",
+        default="recipes/core/ferrion-wm-backend/crate/src/lib.rs",
     )
     parser.add_argument(
         "--container-cmd",
@@ -261,51 +176,79 @@ def main() -> int:
 
     repo_root = Path.cwd().resolve()
     cmd_prefix = shlex.split(args.container_cmd) if args.container_cmd else []
+    backend_lib = (repo_root / args.backend_lib_rs).resolve()
 
     work_parent = repo_root / "build"
     work_parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="flip-drain-sim-", dir=work_parent) as td:
         work_dir = Path(td)
+        rlib_path = work_dir / "libferrion_wm_backend.rlib"
         driver = work_dir / "main.rs"
         bin_path = work_dir / "flip_drain_sim"
-        if args.mode == "fixed":
-            src = (repo_root / args.flip_drain_rs).read_text(encoding="utf-8")
-            (work_dir / "flip_drain.rs").write_text(src, encoding="utf-8")
-            driver.write_text(SIM_DRIVER_FIXED, encoding="utf-8")
-        else:
-            driver.write_text(SIM_DRIVER_LEGACY, encoding="utf-8")
+        driver.write_text(SIM_DRIVER, encoding="utf-8")
 
         if cmd_prefix:
+            rel_lib = backend_lib.relative_to(repo_root)
+            rel_rlib = rlib_path.relative_to(repo_root)
             rel_driver = driver.relative_to(repo_root)
             rel_bin = bin_path.relative_to(repo_root)
-            build_cmd = cmd_prefix + [
+            lib_cmd = cmd_prefix + [
                 "rustc",
-                "--edition=2021",
+                "--edition=2024",
+                "--crate-type=lib",
+                "--crate-name=ferrion_wm_backend",
+                f"/mnt/redox/{rel_lib}",
+                "-o",
+                f"/mnt/redox/{rel_rlib}",
+            ]
+            bin_cmd = cmd_prefix + [
+                "rustc",
+                "--edition=2024",
                 f"/mnt/redox/{rel_driver}",
+                "--extern",
+                f"ferrion_wm_backend=/mnt/redox/{rel_rlib}",
                 "-o",
                 f"/mnt/redox/{rel_bin}",
             ]
             run_cmd = cmd_prefix + [f"/mnt/redox/{rel_bin}"]
         else:
-            build_cmd = ["rustc", "--edition=2021", str(driver), "-o", str(bin_path)]
+            lib_cmd = [
+                "rustc",
+                "--edition=2024",
+                "--crate-type=lib",
+                "--crate-name=ferrion_wm_backend",
+                str(backend_lib),
+                "-o",
+                str(rlib_path),
+            ]
+            bin_cmd = [
+                "rustc",
+                "--edition=2024",
+                str(driver),
+                "--extern",
+                f"ferrion_wm_backend={rlib_path}",
+                "-o",
+                str(bin_path),
+            ]
             run_cmd = [str(bin_path)]
 
-        subprocess.run(build_cmd, check=True, timeout=RUSTC_TIMEOUT_S)
+        subprocess.run(lib_cmd, check=True, timeout=RUSTC_TIMEOUT_S)
+        subprocess.run(bin_cmd, check=True, timeout=RUSTC_TIMEOUT_S)
         out = subprocess.check_output(run_cmd, timeout=HARNESS_TIMEOUT_S)
         cases = json.loads(out.decode("utf-8").strip())
 
     failed = [c for c in cases if not c["ok"]]
     report = {
-        "mode": args.mode,
         "total": len(cases),
         "failed": len(failed),
         "cases": cases,
     }
     if args.report:
         Path(args.report).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"flip_drain_sim ({args.mode}): {len(cases) - len(failed)}/{len(cases)} passed, {len(failed)} failed")
+    print(f"flip_drain_sim: {len(cases) - len(failed)}/{len(cases)} passed, {len(failed)} failed")
     for c in cases:
-        print(f"  {c['case']}: ok={c['ok']} outcome={c['outcome']} { {k: v for k, v in c.items() if k not in ('case', 'ok', 'outcome')} }")
+        extra = {k: v for k, v in c.items() if k not in ("case", "ok", "outcome")}
+        print(f"  {c['case']}: ok={c['ok']} outcome={c['outcome']} {extra}")
     return 0 if not failed else 1
 
 

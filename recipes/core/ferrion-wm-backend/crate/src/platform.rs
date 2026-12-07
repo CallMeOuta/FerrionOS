@@ -1,32 +1,33 @@
 // SPDX-License-Identifier: MIT
 // DRM and inputd integration follows Orbital src/core.rs and
 // src/compositor/display.rs, and base graphics-ipc. Their notices are in LICENSE.
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use drm::buffer::{Buffer as _, DrmFourcc};
 use drm::control::{
-    connector, crtc, dumbbuffer::DumbBuffer, Device as _, ModeFlags, ModeTypeFlags,
+    Device as _, ModeFlags, ModeTypeFlags, connector, crtc, dumbbuffer::DumbBuffer,
 };
 use drm::{ClientCapability, Device as _, DriverCapability};
 use graphics_ipc::redox_uapi_exts::REDOX_DRM_CLIENT_CAP_HOTPLUG_EVENTS;
 use graphics_ipc::{DrmHandle, RedoxDrmEvent};
 use inputd::ControlHandle;
 
-use crate::flip_drain::{self, DrainOutcome, FlipEventKind, MAX_PENDING_EVENTS};
+use crate::event_queue::{EventQueue, MAX_ENTRIES_PER_WIRE, MAX_READ_WIRE_EVENTS};
+use crate::flip_drain::DrainOutcome;
 use crate::input::{InputState, OutputRect};
 use crate::mode_policy::{is_reduced_blanking, resolve_mode};
 use crate::presenter::{self, Presenter};
 use crate::vt::{Consumer, ConsumerEvent};
 use crate::{
     BackendEvent, CursorTiming, DisabledOutputInfo, DmabufFb, DmabufFbDesc, FlipCompletion, Input,
-    OutputInfo, OutputMode, PresentMode, PresentPreference, Presentation, RequestedOutput,
-    MAX_MODES_PER_OUTPUT, MAX_OUTPUTS,
+    MAX_MODES_PER_OUTPUT, MAX_OUTPUTS, OutputInfo, OutputMode, PresentMode, PresentPreference,
+    Presentation, RequestedOutput,
 };
 
 pub struct Backend {
@@ -34,10 +35,9 @@ pub struct Backend {
     display: Display,
     preference: PresentPreference,
     shared: Arc<Shared>,
-    sender: mpsc::SyncSender<BackendEvent>,
-    receiver: mpsc::Receiver<BackendEvent>,
-    pending_events: VecDeque<BackendEvent>,
+    queue: Arc<EventQueue>,
     stop_writer: File,
+    resume_writer: File,
     reader: Option<JoinHandle<()>>,
     epoch: Instant,
     vt: usize,
@@ -171,39 +171,41 @@ impl Backend {
         let input = Arc::new(consumer);
         let (display, output) = Display::open(&input, preference, requested)?;
         let (stop_reader, stop_writer) = stop_pipe()?;
+        let (resume_reader, resume_writer) = nonblocking_pipe()?;
         let shared = Arc::new(Shared {
             phase: Mutex::new(DisplayPhase::Active(output)),
             changed: Condvar::new(),
             failure: Mutex::new(None),
             wakeup: Box::new(wakeup),
         });
-        let (sender, receiver) = mpsc::sync_channel(1024);
+        let queue = Arc::new(EventQueue::new());
         let thread_input = Arc::clone(&input);
         let thread_shared = Arc::clone(&shared);
-        let thread_sender = sender.clone();
+        let thread_queue = Arc::clone(&queue);
         let reader = thread::Builder::new()
             .name("ferrion-wm-input".into())
             .spawn(move || {
                 if let Err(error) = read_input(
                     thread_input,
                     &thread_shared,
-                    thread_sender,
+                    &thread_queue,
                     stop_reader,
+                    resume_reader,
                     epoch,
                 ) {
                     *thread_shared.failure.lock().unwrap() = Some(error);
-                    (thread_shared.wakeup)();
                 }
+                thread_queue.close();
+                (thread_shared.wakeup)();
             })?;
         let backend = Self {
             input,
             display,
             preference,
             shared,
-            sender,
-            receiver,
-            pending_events: VecDeque::new(),
+            queue,
             stop_writer,
+            resume_writer,
             reader: Some(reader),
             epoch,
             vt,
@@ -497,13 +499,24 @@ impl Backend {
 
     pub fn try_event(&mut self) -> io::Result<Option<BackendEvent>> {
         self.check_failure()?;
-        if let Some(event) = self.pending_events.pop_front() {
-            return Ok(Some(self.deliver_event(event)));
-        }
-        match self.receiver.try_recv() {
-            Ok(event) => Ok(Some(self.deliver_event(event))),
-            Err(mpsc::TryRecvError::Empty) => Ok(None),
-            Err(mpsc::TryRecvError::Disconnected) => {
+        match self.queue.pop_event() {
+            Ok(outcome) => {
+                if outcome.resume_reader {
+                    signal_nonblocking_pipe(&mut self.resume_writer);
+                }
+                if let Some(summary) = outcome.log_summary {
+                    eprintln!(
+                        "ferrion-wm-backend: input queue coalesced={} pauses={} resumes={}",
+                        summary
+                            .coalesced_motion
+                            .saturating_add(summary.coalesced_timing),
+                        summary.pauses,
+                        summary.resumes
+                    );
+                }
+                Ok(outcome.event.map(|event| self.deliver_event(event)))
+            }
+            Err(()) => {
                 self.check_failure()?;
                 Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
@@ -645,17 +658,7 @@ impl Backend {
         }
         let total_ms =
             (presenter::MAX_DRAIN_POLL_ROUNDS as u64) * (presenter::DRAIN_POLL_TIMEOUT_MS as u64);
-        let outcome = flip_drain::drain_flip_channel(
-            &mut self.pending_events,
-            &self.receiver,
-            Duration::from_millis(total_ms),
-            MAX_PENDING_EVENTS,
-            |event| match event {
-                BackendEvent::FlipComplete(flip) if flip.crtc == crtc => FlipEventKind::TargetFlip,
-                BackendEvent::DisplayChanged => FlipEventKind::DisplayChanged,
-                _ => FlipEventKind::Other,
-            },
-        );
+        let (outcome, has_more) = self.queue.drain_flip(crtc, Duration::from_millis(total_ms));
         match outcome {
             DrainOutcome::Completed => {
                 if let Some(head) = self
@@ -666,7 +669,7 @@ impl Backend {
                 {
                     let _ = head.presenter.complete_flip();
                 }
-                if !self.pending_events.is_empty() {
+                if has_more {
                     (self.shared.wakeup)();
                 }
                 Ok(())
@@ -674,23 +677,6 @@ impl Backend {
             DrainOutcome::DisplayChanged => {
                 (self.shared.wakeup)();
                 Err(display_change_pending_err())
-            }
-            DrainOutcome::PendingFull => {
-                eprintln!(
-                    "ferrion-wm-backend: pending event buffer full ({MAX_PENDING_EVENTS}) while draining crtc {crtc}"
-                );
-                if let Some(head) = self
-                    .display
-                    .heads
-                    .iter_mut()
-                    .find(|head| head.info.crtc == crtc)
-                {
-                    head.presenter.clear_in_flight();
-                }
-                (self.shared.wakeup)();
-                Err(io::Error::other(
-                    "pending event buffer full while draining page flip",
-                ))
             }
             DrainOutcome::TimedOut => {
                 if let Some(head) = self
@@ -702,7 +688,7 @@ impl Backend {
                     eprintln!("ferrion-wm-backend: timed out draining page flip on crtc {crtc}");
                     head.presenter.clear_in_flight();
                 }
-                if !self.pending_events.is_empty() {
+                if has_more {
                     (self.shared.wakeup)();
                 }
                 Err(io::Error::new(
@@ -998,11 +984,12 @@ impl Backend {
             DisplayPhase::ChangePending(prev_output, reason) => (prev_output.take(), *reason),
             _ => unreachable!("reconfigure requires ChangePending"),
         };
-        let sender = self.sender.clone();
+        let queue = Arc::clone(&self.queue);
         let shared = Arc::clone(&self.shared);
         let epoch = self.epoch;
         let mut on_other_flip = move |flip: FlipCompletion| {
-            let _ = send(&sender, &shared, BackendEvent::FlipComplete(flip));
+            queue.push_flip(flip);
+            (shared.wakeup)();
         };
         let (replacement, hotplug_seen) = match reason {
             ChangeReason::Hotplug => {
@@ -1025,7 +1012,8 @@ impl Backend {
         if hotplug_seen {
             *phase = DisplayPhase::ChangeQueued(replacement, ChangeReason::Hotplug);
             drop(phase);
-            send(&self.sender, &self.shared, BackendEvent::DisplayChanged)?;
+            self.queue.push_display_changed();
+            (self.shared.wakeup)();
         } else {
             *phase = DisplayPhase::Active(replacement);
             self.shared.changed.notify_one();
@@ -1050,6 +1038,7 @@ impl Drop for Backend {
             self.shared.changed.notify_one();
             prev
         };
+        self.queue.close();
         let _ = self.stop_writer.write_all(&[1]);
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
@@ -1800,15 +1789,18 @@ fn queue_display_change(shared: &Shared, reason: ChangeReason) -> bool {
     }
 }
 
+const MAX_RESUME_DRAIN_READS: usize = 16;
+
 fn read_input(
     input: Arc<Consumer>,
     shared: &Shared,
-    sender: mpsc::SyncSender<BackendEvent>,
+    queue: &EventQueue,
     stop: File,
+    mut resume: File,
     epoch: Instant,
 ) -> io::Result<()> {
     let mut state = InputState::new();
-    let mut events = [unsafe { std::mem::zeroed() }; 32];
+    let mut events = [unsafe { std::mem::zeroed() }; MAX_READ_WIRE_EVENTS];
     loop {
         let drm = {
             let mut phase = shared.phase.lock().unwrap();
@@ -1822,9 +1814,14 @@ fn read_input(
                 }
             }
         };
+        let input_fd = if queue.can_read_input_batch() {
+            input.event_handle().as_raw_fd()
+        } else {
+            -1
+        };
         let mut fds = [
             libc::pollfd {
-                fd: input.event_handle().as_raw_fd(),
+                fd: input_fd,
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -1835,6 +1832,11 @@ fn read_input(
             },
             libc::pollfd {
                 fd: drm.as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: resume.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -1859,6 +1861,9 @@ fn read_input(
                 "input/display poll descriptor closed",
             ));
         }
+        if fds[3].revents & libc::POLLIN != 0 {
+            drain_nonblocking_pipe(&mut resume)?;
+        }
         if fds[2].revents & libc::POLLIN != 0 {
             let mut changed = false;
             match drm.redox_receive_events() {
@@ -1876,7 +1881,8 @@ fn read_input(
                                     tv_us: flip.duration.as_micros().min(u128::from(u64::MAX))
                                         as u64,
                                 };
-                                send(&sender, shared, BackendEvent::FlipComplete(completion))?;
+                                queue.push_flip(completion);
+                                (shared.wakeup)();
                             }
                             _ => {}
                         }
@@ -1893,16 +1899,20 @@ fn read_input(
                 if !queue_display_change(shared, ChangeReason::Hotplug) {
                     return Ok(());
                 }
-                send(&sender, shared, BackendEvent::DisplayChanged)?;
+                queue.push_display_changed();
+                (shared.wakeup)();
                 continue;
             }
         }
-        if fds[0].revents & libc::POLLIN == 0 {
+        if fds[0].revents & libc::POLLIN == 0 && fds[3].revents & libc::POLLIN == 0 {
             continue;
         }
         loop {
             if matches!(*shared.phase.lock().unwrap(), DisplayPhase::Stopped) {
                 return Ok(());
+            }
+            if !queue.can_read_input_batch() {
+                break;
             }
             let event = match input.read_events(&mut events) {
                 Ok(event) => event,
@@ -1916,90 +1926,103 @@ fn read_input(
                     if !queue_display_change(shared, ChangeReason::Handoff) {
                         return Ok(());
                     }
-                    send(&sender, shared, BackendEvent::DisplayChanged)?;
+                    queue.push_display_changed();
+                    (shared.wakeup)();
                     break;
                 }
                 ConsumerEvent::Events(&[]) => break,
-                ConsumerEvent::Events(events) => {
-                    for wire in events {
-                        let mut phase = shared.phase.lock().unwrap();
-                        let output = match &mut *phase {
-                            DisplayPhase::Active(output) => output,
-                            DisplayPhase::Stopped => return Ok(()),
-                            DisplayPhase::ChangeQueued(_, _)
-                            | DisplayPhase::ChangePending(_, _) => {
-                                unreachable!("reader converted input outside Active phase")
-                            }
-                        };
-                        let rects = output.rects();
-                        let rect_slice = &rects[..output.head_count()];
-                        let bounds = output.bounds;
-                        for event in state
-                            .convert(wire.code, wire.a, wire.b, read_us, bounds, rect_slice)
-                            .into_iter()
-                            .flatten()
+                ConsumerEvent::Events(wire_events) => {
+                    assert!(wire_events.len() <= MAX_READ_WIRE_EVENTS);
+                    for wire in wire_events {
+                        let converted;
+                        let mut cursor_timing: Option<CursorTiming> = None;
                         {
-                            if let Input::Motion(motion) = event {
-                                if let Some(target_idx) = output
-                                    .heads
-                                    .iter()
-                                    .position(|h| h.rect.contains(motion.x, motion.y))
-                                {
-                                    let target_id = output.heads[target_idx].id;
-                                    let prev_id = output.active_cursor_head;
-                                    if prev_id != Some(target_id) {
-                                        if let Some(prev_head_id) = prev_id {
-                                            if let Some(prev_head) =
-                                                output.heads.iter().find(|h| h.id == prev_head_id)
-                                            {
-                                                if let Some(prev_cursor) = &prev_head.cursor {
+                            let mut phase = shared.phase.lock().unwrap();
+                            let output = match &mut *phase {
+                                DisplayPhase::Active(output) => output,
+                                DisplayPhase::Stopped => return Ok(()),
+                                DisplayPhase::ChangeQueued(_, _)
+                                | DisplayPhase::ChangePending(_, _) => {
+                                    unreachable!("reader converted input outside Active phase")
+                                }
+                            };
+                            let rects = output.rects();
+                            let rect_slice = &rects[..output.head_count()];
+                            let bounds = output.bounds;
+                            converted = state
+                                .convert(wire.code, wire.a, wire.b, read_us, bounds, rect_slice);
+                            for event in converted.into_iter().flatten() {
+                                if let Input::Motion(motion) = event {
+                                    if let Some(target_idx) = output
+                                        .heads
+                                        .iter()
+                                        .position(|h| h.rect.contains(motion.x, motion.y))
+                                    {
+                                        let target_id = output.heads[target_idx].id;
+                                        let prev_id = output.active_cursor_head;
+                                        if prev_id != Some(target_id) {
+                                            if let Some(prev_head_id) = prev_id {
+                                                if let Some(prev_head) = output
+                                                    .heads
+                                                    .iter()
+                                                    .find(|h| h.id == prev_head_id)
+                                                {
+                                                    if let Some(prev_cursor) = &prev_head.cursor {
+                                                        #[allow(deprecated)]
+                                                        let _ = prev_cursor.drm.set_cursor2(
+                                                            prev_cursor.crtc,
+                                                            None::<&DumbBuffer>,
+                                                            (0, 0),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            output.active_cursor_head = Some(target_id);
+                                            if let Some(cursor) = &output.heads[target_idx].cursor {
+                                                if cursor.shown {
                                                     #[allow(deprecated)]
-                                                    let _ = prev_cursor.drm.set_cursor2(
-                                                        prev_cursor.crtc,
-                                                        None::<&DumbBuffer>,
-                                                        (0, 0),
-                                                    );
+                                                    cursor.drm.set_cursor2(
+                                                        cursor.crtc,
+                                                        Some(&cursor.buffer),
+                                                        cursor.hotspot,
+                                                    )?;
                                                 }
                                             }
                                         }
-                                        output.active_cursor_head = Some(target_id);
-                                        if let Some(cursor) = &output.heads[target_idx].cursor {
+                                        let target = &output.heads[target_idx];
+                                        if let Some(cursor) = &target.cursor {
                                             if cursor.shown {
+                                                let local_x = motion.x - target.rect.x;
+                                                let local_y = motion.y - target.rect.y;
                                                 #[allow(deprecated)]
-                                                cursor.drm.set_cursor2(
-                                                    cursor.crtc,
-                                                    Some(&cursor.buffer),
-                                                    cursor.hotspot,
-                                                )?;
+                                                cursor
+                                                    .drm
+                                                    .move_cursor(cursor.crtc, (local_x, local_y))?;
+                                                cursor_timing = Some(CursorTiming {
+                                                    read_us,
+                                                    completed_us: elapsed_us(epoch),
+                                                    x: motion.x,
+                                                    y: motion.y,
+                                                });
                                             }
-                                        }
-                                    }
-                                    let target = &output.heads[target_idx];
-                                    if let Some(cursor) = &target.cursor {
-                                        if cursor.shown {
-                                            let local_x = motion.x - target.rect.x;
-                                            let local_y = motion.y - target.rect.y;
-                                            #[allow(deprecated)]
-                                            cursor
-                                                .drm
-                                                .move_cursor(cursor.crtc, (local_x, local_y))?;
-                                            let timing = CursorTiming {
-                                                read_us,
-                                                completed_us: elapsed_us(epoch),
-                                                x: motion.x,
-                                                y: motion.y,
-                                            };
-                                            send(
-                                                &sender,
-                                                shared,
-                                                BackendEvent::CursorTiming(timing),
-                                            )?;
                                         }
                                     }
                                 }
                             }
-                            send(&sender, shared, BackendEvent::Input(event))?;
                         }
+                        if let Some(timing) = cursor_timing {
+                            if queue.push_cursor_timing(timing) {
+                                (shared.wakeup)();
+                            }
+                        }
+                        let mut pushed_inputs = 0usize;
+                        for event in converted.into_iter().flatten() {
+                            if queue.push_input(event) {
+                                (shared.wakeup)();
+                            }
+                            pushed_inputs += 1;
+                        }
+                        assert!(pushed_inputs <= MAX_ENTRIES_PER_WIRE);
                     }
                 }
             }
@@ -2007,21 +2030,29 @@ fn read_input(
     }
 }
 
-fn send(
-    sender: &mpsc::SyncSender<BackendEvent>,
-    shared: &Shared,
-    event: BackendEvent,
-) -> io::Result<()> {
-    sender.try_send(event).map_err(|error| match error {
-        mpsc::TrySendError::Full(_) => {
-            io::Error::other("input queue overflow; compositor is not draining events")
+fn signal_nonblocking_pipe(writer: &mut File) {
+    match writer.write(&[1]) {
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) => {}
+        Err(_) => {}
+    }
+}
+
+fn drain_nonblocking_pipe(reader: &mut File) -> io::Result<()> {
+    let mut buf = [0u8; 64];
+    for _ in 0..MAX_RESUME_DRAIN_READS {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
-        mpsc::TrySendError::Disconnected(_) => io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "compositor event receiver closed",
-        ),
-    })?;
-    (shared.wakeup)();
+    }
     Ok(())
 }
 
@@ -2036,6 +2067,14 @@ fn elapsed_ns(epoch: Instant) -> u64 {
 fn stop_pipe() -> io::Result<(File, File)> {
     let mut fds = [-1; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) })
+}
+
+fn nonblocking_pipe() -> io::Result<(File, File)> {
+    let mut fds = [-1; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) })

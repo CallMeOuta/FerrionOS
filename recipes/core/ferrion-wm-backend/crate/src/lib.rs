@@ -15,6 +15,7 @@
 //! ioctl return, not at physical scanout. Presentation timing ends at dirty-fb
 //! return. Neither is a vblank timestamp or an input-device hardware timestamp.
 
+pub mod event_queue;
 pub mod flip_drain;
 mod input;
 pub mod mode_policy;

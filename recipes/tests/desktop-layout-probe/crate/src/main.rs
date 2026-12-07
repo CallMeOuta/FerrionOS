@@ -3,12 +3,11 @@ mod key_frames;
 mod shm_storage;
 use std::{error::Error, time::Duration};
 use wayland_client::{
-    delegate_noop,
+    Connection, Dispatch, QueueHandle, WEnum, delegate_noop,
     protocol::{
-        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat,
+        wl_shm, wl_shm_pool, wl_surface,
     },
-    Connection, Dispatch, QueueHandle, WEnum,
 };
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
@@ -26,6 +25,11 @@ struct State {
     shell: Option<xdg_wm_base::XdgWmBase>,
     presentation: Option<wp_presentation::WpPresentation>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    log_input: bool,
+    pointer_x: f64,
+    pointer_y: f64,
+    pointer_moves: u64,
     window: Option<(
         wl_surface::WlSurface,
         xdg_surface::XdgSurface,
@@ -182,6 +186,11 @@ fn main() -> Result<()> {
         shell: None,
         presentation: None,
         keyboard: None,
+        pointer: None,
+        log_input: std::env::var_os("FERRION_PROBE_LOG_INPUT").is_some_and(|v| v == "1"),
+        pointer_x: 0.0,
+        pointer_y: 0.0,
+        pointer_moves: 0,
         window: None,
         pool: None,
         slot_bytes: DEFAULT_SLOT_BYTES,
@@ -355,6 +364,12 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
             if c.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
                 state.keyboard = Some(seat.get_keyboard(qh, ()));
             }
+            if state.log_input
+                && c.contains(wl_seat::Capability::Pointer)
+                && state.pointer.is_none()
+            {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
         }
     }
 }
@@ -369,21 +384,84 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     ) {
         if let wl_keyboard::Event::Key {
             key,
-            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+            state: WEnum::Value(key_state),
             ..
         } = event
         {
-            if key == 1 {
-                state.running = false;
-            } else {
-                let key = state.key.press();
+            let pressed = matches!(key_state, wl_keyboard::KeyState::Pressed);
+            if state.log_input {
                 println!(
-                    "DD2_KEY role={} key={} received_ns={}",
-                    state.role,
+                    "DD2_INPUT_KEY code={} pressed={}",
                     key,
-                    now_ns()
+                    usize::from(pressed)
                 );
+                if pressed && key == 28 {
+                    println!(
+                        "DD2_INPUT_STATE x={:.1} y={:.1} moves={}",
+                        state.pointer_x, state.pointer_y, state.pointer_moves
+                    );
+                }
             }
+            if pressed {
+                if key == 1 {
+                    state.running = false;
+                } else {
+                    let key = state.key.press();
+                    println!(
+                        "DD2_KEY role={} key={} received_ns={}",
+                        state.role,
+                        key,
+                        now_ns()
+                    );
+                }
+            }
+        }
+    }
+}
+impl Dispatch<wl_pointer::WlPointer, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_x = surface_x;
+                state.pointer_y = surface_y;
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_x = surface_x;
+                state.pointer_y = surface_y;
+                state.pointer_moves = state.pointer_moves.saturating_add(1);
+            }
+            wl_pointer::Event::Button {
+                button,
+                state: WEnum::Value(btn_state),
+                ..
+            } => {
+                let pressed = matches!(btn_state, wl_pointer::ButtonState::Pressed);
+                if state.log_input {
+                    println!(
+                        "DD2_INPUT_BTN button={} pressed={} x={:.1} y={:.1}",
+                        button,
+                        usize::from(pressed),
+                        state.pointer_x,
+                        state.pointer_y
+                    );
+                }
+            }
+            _ => (),
         }
     }
 }
@@ -433,7 +511,10 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, (u64, u64, u64)>
                     * 1_000_000_000
                     + u64::from(tv_nsec);
                 let output_frame = (u64::from(seq_hi) << 32) | u64::from(seq_lo);
-                println!("DD2_PRESENT role={} frame={} key={} commit_ns={} presented_ns={} output_frame={} refresh_ns={}", state.role, data.0, data.2, data.1, presented_ns, output_frame, refresh);
+                println!(
+                    "DD2_PRESENT role={} frame={} key={} commit_ns={} presented_ns={} output_frame={} refresh_ns={}",
+                    state.role, data.0, data.2, data.1, presented_ns, output_frame, refresh
+                );
             }
             wp_presentation_feedback::Event::Discarded => {
                 println!("DD2_DISCARDED role={} frame={}", state.role, data.0)
