@@ -4632,6 +4632,13 @@ def run_display_pacing(args, out):
     return check(args, out, VM, root_shell, run_status, login, ROOT)
 
 
+def run_wm_display_modes(args, out):
+    """Tests R4 sizes, aspect ratios, auto-DPI scale, native portrait, transform 90, and 8K on ferrion-wm."""
+    from wm_display_modes import run_wm_display_modes as check
+
+    return check(args, out, VM, ROOT, root_shell, login, run_status)
+
+
 def run_gpu_heads(args, out):
     """gpu-heads with head 1 given 1280x800 through its VNC client before boot."""
     from display_modes import run_gpu_heads as check
@@ -14578,6 +14585,7 @@ OWN_IMAGE["wm-display-heads"] = run_wm_display_heads
 OWN_IMAGE["display-edid-override"] = run_display_edid_override
 OWN_IMAGE["display-mode-policy"] = run_display_mode_policy
 OWN_IMAGE["display-pacing"] = run_display_pacing
+OWN_IMAGE["wm-display-modes"] = run_wm_display_modes
 OWN_IMAGE["gpu-heads"] = run_gpu_heads
 OWN_IMAGE["desktop-gpu"] = run_desktop_gpu
 OWN_IMAGE["gpu-dmabuf-client"] = run_gpu_dmabuf_client

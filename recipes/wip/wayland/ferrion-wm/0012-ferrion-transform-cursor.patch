@@ -1,0 +1,39 @@
+From: CallMeOuta <105896574+CallMeOuta@users.noreply.github.com>
+Subject: [PATCH] ferrion: Fall back to software cursor on transformed outputs
+
+When an output's transform is not Transform::Normal, hide the hardware
+cursor plane and return software_cursor=true from update_cursor so
+Smithay composites the cursor with the output's rotation instead of
+moving an unrotated hardware cursor plane.
+---
+--- a/src/backend/ferrion.rs
++++ b/src/backend/ferrion.rs
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ // Added for FerrionOS on 2026-11-21, modified 2026-11-22, 2026-11-23, 2026-11-24, 2026-11-25,
+-// 2026-11-27 and 2026-11-28, to niri's backend interface. Input adapter follows FerrionOS's MIT
+-// ferrion-wm-backend; its notices are retained in ferrion-vendor/backend/LICENSE.
++// 2026-11-27, 2026-11-28 and 2026-12-06, to niri's backend interface. Input adapter follows
++// FerrionOS's MIT ferrion-wm-backend; its notices are retained in ferrion-vendor/backend/LICENSE.
+ use std::cell::RefCell;
+ use std::collections::{HashMap, VecDeque};
+ use std::ffi::{c_char, CStr};
+@@ -1777,6 +1777,18 @@
+             }
+             return Ok(false);
+         }
++        if output.current_transform() != Transform::Normal {
++            let needs_hide = !matches!(self.heads[head_idx].cursor, CursorPlane::Hidden);
++            if needs_hide {
++                match self.native.set_cursor_for(head_id, None, (0, 0), (0, 0)) {
++                    Ok(()) => {}
++                    Err(err) if err.kind() == io::ErrorKind::Unsupported => {}
++                    Err(err) => return Err(err.into()),
++                }
++                self.heads[head_idx].cursor = CursorPlane::Hidden;
++            }
++            return Ok(true);
++        }
+         let capacity = match self.native.cursor_size_for(head_id) {
+             Ok(capacity) => capacity,
+             Err(err) if err.kind() == io::ErrorKind::Unsupported => {

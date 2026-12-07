@@ -23,6 +23,7 @@ patches = [
     "0009-ferrion-dmabuf-syncobj.patch",
     "0010-ferrion-exact-pacing.patch",
     "0011-ferrion-surface-buffers.patch",
+    "0012-ferrion-transform-cursor.patch",
 ]
 script = """
 mkdir -p ferrion-vendor

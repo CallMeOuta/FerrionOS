@@ -1976,17 +1976,25 @@ fn read_input(
                                     }
                                     let target = &output.heads[target_idx];
                                     if let Some(cursor) = &target.cursor {
-                                        let local_x = motion.x - target.rect.x;
-                                        let local_y = motion.y - target.rect.y;
-                                        #[allow(deprecated)]
-                                        cursor.drm.move_cursor(cursor.crtc, (local_x, local_y))?;
-                                        let timing = CursorTiming {
-                                            read_us,
-                                            completed_us: elapsed_us(epoch),
-                                            x: motion.x,
-                                            y: motion.y,
-                                        };
-                                        send(&sender, shared, BackendEvent::CursorTiming(timing))?;
+                                        if cursor.shown {
+                                            let local_x = motion.x - target.rect.x;
+                                            let local_y = motion.y - target.rect.y;
+                                            #[allow(deprecated)]
+                                            cursor
+                                                .drm
+                                                .move_cursor(cursor.crtc, (local_x, local_y))?;
+                                            let timing = CursorTiming {
+                                                read_us,
+                                                completed_us: elapsed_us(epoch),
+                                                x: motion.x,
+                                                y: motion.y,
+                                            };
+                                            send(
+                                                &sender,
+                                                shared,
+                                                BackendEvent::CursorTiming(timing),
+                                            )?;
+                                        }
                                     }
                                 }
                             }
