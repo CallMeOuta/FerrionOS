@@ -1,0 +1,18 @@
+[package]
+name = "randd-sim"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Deterministic simulation test of FerrionOS randd generator"
+
+[dependencies]
+rand_chacha = "0.2.2"
+rand_core = "0.5.1"
+sha2 = "0.8.2"
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
+[workspace]

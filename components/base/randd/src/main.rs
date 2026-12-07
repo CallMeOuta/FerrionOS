@@ -2,43 +2,24 @@
 use std::arch::asm;
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
-use std::sync::atomic;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, hint, ptr};
 
-use rand_chacha::ChaCha20Rng;
-use rand_core::RngCore;
+mod engine;
+
+use engine::{wipe, Engine, SEED_BYTES};
 #[cfg(target_arch = "x86_64")]
 use raw_cpuid::CpuId;
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult, Socket};
 use scheme_utils::{Blocking, FpathWriter, HandleMap};
+use sha2::{Digest, Sha256};
 use syscall::data::Stat;
 use syscall::flag::{EventFlags, O_ACCMODE, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_WRONLY};
 use syscall::schemev2::NewFdFlags;
 use syscall::{
     Error, Result, EACCES, EBADF, EEXIST, ENOENT, EPERM, MODE_CHR, MODE_FILE, PAGE_SIZE,
 };
-
-use rand_core::SeedableRng;
-use sha2::{Digest, Sha256};
-
-// This Daemon implements a Cryptographically Secure Random Number Generator
-// that does not block on read - i.e. it is equivalent to linux /dev/urandom
-// We do not implement blocking reads as per linux /dev/random for the reasons outlined
-// here: https://www.2uo.de/myths-about-urandom/
-
-// Rand crate recommends at least 256 bits of entropy to seed the RNG
-const SEED_BYTES: usize = 32;
-
-/// Overwrites a buffer that held seed material with zeros. The writes are volatile so the
-/// compiler keeps them although nothing reads the buffer afterwards.
-fn wipe(buf: &mut [u8]) {
-    for byte in buf.iter_mut() {
-        unsafe { ptr::write_volatile(byte, 0) };
-    }
-    atomic::compiler_fence(atomic::Ordering::SeqCst);
-}
 
 /// The inputs of the generator's key (FerrionOS). Every source is hashed into one SHA-256
 /// digest, each with its name and length, so that no source alone decides the key: a source
@@ -351,29 +332,21 @@ impl Handle {
     }
 }
 
-/// Struct to represent the rand scheme.
 struct RandScheme {
-    prng: ChaCha20Rng,
-    // ChaCha20 is a Cryptographically Secure PRNG
-    // https://docs.rs/rand/0.5.0/rand/prng/chacha/struct.ChaChaRng.html
-    // Allows 2^64 streams of random numbers, which we will equate with file numbers
+    engine: Engine,
     handles: HandleMap<Handle>,
-    /// The sources mixed into the key, in order (FerrionOS).
     sources: Vec<&'static str>,
-    /// Whether one of the sources is a hardware or firmware generator.
     seeded: bool,
-    /// The number of writes to `/scheme/rand` and `/scheme/rand/urandom` mixed in.
     writes: u64,
 }
 
 impl RandScheme {
-    /// Create new rand scheme from a message socket
     fn new() -> RandScheme {
         let (mut seed, sources, seeded) = create_seed();
-        let prng = ChaCha20Rng::from_seed(seed);
+        let engine = Engine::new(seed, 0);
         wipe(&mut seed);
         RandScheme {
-            prng,
+            engine,
             handles: HandleMap::new(),
             sources,
             seeded,
@@ -381,7 +354,6 @@ impl RandScheme {
         }
     }
 
-    /// The text of `/scheme/rand/status`.
     fn status(&self) -> String {
         format!(
             "seeded: {}\nsources: {}\nwrites: {}\n",
@@ -391,20 +363,8 @@ impl RandScheme {
         )
     }
 
-    /// Mixes written bytes into the key together with 32 bytes of the current output.
-    fn mix_in(&mut self, buf: &[u8]) {
-        let mut rng_buf: [u8; SEED_BYTES] = [0; SEED_BYTES];
-        self.prng.fill_bytes(&mut rng_buf);
-        let mut digest = Sha256::new();
-        digest.input(&rng_buf);
-        digest.input(buf);
-        let mut hash = digest.result();
-        let mut seed = [0; SEED_BYTES];
-        seed.copy_from_slice(hash.as_slice());
-        self.prng = ChaCha20Rng::from_seed(seed);
-        wipe(&mut rng_buf);
-        wipe(&mut seed);
-        wipe(hash.as_mut_slice());
+    fn mix_in(&mut self, buf: &[u8], hardware: bool) {
+        self.engine.mix_in(buf, hardware, 0);
     }
 
     /// Gets the open file info for a file descriptor if it is open - error otherwise.
@@ -511,13 +471,9 @@ impl SchemeSync for RandScheme {
             return Ok(count);
         }
 
-        // Check fd and permissions
         self.can_perform_op_on_fd(id, O_RDONLY)?;
 
-        // Setting the stream will ensure that if two clients are reading concurrently, they won't get the same numbers
-        self.prng.set_stream(id as u64); // Should probably find a way to re-instate the counter for this stream, but
-                                         // not doing so won't make the output any less 'random'
-        self.prng.fill_bytes(buf);
+        self.engine.fill_bytes(id as u64, buf, 0, || None);
 
         Ok(buf.len())
     }
@@ -531,7 +487,7 @@ impl SchemeSync for RandScheme {
         _ctx: &CallerCtx,
     ) -> Result<usize> {
         if let Handle::Hardware = self.handles.get(id)? {
-            self.mix_in(buf);
+            self.mix_in(buf, true);
             if !self.sources.contains(&"hardware") {
                 self.sources.push("hardware");
             }
@@ -545,16 +501,9 @@ impl SchemeSync for RandScheme {
             return Ok(buf.len());
         }
 
-        // Check fd and permissions
         self.can_perform_op_on_fd(id, O_WRONLY)?;
 
-        // TODO - when we support other entropy sources, just add this to an entropy pool
-        // TODO - consider having trusted and untrusted entropy writing paths
-        // We have a healthy mistrust of the entropy we're being given, so we won't seed just with
-        // that as the resulting numbers would be predictable based on this input
-        // we'll take 512 bits (arbitrary) from the current PRNG, and seed with that
-        // and the supplied data.
-        self.mix_in(buf);
+        self.mix_in(buf, false);
         self.writes += 1;
         Ok(buf.len())
     }

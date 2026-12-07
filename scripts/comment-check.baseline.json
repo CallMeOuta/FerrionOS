@@ -158,7 +158,7 @@
   "components/base/ramfs/src/main.rs": 2,
   "components/base/ramfs/src/scheme.rs": 39,
   "components/base/randd/Cargo.toml": 0,
-  "components/base/randd/src/main.rs": 71,
+  "components/base/randd/src/main.rs": 43,
   "components/base/rust-toolchain.toml": 0,
   "components/base/rustfmt.toml": 0,
   "components/base/scheme-utils/Cargo.toml": 0,
