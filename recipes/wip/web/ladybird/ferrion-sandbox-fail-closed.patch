@@ -1,0 +1,144 @@
+diff --git a/Services/AudioServer/SandboxUnimplemented.cpp b/Services/AudioServer/SandboxUnimplemented.cpp
+index 036753e9..840ebf16 100644
+--- a/Services/AudioServer/SandboxUnimplemented.cpp
++++ b/Services/AudioServer/SandboxUnimplemented.cpp
+@@ -10,7 +10,11 @@ namespace AudioServer {
+ 
+ ErrorOr<void> apply_sandbox(StringView)
+ {
++#if defined(AK_OS_REDOX)
++    return Error::from_string_literal("Process sandbox is not implemented on FerrionOS; pass --disable-sandbox for development builds");
++#else
+     return {};
++#endif
+ }
+ 
+ }
+diff --git a/Services/CameraServer/SandboxUnimplemented.cpp b/Services/CameraServer/SandboxUnimplemented.cpp
+index 859182ce..85d1add9 100644
+--- a/Services/CameraServer/SandboxUnimplemented.cpp
++++ b/Services/CameraServer/SandboxUnimplemented.cpp
+@@ -11,7 +11,11 @@ namespace CameraServer {
+ // FIXME: Sandbox the CameraServer on macOS once it has a backend there, with the camera as its one system service.
+ ErrorOr<void> apply_sandbox(StringView)
+ {
++#if defined(AK_OS_REDOX)
++    return Error::from_string_literal("Process sandbox is not implemented on FerrionOS; pass --disable-sandbox for development builds");
++#else
+     return {};
++#endif
+ }
+ 
+ }
+diff --git a/Services/Compositor/SandboxUnimplemented.cpp b/Services/Compositor/SandboxUnimplemented.cpp
+index 84e405b8..fa9896d4 100644
+--- a/Services/Compositor/SandboxUnimplemented.cpp
++++ b/Services/Compositor/SandboxUnimplemented.cpp
+@@ -10,7 +10,11 @@ namespace Compositor {
+ 
+ ErrorOr<void> apply_sandbox(StringView, StringView, StringView)
+ {
++#if defined(AK_OS_REDOX)
++    return Error::from_string_literal("Process sandbox is not implemented on FerrionOS; pass --disable-sandbox for development builds");
++#else
+     return {};
++#endif
+ }
+ 
+ }
+diff --git a/Services/ImageDecoder/SandboxUnimplemented.cpp b/Services/ImageDecoder/SandboxUnimplemented.cpp
+index edc1036d..396fb8a1 100644
+--- a/Services/ImageDecoder/SandboxUnimplemented.cpp
++++ b/Services/ImageDecoder/SandboxUnimplemented.cpp
+@@ -10,7 +10,11 @@ namespace ImageDecoder {
+ 
+ ErrorOr<void> apply_sandbox(StringView)
+ {
++#if defined(AK_OS_REDOX)
++    return Error::from_string_literal("Process sandbox is not implemented on FerrionOS; pass --disable-sandbox for development builds");
++#else
+     return {};
++#endif
+ }
+ 
+ }
+diff --git a/Services/MediaServer/SandboxUnimplemented.cpp b/Services/MediaServer/SandboxUnimplemented.cpp
+index fc082f52..59004a2e 100644
+--- a/Services/MediaServer/SandboxUnimplemented.cpp
++++ b/Services/MediaServer/SandboxUnimplemented.cpp
+@@ -10,7 +10,11 @@ namespace MediaServer {
+ 
+ ErrorOr<void> apply_sandbox(StringView)
+ {
++#if defined(AK_OS_REDOX)
++    return Error::from_string_literal("Process sandbox is not implemented on FerrionOS; pass --disable-sandbox for development builds");
++#else
+     return {};
++#endif
+ }
+ 
+ }
+diff --git a/Services/RendererSandboxUnimplemented.cpp b/Services/RendererSandboxUnimplemented.cpp
+index 53042525..af083ffb 100644
+--- a/Services/RendererSandboxUnimplemented.cpp
++++ b/Services/RendererSandboxUnimplemented.cpp
+@@ -10,7 +10,11 @@ namespace RendererSandbox {
+ 
+ ErrorOr<void> apply_sandbox(StringView)
+ {
++#if defined(AK_OS_REDOX)
++    return Error::from_string_literal("Process sandbox is not implemented on FerrionOS; pass --disable-sandbox for development builds");
++#else
+     return {};
++#endif
+ }
+ 
+ }
+diff --git a/Services/RequestServer/SandboxUnimplemented.cpp b/Services/RequestServer/SandboxUnimplemented.cpp
+index 96865014..00217bea 100644
+--- a/Services/RequestServer/SandboxUnimplemented.cpp
++++ b/Services/RequestServer/SandboxUnimplemented.cpp
+@@ -10,7 +10,11 @@ namespace RequestServer {
+ 
+ ErrorOr<void> apply_sandbox(StringView, Vector<ByteString> const&, Optional<StringView>)
+ {
++#if defined(AK_OS_REDOX)
++    return Error::from_string_literal("Process sandbox is not implemented on FerrionOS; pass --disable-sandbox for development builds");
++#else
+     return {};
++#endif
+ }
+ 
+ }
+diff --git a/Services/VideoDecoderServer/SandboxUnimplemented.cpp b/Services/VideoDecoderServer/SandboxUnimplemented.cpp
+index 07218585..2dd5baf7 100644
+--- a/Services/VideoDecoderServer/SandboxUnimplemented.cpp
++++ b/Services/VideoDecoderServer/SandboxUnimplemented.cpp
+@@ -10,7 +10,11 @@ namespace VideoDecoderServer {
+ 
+ ErrorOr<void> apply_sandbox(StringView)
+ {
++#if defined(AK_OS_REDOX)
++    return Error::from_string_literal("Process sandbox is not implemented on FerrionOS; pass --disable-sandbox for development builds");
++#else
+     return {};
++#endif
+ }
+ 
+ }
+diff --git a/Services/WebRTCClient/SandboxUnimplemented.cpp b/Services/WebRTCClient/SandboxUnimplemented.cpp
+index 273230a9..bb69bebd 100644
+--- a/Services/WebRTCClient/SandboxUnimplemented.cpp
++++ b/Services/WebRTCClient/SandboxUnimplemented.cpp
+@@ -10,7 +10,11 @@ namespace WebRTCClient {
+ 
+ ErrorOr<void> apply_sandbox(StringView, NetworkAccess)
+ {
++#if defined(AK_OS_REDOX)
++    return Error::from_string_literal("Process sandbox is not implemented on FerrionOS; pass --disable-sandbox for development builds");
++#else
+     return {};
++#endif
+ }
+ 
+ }
