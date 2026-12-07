@@ -15,7 +15,7 @@ use crate::{
     },
     memory::{Page, VirtualAddress, PAGE_SIZE},
     scheme::{proc::ProcScheme, CallerCtx, FileHandle, KernelScheme, KernelSchemes, OpenResult, StrOrBytes},
-    sync::{CleanLockToken, LockToken, RwLock, L4},
+    sync::{CleanLockToken, LockToken, L4},
     syscall::{error::*, flag::*},
 };
 use ::syscall::data::GlobalSchemes;
@@ -77,6 +77,22 @@ pub fn copy_path_to_buf(raw_path: UserSliceRo, max_len: usize) -> Result<String>
 // TODO: Define elsewhere
 const PATH_MAX: usize = PAGE_SIZE;
 
+fn new_scheme_local_description(
+    scheme: &KernelSchemes,
+    number: usize,
+    flags: u32,
+    internal_flags: InternalFlags,
+    token: &mut CleanLockToken,
+) -> Result<Arc<LockedFileDescription>> {
+    match FileDescription::try_new_locked(0, scheme.downgrade(), number, flags, internal_flags) {
+        Ok(desc) => Ok(desc),
+        Err(err) => {
+            let _ = scheme.close(number, token);
+            Err(err)
+        }
+    }
+}
+
 /// Open file descriptor to specified index
 pub fn openat_into(
     fh: FileHandle,
@@ -106,9 +122,9 @@ pub fn openat_into(
         );
 
         match res? {
-            OpenResult::SchemeLocal(number, internal_flags) => Arc::new(RwLock::new(
-                FileDescription::new(0, scheme.downgrade(), number, flags as u32, internal_flags),
-            )),
+            OpenResult::SchemeLocal(number, internal_flags) => {
+                new_scheme_local_description(&scheme, number, flags as u32, internal_flags, token)?
+            }
             OpenResult::External(desc) => desc,
         }
     };
@@ -153,13 +169,7 @@ fn duplicate_file(
 
     let new_description = match scheme.kdup(description.number, user_buf, caller_ctx, token)? {
         OpenResult::SchemeLocal(number, internal_flags) => {
-            Arc::new(RwLock::new(FileDescription::new(
-                0,
-                scheme.downgrade(),
-                number,
-                description.flags,
-                internal_flags,
-            )))
+            new_scheme_local_description(&scheme, number, description.flags, internal_flags, token)?
         }
         OpenResult::External(desc) => desc,
     };

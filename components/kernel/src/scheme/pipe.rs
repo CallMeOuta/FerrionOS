@@ -84,19 +84,22 @@ pub fn pipe(token: &mut CleanLockToken) -> Result<(usize, usize)> {
     }
     crate::percpu::user_charged(|| pipes.try_reserve(1)).map_err(|_| Error::new(ENOMEM))?;
 
-    let pipe_obj = Arc::new(Pipe {
-        queue: Mutex::new(VecDeque::new()),
-        read_condition: WaitCondition::new(),
-        write_condition: WaitCondition::new(),
-        writer_is_alive: AtomicBool::new(true),
-        reader_is_alive: AtomicBool::new(true),
-        has_run_dup: AtomicBool::new(false),
-        fd_queue: Mutex::new(PipeFdQueue {
-            fds: VecDeque::new(),
-            pending_reads: 0,
-        }),
-        _owner_slot: slot,
-    });
+    let pipe_obj = crate::percpu::user_charged(|| {
+        Arc::try_new(Pipe {
+            queue: Mutex::new(VecDeque::new()),
+            read_condition: WaitCondition::new(),
+            write_condition: WaitCondition::new(),
+            writer_is_alive: AtomicBool::new(true),
+            reader_is_alive: AtomicBool::new(true),
+            has_run_dup: AtomicBool::new(false),
+            fd_queue: Mutex::new(PipeFdQueue {
+                fds: VecDeque::new(),
+                pending_reads: 0,
+            }),
+            _owner_slot: slot,
+        })
+    })
+    .map_err(|_| Error::new(ENOMEM))?;
 
     // Bit 0 is used for WRITE_NOT_READ_BIT
     let id = PIPE_NEXT_ID.fetch_add(2, Ordering::Relaxed);

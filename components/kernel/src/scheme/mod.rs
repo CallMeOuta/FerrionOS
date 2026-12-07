@@ -305,16 +305,16 @@ impl KernelScheme for SchemeList {
         };
         if let Some(inner) = inner_opt {
             let params = unsafe { user_buf.read_exact::<NewFdParams>()? };
+            let internal_flags =
+                InternalFlags::from_extra0(params.internal_flags).ok_or(Error::new(EINVAL))?;
 
-            return Ok(OpenResult::External(Arc::new(RwLock::new(
-                FileDescription::new(
-                    params.offset,
-                    KernelSchemeRef::User(inner),
-                    params.number,
-                    params.flags as u32,
-                    InternalFlags::from_extra0(params.internal_flags).ok_or(Error::new(EINVAL))?,
-                ),
-            ))));
+            return Ok(OpenResult::External(FileDescription::try_new_locked(
+                params.offset,
+                KernelSchemeRef::User(inner),
+                params.number,
+                params.flags as u32,
+                internal_flags,
+            )?));
         }
 
         const EXPECTED: &[u8] = b"create-scheme";

@@ -60,7 +60,8 @@ impl KernelScheme for EventScheme {
         }
         crate::percpu::user_charged(|| qs.try_reserve(1)).map_err(|_| Error::new(ENOMEM))?;
         let id = next_queue_id();
-        let queue = Arc::new(EventQueue::new(id, slot));
+        let queue = crate::percpu::user_charged(|| Arc::try_new(EventQueue::new(id, slot)))
+            .map_err(|_| Error::new(ENOMEM))?;
         qs.insert(id, queue);
 
         Ok(OpenResult::SchemeLocal(id.get(), InternalFlags::empty()))

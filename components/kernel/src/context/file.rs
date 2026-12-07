@@ -12,7 +12,9 @@ use crate::{
 };
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use syscall::{schemev2::NewFdFlags, Error, GlobalSchemes, RwFlags, ENODEV, O_APPEND, O_NONBLOCK};
+use syscall::{
+    schemev2::NewFdFlags, Error, GlobalSchemes, RwFlags, ENODEV, ENOMEM, O_APPEND, O_NONBLOCK,
+};
 
 static LIVE_FILE_DESCRIPTIONS: AtomicUsize = AtomicUsize::new(0);
 static CREATED_FILE_DESCRIPTIONS: AtomicUsize = AtomicUsize::new(0);
@@ -139,6 +141,27 @@ impl FileDescription {
             internal_flags,
             _live: LiveFileDescGuard::new(),
         }
+    }
+
+    pub fn try_new_locked(
+        offset: u64,
+        scheme_ref: KernelSchemeRef,
+        number: usize,
+        flags: u32,
+        internal_flags: InternalFlags,
+    ) -> Result<Arc<LockedFileDescription>> {
+        let mut slot =
+            crate::percpu::user_charged(|| Arc::<LockedFileDescription>::try_new_uninit())
+                .map_err(|_| Error::new(ENOMEM))?;
+        let slot_mut = Arc::get_mut(&mut slot).expect("fresh Arc::try_new_uninit is unique");
+        slot_mut.write(RwLock::new(Self::new(
+            offset,
+            scheme_ref,
+            number,
+            flags,
+            internal_flags,
+        )));
+        Ok(unsafe { slot.assume_init() })
     }
 
     pub fn rw_flags(&self, rw: RwFlags) -> u32 {
