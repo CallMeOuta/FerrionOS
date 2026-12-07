@@ -1,0 +1,101 @@
+diff --git a/Libraries/LibWasm/Engine/src/runtime/interpreter.rs b/Libraries/LibWasm/Engine/src/runtime/interpreter.rs
+index 5d0db502..3242058e 100644
+--- a/Libraries/LibWasm/Engine/src/runtime/interpreter.rs
++++ b/Libraries/LibWasm/Engine/src/runtime/interpreter.rs
+@@ -197,6 +197,14 @@ mod fault {
+         }
+     }
+ 
++    #[cfg(all(target_os = "redox", target_arch = "x86_64"))]
++    unsafe fn instruction_pointer(context: *mut libc::c_void) -> *mut usize {
++        unsafe {
++            let context = context.cast::<libc::ucontext_t>();
++            (&raw mut (*context).uc_mcontext.rip).cast()
++        }
++    }
++
+     unsafe fn forward(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+         unsafe {
+             let previous = if signal == libc::SIGSEGV {
+diff --git a/Libraries/LibWasm/Engine/src/runtime/jit.rs b/Libraries/LibWasm/Engine/src/runtime/jit.rs
+index 08068787..250a6c55 100644
+--- a/Libraries/LibWasm/Engine/src/runtime/jit.rs
++++ b/Libraries/LibWasm/Engine/src/runtime/jit.rs
+@@ -683,6 +683,7 @@ mod native {
+ 
+     /// The code the process's stores share.
+     pub struct Stubs {
++        #[cfg_attr(target_os = "redox", allow(dead_code))]
+         pub trap_exit: u64,
+         pub entry: u64,
+         /// Where the entry trampoline's call of compiled code returns to.
+@@ -822,7 +823,12 @@ mod native {
+             libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_JIT,
+         );
+-        #[cfg(not(target_os = "macos"))]
++        #[cfg(target_os = "redox")]
++        let (protection, flags) = (
++            libc::PROT_READ | libc::PROT_EXEC,
++            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++        );
++        #[cfg(not(any(target_os = "macos", target_os = "redox")))]
+         let (protection, flags) = (
+             libc::PROT_READ | libc::PROT_EXEC,
+             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+@@ -1898,6 +1904,7 @@ mod native {
+     use crate::runtime::{InstanceAddress, Store};
+ 
+     pub struct Stubs {
++        #[cfg_attr(target_os = "redox", allow(dead_code))]
+         pub trap_exit: u64,
+         pub adapter: u64,
+     }
+diff --git a/Libraries/LibWasm/Engine/src/runtime/memory.rs b/Libraries/LibWasm/Engine/src/runtime/memory.rs
+index 03455d79..6db2d46a 100644
+--- a/Libraries/LibWasm/Engine/src/runtime/memory.rs
++++ b/Libraries/LibWasm/Engine/src/runtime/memory.rs
+@@ -333,12 +333,16 @@ unsafe impl Send for MemoryInstance {}
+ #[cfg(unix)]
+ mod platform {
+     pub unsafe fn reserve(size: usize) -> *mut u8 {
++        #[cfg(target_os = "redox")]
++        let noreserve = 0;
++        #[cfg(not(target_os = "redox"))]
++        let noreserve = libc::MAP_NORESERVE;
+         let pointer = unsafe {
+             libc::mmap(
+                 std::ptr::null_mut(),
+                 size,
+                 libc::PROT_NONE,
+-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
++                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | noreserve,
+                 -1,
+                 0,
+             )
+diff --git a/Libraries/LibWasm/Engine/src/wasi.rs b/Libraries/LibWasm/Engine/src/wasi.rs
+index 61d169c2..def8141e 100644
+--- a/Libraries/LibWasm/Engine/src/wasi.rs
++++ b/Libraries/LibWasm/Engine/src/wasi.rs
+@@ -858,6 +858,7 @@ mod platform {
+             0 => Ok(libc::CLOCK_REALTIME),
+             1 => Ok(libc::CLOCK_MONOTONIC),
+             2 => Ok(libc::CLOCK_PROCESS_CPUTIME_ID),
++            #[cfg(not(target_os = "redox"))]
+             3 => Ok(libc::CLOCK_THREAD_CPUTIME_ID),
+             _ => Err(ERRNO_INVAL),
+         }
+@@ -886,11 +887,11 @@ mod platform {
+     }
+ 
+     // NB: The libc crate does not bind getentropy() for musl, whose C library has it.
+-    #[cfg(target_env = "musl")]
++    #[cfg(any(target_env = "musl", target_os = "redox"))]
+     unsafe extern "C" {
+         fn getentropy(buffer: *mut libc::c_void, length: libc::size_t) -> libc::c_int;
+     }
+-    #[cfg(not(target_env = "musl"))]
++    #[cfg(not(any(target_env = "musl", target_os = "redox")))]
+     use libc::getentropy;
+ 
+     pub fn fill_with_random(bytes: &mut [u8]) -> Result<(), Errno> {
