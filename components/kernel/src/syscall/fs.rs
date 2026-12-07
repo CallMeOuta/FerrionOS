@@ -339,16 +339,19 @@ fn call_fdwrite(
     metadata: &[u64],
     token: &mut CleanLockToken,
 ) -> Result<usize> {
-    if !payload.len().is_multiple_of(size_of::<usize>()) {
+    let max_payload_bytes = crate::context::CONTEXT_MAX_FILES * size_of::<usize>();
+    if !payload.len().is_multiple_of(size_of::<usize>()) || payload.len() > max_payload_bytes {
         return Err(Error::new(EINVAL));
     }
-    let payload_chunks = payload.in_exact_chunks(size_of::<usize>());
-    let fds = payload_chunks
-        .map(|chunk| {
-            let fd = chunk.read_usize()?;
-            Ok(FileHandle::from(fd))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let fd_count = payload.len() / size_of::<usize>();
+    let mut fds = Vec::new();
+    crate::percpu::user_charged(|| fds.try_reserve_exact(fd_count))
+        .map_err(|_| Error::new(ENOMEM))?;
+    for chunk in payload.in_exact_chunks(size_of::<usize>()) {
+        let fd = chunk.read_usize()?;
+        fds.push(FileHandle::from(fd));
+    }
+    assert_eq!(fds.len(), fd_count);
 
     let is_clone = flags.contains(CallFlags::FD_CLONE);
     let is_exclusive = flags.contains(CallFlags::FD_EXCLUSIVE);
@@ -364,22 +367,26 @@ fn call_fdwrite(
         Ok((desc.scheme_ref.upgrade()?, desc.number))
     })?;
 
-    let mut descs_to_send: Vec<Arc<crate::context::file::LockedFileDescription>> =
-        with_current_ctx(token, |context, token| {
-            let files = if is_clone {
-                if is_exclusive && !fds.is_empty() {
-                    let _ = context.bulk_get_files(&fds, token)?;
-                    return Err(Error::new(EBUSY));
-                }
-                context.bulk_get_files(&fds, token)?
-            } else {
-                context
-                    .files
-                    .write(token.token())
-                    .bulk_remove_files_checked(&fds, is_exclusive)?
-            };
-            Ok(files.into_iter().map(|f| f.description).collect())
-        })?;
+    let mut descs_to_send: Vec<Arc<LockedFileDescription>> = Vec::new();
+    crate::percpu::user_charged(|| descs_to_send.try_reserve_exact(fds.len()))
+        .map_err(|_| Error::new(ENOMEM))?;
+    with_current_ctx(token, |context, token| {
+        let files = if is_clone {
+            if is_exclusive && !fds.is_empty() {
+                let _ = context.bulk_get_files(&fds, token)?;
+                return Err(Error::new(EBUSY));
+            }
+            context.bulk_get_files(&fds, token)?
+        } else {
+            context
+                .files
+                .write(token.token())
+                .bulk_remove_files_checked(&fds, is_exclusive)?
+        };
+        assert!(descs_to_send.capacity() >= files.len());
+        descs_to_send.extend(files.into_iter().map(|f| f.description));
+        Ok(())
+    })?;
 
     let res = scheme.kfdwrite(number, &mut descs_to_send, flags_to_scheme, metadata, token);
 

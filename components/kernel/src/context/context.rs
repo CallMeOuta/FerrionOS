@@ -369,10 +369,7 @@ impl Context {
         handles: &[FileHandle],
         lock_token: &mut LockToken<L4>,
     ) -> Result<Vec<FileDescriptor>> {
-        self.files
-            .read(lock_token.token())
-            .bulk_get_files(handles)
-            .map(|files| files.into_iter().cloned().collect())
+        self.files.read(lock_token.token()).bulk_get_files(handles)
     }
 
     /// Insert a file with a specific handle number. This is used by dup2
@@ -856,14 +853,16 @@ impl FdTbl {
         fdtbl.get_mut(real_index)
     }
 
-    fn bulk_get_files(&self, handles: &[FileHandle]) -> Result<Vec<&FileDescriptor>> {
+    fn bulk_get_files(&self, handles: &[FileHandle]) -> Result<Vec<FileDescriptor>> {
         // Validate that all handles are valid before proceeding to avoid partial results.
         self.validate_handles(handles)?;
 
-        let files = handles
-            .iter()
-            .map(|&i| self.get_file(i).expect("File should exist"))
-            .collect();
+        let mut files = Vec::new();
+        crate::percpu::user_charged(|| files.try_reserve_exact(handles.len()))
+            .map_err(|_| Error::new(ENOMEM))?;
+        for &i in handles {
+            files.push(self.get_file(i).expect("File should exist").clone());
+        }
 
         Ok(files)
     }

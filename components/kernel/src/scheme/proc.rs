@@ -2124,13 +2124,22 @@ impl ContextHandle {
                 match op {
                     FileTableVerb::Close => {
                         let files = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
-                        let payload_chunks = payload.in_exact_chunks(size_of::<usize>());
-                        let fds = payload_chunks
-                            .map(|chunk| {
-                                let fd = chunk.read_usize()?;
-                                Ok(FileHandle::from(fd))
-                            })
-                            .collect::<Result<Vec<_>>>()?;
+                        let max_payload_bytes =
+                            crate::context::CONTEXT_MAX_FILES * size_of::<usize>();
+                        if !payload.len().is_multiple_of(size_of::<usize>())
+                            || payload.len() > max_payload_bytes
+                        {
+                            return Err(Error::new(EINVAL));
+                        }
+                        let fd_count = payload.len() / size_of::<usize>();
+                        let mut fds = Vec::new();
+                        crate::percpu::user_charged(|| fds.try_reserve_exact(fd_count))
+                            .map_err(|_| Error::new(ENOMEM))?;
+                        for chunk in payload.in_exact_chunks(size_of::<usize>()) {
+                            let fd = chunk.read_usize()?;
+                            fds.push(FileHandle::from(fd));
+                        }
+                        assert_eq!(fds.len(), fd_count);
                         let num_fds = fds.len();
                         let files_to_close = files.write(token.token()).bulk_remove_files(&fds)?;
                         files_to_close.into_iter().for_each(|file| {
