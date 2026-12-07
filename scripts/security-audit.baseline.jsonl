@@ -414,3 +414,4 @@
 {"check": "downloads", "subject": "just", "status": "pass", "note": "pinned input and verification present in podman/rustinstall.sh", "fix": ""}
 {"check": "downloads", "subject": "cbindgen", "status": "pass", "note": "pinned input and verification present in podman/rustinstall.sh", "fix": ""}
 {"check": "downloads", "subject": "pkgutils repository key", "status": "fail", "note": "pkgutils fetches a repository's key from that repository when it has none (pkg-lib/src/repo_manager.rs, outside this repository)", "fix": "ship the repository key in the image and refuse a repository without one"}
+{"check": "keys", "subject": "build/id_ed25519.toml", "status": "fail", "note": "checkout-local pkgar secret key readable by cook containers; images built here install build/id_ed25519.pub.toml as /etc/pkg/id_ed25519.pub.toml", "fix": "isolate package signing per recipe (RB8) and trust release keys only on shipped images (S15)"}

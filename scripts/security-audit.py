@@ -20,8 +20,34 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE = ROOT / "scripts" / "security-audit.baseline.jsonl"
-CHECKS = ("accounts", "sources", "downloads")
-ALL_CHECKS = ("accounts", "sources", "downloads", "files")
+CHECKS = ("accounts", "sources", "downloads", "keys")
+ALL_CHECKS = ("accounts", "sources", "downloads", "keys", "files")
+MAX_KEY_SCAN_ENTRIES = 100_000
+MAX_KEY_SCAN_BYTES = 16 * 1024
+PEM_PRIVATE_KEY_RE = re.compile(rb"-----BEGIN " + rb"[A-Z0-9 ]*PRIVATE KEY-----")
+PKGAR_SKEY_RE = re.compile(rb'(?m)^\s*skey\s*=\s*"[A-Za-z0-9+/=_-]{32,}"')
+PKGAR_SALT_RE = re.compile(rb'(?m)^\s*salt\s*=\s*"')
+PKGAR_NONCE_RE = re.compile(rb'(?m)^\s*nonce\s*=\s*"')
+KEY_SCAN_SKIP_NAMES = frozenset({
+    ".git",
+    ".cargo",
+    ".rustup",
+    ".cache",
+    ".mozbuild",
+    "target",
+    "prefix",
+    "repo",
+    "sccache-shared",
+})
+KEY_SCAN_SKIP_NESTED_CHECKOUT_DIRS = frozenset({
+    "recipes",
+    "components",
+    "book",
+    "docs",
+    "branding",
+    "sim",
+})
+KEY_SCAN_SKIP_BUILD_ARCHES = frozenset({"x86_64", "aarch64", "riscv64gc"})
 CLOSURE_CONFIGS = (
     "config/minimal.toml",
     "config/desktop-minimal.toml",
@@ -696,6 +722,125 @@ def check_files(image_root):
     return out
 
 
+def classify_private_key(path):
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size == 0 or st.st_size > MAX_KEY_SCAN_BYTES:
+        return None
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if PEM_PRIVATE_KEY_RE.search(data):
+        return "PEM private key"
+    if (path.suffix == ".toml"
+            and PKGAR_SKEY_RE.search(data)
+            and PKGAR_SALT_RE.search(data)
+            and PKGAR_NONCE_RE.search(data)):
+        return "pkgar secret key"
+    return None
+
+
+def should_skip_key_scan_dir(dirpath, name):
+    if name in KEY_SCAN_SKIP_NAMES or name.startswith("fstools") or name.endswith("-target"):
+        return True
+    parent_name = os.path.basename(dirpath)
+    if parent_name == "build" and name in KEY_SCAN_SKIP_BUILD_ARCHES:
+        return True
+    if name in KEY_SCAN_SKIP_NESTED_CHECKOUT_DIRS:
+        if os.path.exists(os.path.join(dirpath, ".git")) and os.path.isfile(os.path.join(dirpath, "mk", "config.mk")):
+            return True
+    parts = Path(dirpath).parts
+    if name in ("source", "target") and "recipes" in parts:
+        return True
+    if os.path.isfile(os.path.join(dirpath, name, "CACHEDIR.TAG")):
+        return True
+    return False
+
+
+def check_keys():
+    candidates = []
+    seen = set()
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z"],
+        cwd=ROOT,
+        capture_output=True,
+        check=False,
+    )
+    if tracked.returncode == 0:
+        for raw in tracked.stdout.split(b"\0"):
+            if not raw:
+                continue
+            rel_path = raw.decode("utf-8", errors="surrogateescape")
+            if rel_path not in seen:
+                seen.add(rel_path)
+                candidates.append((rel_path, ROOT / rel_path))
+    build_root = ROOT / "build"
+    scanned_build = 0
+    truncated = False
+    if build_root.is_dir() and not build_root.is_symlink():
+        for dirpath, dirnames, filenames in os.walk(build_root, followlinks=False):
+            rel_dir = Path(dirpath).relative_to(ROOT).as_posix()
+            kept = []
+            for d in sorted(dirnames):
+                if should_skip_key_scan_dir(dirpath, d):
+                    continue
+                if (Path(dirpath) / d).is_symlink():
+                    continue
+                kept.append(d)
+            dirnames[:] = kept
+            for name in sorted(filenames):
+                scanned_build += 1
+                if scanned_build > MAX_KEY_SCAN_ENTRIES:
+                    truncated = True
+                    break
+                child_rel = f"{rel_dir}/{name}"
+                if child_rel not in seen:
+                    seen.add(child_rel)
+                    candidates.append((child_rel, Path(dirpath) / name))
+            if truncated:
+                break
+    out = []
+    for rel_path, path in sorted(candidates, key=lambda item: item[0]):
+        kind = classify_private_key(path)
+        if kind is None:
+            continue
+        if rel_path == "build/id_ed25519.toml" and kind == "pkgar secret key":
+            out.append(line(
+                "keys",
+                rel_path,
+                "fail",
+                "checkout-local pkgar secret key readable by cook containers; images built here install build/id_ed25519.pub.toml as /etc/pkg/id_ed25519.pub.toml",
+                "isolate package signing per recipe (RB8) and trust release keys only on shipped images (S15)",
+            ))
+        else:
+            out.append(line(
+                "keys",
+                rel_path,
+                "fail",
+                f"{kind} inside checkout (readable by cook containers)",
+                "move development signing keys outside the checkout to FERRION_DEV_KEYS (mode 0700) and remove the checkout copy",
+            ))
+    if truncated:
+        out.append(line(
+            "keys",
+            "build/",
+            "fail",
+            f"key scan reached entry limit ({MAX_KEY_SCAN_ENTRIES} files under build/)",
+            "clean stale scratch files under build/ or extend key-scan skip rules",
+        ))
+    else:
+        out.append(line(
+            "keys",
+            "checkout",
+            "pass",
+            f"scanned {len(candidates)} files ({scanned_build} under build/)",
+        ))
+    return out
+
+
 # main -----------------------------------------------------------------------
 
 def main(argv):
@@ -742,6 +887,7 @@ def main(argv):
         "accounts": check_accounts,
         "sources": lambda: check_sources(closures, repo_bin),
         "downloads": check_downloads,
+        "keys": check_keys,
         "files": lambda: check_files(image_root),
     }
     results = [r for name in ALL_CHECKS if name in active for r in run[name]()]

@@ -11,8 +11,8 @@ Usage: $0 [-o <out-dir>] [-k <key-dir>] [-t <seconds>] [-r <redoxfs>] <harddrive
   -o <out-dir>   results: <case>/serial.log, <case>/screen.png, summary.txt
                  (default: build/secure-boot-test)
   -k <key-dir>   PK, KEK and db as <name>.key and <name>.crt, and owner.guid; missing ones are
-                 generated (default: <out-dir>/keys). The development keys of
-                 scripts/secure-boot-keys.sh (build/secure-boot-keys) work here too
+                 generated (default: temporary directory removed on exit). The development keys
+                 of scripts/secure-boot-keys.sh (SECURE_BOOT_KEYS in mk/config.mk) work here too
   -t <seconds>   how long one boot may take to reach the login or the refusal (default: 120)
   -r <redoxfs>   the FUSE tool that mounts the image's filesystem, for the tamper cases of a
                  verified-boot image (default: build/fstools/bin/redoxfs)
@@ -47,7 +47,6 @@ shift $((OPTIND - 1))
 IMAGE="$1"
 [ -f "$IMAGE" ] || { echo "secure-boot-test: $IMAGE is not a file" >&2; exit 2; }
 [[ "$TIMEOUT" =~ ^[0-9]+$ ]] || usage
-KEYS="${KEYS:-$OUT/keys}"
 
 BOOT_PROG=secure-boot-test
 . scripts/boot-signing-lib.sh
@@ -71,10 +70,16 @@ if [ -z "$OVMF_CODE" ] || [ -z "$OVMF_VARS" ]; then
     exit 2
 fi
 
-mkdir -p "$OUT" "$KEYS"
+mkdir -p "$OUT"
 WORK="$(mktemp -d "$OUT/work.XXXXXX")"
 BOOT_WORK="$WORK"
 trap boot_cleanup EXIT
+if [ -z "$KEYS" ]; then
+    KEYS="$WORK/keys"
+    install -d -m 0700 "$KEYS"
+else
+    mkdir -p "$KEYS"
+fi
 
 for name in PK KEK db; do
     sb_make_cert "$KEYS" "$name" "/CN=FerrionOS Secure Boot test $name/"

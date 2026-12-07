@@ -56,8 +56,12 @@ HOST_CARGO=env -u RUSTUP_TOOLCHAIN -u CC -u TARGET $(if $(HOST_CARGO_CODEGEN_ENV
 REDOXFS_MKFS_FLAGS?=
 ## Verified boot for harddrive.img, 1 by default: its UEFI bootloader starts only the kernel and initfs signed with this build's key (scripts/verified-boot-sign.sh, which needs FUSE, OpenSSL 3 and python3). 0 builds an image whose bootloader verifies nothing and offers the boot environment editor. Not for live images
 VERIFIED_BOOT?=1
+## Directory outside the checkout where development signing keys are kept (mode 0700): verified-boot/, secure-boot/, release/. Never mounted into cook containers. Package builds still write build/id_ed25519.toml locally and images built here install build/id_ed25519.pub.toml as /etc/pkg/id_ed25519.pub.toml (RB8 isolates package signing; S15 limits shipped images to release keys)
+FERRION_DEV_KEYS?=$(if $(XDG_DATA_HOME),$(XDG_DATA_HOME),$(HOME)/.local/share)/ferrionos/dev-keys
 ## Where the verified-boot development key pair is kept, made on first use
-VERIFIED_BOOT_KEYS?=build/verified-boot
+VERIFIED_BOOT_KEYS?=$(FERRION_DEV_KEYS)/verified-boot
+## Where the UEFI Secure Boot development keys (PK, KEK, db) are kept by scripts/secure-boot-keys.sh
+SECURE_BOOT_KEYS?=$(FERRION_DEV_KEYS)/secure-boot
 ## A PKCS#11 URI of an Ed25519 key on a hardware token, which then signs instead of the development key: release builds (see scripts/verified-boot-sign.sh)
 VERIFIED_BOOT_SIGNER?=
 ## Include the image's AAC-LC decoder (libfdk_aac from fdk-aac-free) in FFmpeg, 1 by default. 0 omits fdk-aac-free and libfdk_aac from FFmpeg and the image

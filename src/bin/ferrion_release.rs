@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,6 +31,7 @@ const ED25519_SPKI_PREFIX: [u8; 12] = [
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
 const MAX_CLI_ARGS: usize = 512;
+const MAX_ANCESTOR_STEPS: usize = 64;
 
 const USAGE: &str = "Usage:
   ferrion-release keygen --out-dir <DIR>
@@ -43,7 +44,7 @@ Signing key resolution (in order):
   1. --key <PEM_PATH | pkcs11:...>
   2. FERRION_RELEASE_SIGNER environment variable
   3. VERIFIED_BOOT_SIGNER environment variable
-  4. --dev-key-dir <DIR> (creates release.key if missing)
+  4. --dev-key-dir <DIR> (outside checkout, e.g. $FERRION_DEV_KEYS/release; creates release.key if missing)
 
 Build options:
   --arch <x86_64|aarch64|riscv64gc>    (default: x86_64)
@@ -185,9 +186,11 @@ impl Signer {
                 _guard: Some(guard),
             })
         } else {
+            refuse_container_key_files()?;
             if !Path::new(&key).is_file() {
                 return Err(format!("signing key file not found: {key}"));
             }
+            check_mode_exact(Path::new(&key), 0o600, "private key")?;
             Ok(Self {
                 key,
                 pkcs11_conf: None,
@@ -301,10 +304,126 @@ fn write_pkcs11_openssl_conf(dir: &Path) -> Result<PathBuf, String> {
     Ok(conf_path)
 }
 
+fn refuse_container_key_files() -> Result<(), String> {
+    if Path::new("/run/.containerenv").exists() {
+        return Err(
+            "refusing to create or read private signing key files inside a container (/run/.containerenv present)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn canonicalize_pending(path: &Path) -> Result<PathBuf, String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|e| format!("reading current directory: {e}"))?
+            .join(path)
+    };
+    let mut cur = abs.as_path();
+    let mut tail = Vec::new();
+    for _ in 0..MAX_ANCESTOR_STEPS {
+        if cur.exists() {
+            let mut base = fs::canonicalize(cur)
+                .map_err(|e| format!("canonicalizing {}: {e}", cur.display()))?;
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return Ok(base);
+        }
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    Ok(abs)
+}
+
+fn is_checkout_root(path: &Path) -> bool {
+    path.join(".git").exists() && path.join("mk").join("config.mk").is_file()
+}
+
+fn refuse_dir_in_checkout(dir: &Path) -> Result<PathBuf, String> {
+    let resolved = canonicalize_pending(dir)?;
+    let mut roots = Vec::new();
+    if let Ok(cwd) = env::current_dir()
+        && let Ok(cwd) = fs::canonicalize(cwd)
+    {
+        let mut cur = cwd.as_path();
+        for _ in 0..MAX_ANCESTOR_STEPS {
+            if is_checkout_root(cur) {
+                roots.push(cur.to_path_buf());
+                roots.push(cur.join("build").join("podman"));
+                break;
+            }
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent;
+        }
+    }
+    let mut cur = resolved.as_path();
+    for _ in 0..MAX_ANCESTOR_STEPS {
+        if is_checkout_root(cur) {
+            roots.push(cur.to_path_buf());
+            roots.push(cur.join("build").join("podman"));
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    for root in &roots {
+        if resolved == *root || resolved.starts_with(root) {
+            return Err(format!(
+                "refusing key directory inside checkout: {}; keep development keys outside the checkout under FERRION_DEV_KEYS",
+                resolved.display()
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
+fn check_mode_exact(path: &Path, expected: u32, label: &str) -> Result<(), String> {
+    let mode = fs::metadata(path)
+        .map_err(|e| format!("stat {}: {e}", path.display()))?
+        .mode()
+        & 0o777;
+    if mode != expected {
+        return Err(format!(
+            "{label} {} has mode {:04o}, expected {:04o}; run: chmod {:04o} \"{}\"",
+            path.display(),
+            mode,
+            expected,
+            expected,
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_dev_key(dir: &Path) -> Result<PublicKey, String> {
-    fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    let key_path = dir.join("release.key");
-    let pub_path = dir.join("release.pub");
+    refuse_container_key_files()?;
+    let resolved = refuse_dir_in_checkout(dir)?;
+    if !resolved.is_dir() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&resolved)
+            .map_err(|e| format!("creating {}: {e}", resolved.display()))?;
+        fs::set_permissions(&resolved, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod 0700 {}: {e}", resolved.display()))?;
+    }
+    check_mode_exact(&resolved, 0o700, "key directory")?;
+    let key_path = resolved.join("release.key");
+    let pub_path = resolved.join("release.pub");
     if !key_path.is_file() {
         let out = Command::new("openssl")
             .args(["genpkey", "-algorithm", "ed25519"])
@@ -323,6 +442,7 @@ fn ensure_dev_key(dir: &Path) -> Result<PublicKey, String> {
         f.write_all(&out.stdout)
             .map_err(|e| format!("writing {}: {e}", key_path.display()))?;
     }
+    check_mode_exact(&key_path, 0o600, "private key")?;
     let signer = Signer::resolve(Some(key_path.to_string_lossy().into_owned()), None)?;
     let pubkey = signer.public_key()?;
     fs::write(&pub_path, pubkey.0).map_err(|e| format!("writing {}: {e}", pub_path.display()))?;

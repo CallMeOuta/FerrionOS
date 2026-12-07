@@ -8,6 +8,89 @@ boot_need() {
     command -v "$1" >/dev/null || BOOT_EXIT=2 boot_die "$1 is missing; install $2"
 }
 
+boot_default_dev_keys() {
+    printf '%s\n' "${FERRION_DEV_KEYS:-${XDG_DATA_HOME:-$HOME/.local/share}/ferrionos/dev-keys}"
+}
+
+boot_resolve_path() {
+    python3 -c 'import os, sys; print(os.path.realpath(os.path.abspath(sys.argv[1])))' "$1"
+}
+
+boot_refuse_container_key_files() {
+    if [ -f /run/.containerenv ]; then
+        BOOT_EXIT=2 boot_die "refusing to create or read private signing key files inside a container (/run/.containerenv present); run on the host with FSTOOLS_IN_PODMAN=0"
+    fi
+}
+
+boot_refuse_in_checkout() {
+    local target="$1"
+    local resolved
+    resolved="$(boot_resolve_path "$target")"
+    python3 - "$resolved" "$PWD" <<'EOF' || BOOT_EXIT=2 boot_die "refusing key directory inside checkout: $resolved; set FERRION_DEV_KEYS outside the checkout (default: \$XDG_DATA_HOME/ferrionos/dev-keys or ~/.local/share/ferrionos/dev-keys)"
+import os
+import subprocess
+import sys
+
+resolved = os.path.realpath(os.path.abspath(sys.argv[1]))
+cwd = os.path.realpath(os.path.abspath(sys.argv[2]))
+roots = set()
+for base in (cwd, os.path.dirname(resolved)):
+    cur = base
+    for _ in range(64):
+        if os.path.exists(os.path.join(cur, ".git")) and os.path.isfile(os.path.join(cur, "mk", "config.mk")):
+            roots.add(os.path.realpath(cur))
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+for args in (["git", "rev-parse", "--show-toplevel"], ["git", "rev-parse", "--git-common-dir"]):
+    try:
+        top = subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=False)
+        if top.returncode == 0 and top.stdout.strip():
+            p = os.path.realpath(os.path.join(cwd, top.stdout.strip()))
+            if os.path.basename(p) == ".git":
+                p = os.path.dirname(p)
+            if os.path.isfile(os.path.join(p, "mk", "config.mk")):
+                roots.add(p)
+    except OSError:
+        pass
+for root in list(roots):
+    roots.add(os.path.realpath(os.path.join(root, "build", "podman")))
+for root in roots:
+    if resolved == root or resolved.startswith(root + os.sep):
+        sys.exit(1)
+EOF
+}
+
+boot_ensure_key_dir_0700() {
+    local dir="$1"
+    if [ ! -d "$dir" ]; then
+        local parent
+        parent="$(dirname "$dir")"
+        if [ ! -d "$parent" ]; then
+            install -d -m 0700 "$parent"
+        fi
+        install -d -m 0700 "$dir"
+    fi
+    local mode
+    mode="$(stat -c '%a' "$dir")"
+    if [ "$mode" != "700" ]; then
+        BOOT_EXIT=2 boot_die "key directory $dir has mode $mode, expected 0700; run: chmod 0700 \"$dir\""
+    fi
+}
+
+boot_check_key_file_0600() {
+    local file="$1"
+    if [ -f "$file" ]; then
+        local mode
+        mode="$(stat -c '%a' "$file")"
+        if [ "$mode" != "600" ]; then
+            BOOT_EXIT=2 boot_die "private key $file has mode $mode, expected 0600; run: chmod 0600 \"$file\""
+        fi
+    fi
+}
+
 if command -v fusermount3 >/dev/null; then
     BOOT_FUMOUNT="fusermount3 -u"
 else

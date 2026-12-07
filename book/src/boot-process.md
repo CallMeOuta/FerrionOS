@@ -25,7 +25,7 @@ A hard-drive image built with the default settings is a verified-boot image: its
 
 The build writes a manifest with the hashes of both files, and its signature, into the image, and puts the public key into the image's bootloader (`scripts/verified-boot-sign.sh`, which needs FUSE, OpenSSL 3 and Python 3 on the host).
 
-- The first build creates a development key pair in `build/verified-boot/`. Keep it private, and never sign an image that you give away with it.
+- The first build creates a development key pair in `VERIFIED_BOOT_KEYS` (`mk/config.mk`, outside the checkout under `FERRION_DEV_KEYS`). Keep it private, and never sign an image that you give away with it.
 - If the kernel or the `initfs` on the disk changes, the boot stops with the message "FerrionOS verified boot refused to start" and the reason. The message appears in a quiet boot as well.
 - The bootloader's menu, which a key in the first second opens, does not offer the environment editor in such an image.
 - After `make p.<recipe>` or `make push` has changed the kernel or the `initfs`, the image must be signed again. Both targets do that when they unmounted the image themselves. When you had mounted it, run `make verified-boot-sign` after `make unmount`.

@@ -16,7 +16,7 @@ Usage: $0 [-o <out-dir>] [-t <seconds>] [-r <redoxfs>] [-k <boot.key>] <harddriv
                  (default: build/fstools/bin/redoxfs)
   -k <boot.key>  the verified-boot key, a file or a PKCS#11 URI, that signs the manifest again
                  in the tpm-initfs case of a verified-boot image
-                 (default: build/verified-boot/boot.key)
+                 (default: VERIFIED_BOOT_KEYS/boot.key from mk/config.mk)
 
 Needs qemu-system-x86_64, swtpm and swtpm_ioctl (package swtpm), tpm2_pcrread and
 tpm2_eventlog (package tpm2-tools), mtools (mcopy), python3, FUSE, and openssl 3 or later for
@@ -32,7 +32,7 @@ EOF
 OUT=build/measured-boot-test
 TIMEOUT=120
 REDOXFS_BIN=build/fstools/bin/redoxfs
-BOOT_KEY=build/verified-boot/boot.key
+BOOT_KEY=
 while getopts "o:t:r:k:h" opt; do
     case "$opt" in
         o) OUT="$OPTARG" ;;
@@ -47,6 +47,9 @@ shift $((OPTIND - 1))
 IMAGE="$1"
 BOOT_PROG=measured-boot-test
 . scripts/boot-signing-lib.sh
+if [ -z "$BOOT_KEY" ]; then
+    BOOT_KEY="${VERIFIED_BOOT_KEYS:-$(boot_default_dev_keys)/verified-boot}/boot.key"
+fi
 [ -f "$IMAGE" ] || BOOT_EXIT=2 boot_die "$IMAGE is not a file"
 [[ "$TIMEOUT" =~ ^[0-9]+$ ]] || usage
 

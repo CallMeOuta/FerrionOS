@@ -12,7 +12,7 @@ Usage: $0 [-k <key-dir>] create
        $0 [-k <key-dir>] export <out-dir>
 
   -k <key-dir>  PK, KEK and db as <name>.crt and, for development keys, <name>.key, and
-                owner.guid (default: build/secure-boot-keys)
+                owner.guid (default: SECURE_BOOT_KEYS from mk/config.mk, outside the checkout)
   -r <redoxfs>  the FUSE tool that mounts the image's filesystem (default:
                 build/fstools/bin/redoxfs)
 
@@ -40,7 +40,7 @@ EOF
     exit 2
 }
 
-KEYS=build/secure-boot-keys
+KEYS=
 REDOXFS_BIN=build/fstools/bin/redoxfs
 while getopts "k:r:h" opt; do
     case "$opt" in
@@ -58,6 +58,9 @@ BOOT_PROG=secure-boot-keys
 . scripts/boot-signing-lib.sh
 boot_need openssl "OpenSSL"
 boot_need python3 "Python 3"
+if [ -z "$KEYS" ]; then
+    KEYS="${SECURE_BOOT_KEYS:-$(boot_default_dev_keys)/secure-boot}"
+fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ferrion-secure-boot-keys.XXXXXX")"
 BOOT_WORK="$WORK"
@@ -82,19 +85,46 @@ have() {
     [ -f "$KEYS/$1.crt" ] || boot_die "$KEYS/$1.crt is missing; run $0 -k $KEYS create first"
     local k
     k="$(key "$1")"
-    boot_is_uri "$k" || [ -f "$k" ] || boot_die "$k is missing and SECURE_BOOT_$(echo "$1" | tr a-z A-Z) is not set"
+    if ! boot_is_uri "$k"; then
+        boot_refuse_container_key_files
+        boot_refuse_in_checkout "$KEYS"
+        boot_ensure_key_dir_0700 "$(boot_resolve_path "$KEYS")"
+        [ -f "$k" ] || boot_die "$k is missing and SECURE_BOOT_$(echo "$1" | tr a-z A-Z) is not set"
+        boot_check_key_file_0600 "$k"
+    fi
 }
 
 create() {
     [ $# -eq 0 ] || usage
-    mkdir -p "$KEYS"
-    local name k
+    local name k any_file=0 resolved
+    for name in PK KEK db; do
+        k="$(key "$name")"
+        if ! boot_is_uri "$k"; then
+            any_file=1
+        fi
+    done
+    if [ "$any_file" = 1 ]; then
+        boot_refuse_container_key_files
+        boot_refuse_in_checkout "$KEYS"
+        resolved="$(boot_resolve_path "$KEYS")"
+        if [ ! -f "$resolved/db.key" ] && [ -f "build/secure-boot-keys/db.key" ]; then
+            BOOT_EXIT=2 boot_die "old checkout keys found in build/secure-boot-keys while $resolved/db.key is missing; move them rather than generating new keys: install -d -m 0700 \"$(dirname "$resolved")\" && mv build/secure-boot-keys \"$resolved\" && chmod 0700 \"$resolved\" && chmod 0600 \"$resolved\"/*.key"
+        fi
+        if [ -f "$resolved/db.key" ] && [ -f "build/secure-boot-keys/db.key" ]; then
+            echo "secure-boot-keys: warning: old key copy still exists in build/secure-boot-keys (active keys are in $resolved)" >&2
+        fi
+        boot_ensure_key_dir_0700 "$resolved"
+        KEYS="$resolved"
+    else
+        mkdir -p "$KEYS"
+    fi
     for name in PK KEK db; do
         k="$(key "$name")"
         if boot_is_uri "$k"; then
             sb_make_cert "$KEYS" "$name" "/CN=FerrionOS Secure Boot $name/" "$k"
         else
             sb_make_cert "$KEYS" "$name" "/CN=FerrionOS Secure Boot $name (development)/"
+            boot_check_key_file_0600 "$k"
         fi
     done
     [ -f "$KEYS/owner.guid" ] || python3 -c 'import uuid; print(uuid.uuid4())' > "$KEYS/owner.guid"

@@ -3,6 +3,11 @@ VERIFIED_BOOT_SIGN=INSTALLER='$(INSTALLER)' FILESYSTEM_CONFIG='$(FILESYSTEM_CONF
 
 $(BUILD)/harddrive.img: $(FSTOOLS) $(REPO_TAG)
 ifeq ($(FSTOOLS_IN_PODMAN),1)
+ifeq ($(VERIFIED_BOOT),1)
+ifeq ($(VERIFIED_BOOT_SIGNER),)
+	@echo "VERIFIED_BOOT=1 with file keys requires FSTOOLS_IN_PODMAN=0 so boot.key stays outside the container; build with FSTOOLS_IN_PODMAN=0 or VERIFIED_BOOT=0" >&2 && exit 1
+endif
+endif
 	$(PODMAN_RUN) make $@
 else
 ifeq ($(VERIFIED_BOOT)$(FSTOOLS_NO_MOUNT),11)
@@ -28,6 +33,9 @@ endif
 # p.<recipe> and push run it themselves when they unmounted the image
 verified-boot-sign: $(FSTOOLS) FORCE
 ifeq ($(FSTOOLS_IN_PODMAN),1)
+ifeq ($(VERIFIED_BOOT_SIGNER),)
+	@echo "verified-boot-sign with file keys requires FSTOOLS_IN_PODMAN=0 so boot.key stays outside the container; run with FSTOOLS_IN_PODMAN=0" >&2 && exit 1
+endif
 	$(PODMAN_RUN) make $@
 else
 	scripts/image-mount.sh require-unmounted "$(MOUNT_DIR)" "verified-boot-sign"

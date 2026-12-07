@@ -11,7 +11,7 @@ Usage: $0 <redoxfs-binary> <key-dir> <harddrive.img>
 
   <redoxfs-binary>  the FUSE tool that mounts the image's filesystem (build/fstools/bin/redoxfs)
   <key-dir>         holds boot.key (Ed25519, PEM) and boot.pub (32 raw bytes); generated when
-                    missing (make uses build/verified-boot)
+                    missing (make uses VERIFIED_BOOT_KEYS from mk/config.mk, outside the checkout)
 
 Environment:
   REDOXFS_KEY_FILE      file containing the exact disk password bytes (no newline added).
@@ -50,13 +50,24 @@ if [ -n "$SIGNER" ]; then
     KEY="$SIGNER"
     KEY_NAME="${SIGNER%%\?*}"
 else
-    KEY="$KEY_DIR/boot.key"
+    boot_refuse_container_key_files
+    boot_refuse_in_checkout "$KEY_DIR"
+    RESOLVED_KEY_DIR="$(boot_resolve_path "$KEY_DIR")"
+    KEY="$RESOLVED_KEY_DIR/boot.key"
     KEY_NAME="$KEY"
-    mkdir -p "$KEY_DIR"
+    if [ ! -f "$KEY" ] && [ -f "build/verified-boot/boot.key" ]; then
+        BOOT_EXIT=2 boot_die "old checkout key found at build/verified-boot/boot.key while $KEY is missing; move it rather than generating a new key: install -d -m 0700 \"$(dirname "$RESOLVED_KEY_DIR")\" && mv build/verified-boot \"$RESOLVED_KEY_DIR\" && chmod 0700 \"$RESOLVED_KEY_DIR\" && chmod 0600 \"$KEY\""
+    fi
+    if [ -f "$KEY" ] && [ -f "build/verified-boot/boot.key" ]; then
+        echo "verified-boot-sign: warning: old key copy still exists at build/verified-boot/boot.key (active key is $KEY); verify with: cmp build/verified-boot/boot.pub \"$RESOLVED_KEY_DIR/boot.pub\" && rm -r build/verified-boot" >&2
+    fi
+    boot_ensure_key_dir_0700 "$RESOLVED_KEY_DIR"
     if [ ! -f "$KEY" ]; then
         (umask 077 && openssl genpkey -algorithm ed25519 -out "$KEY")
-        echo "verified-boot-sign: new development key in $KEY_DIR"
+        echo "verified-boot-sign: new development key in $RESOLVED_KEY_DIR"
     fi
+    boot_check_key_file_0600 "$KEY"
+    KEY_DIR="$RESOLVED_KEY_DIR"
 fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ferrion-verified-boot.XXXXXX")"
