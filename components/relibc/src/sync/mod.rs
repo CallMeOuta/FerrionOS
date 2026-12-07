@@ -20,7 +20,7 @@ pub use self::{
 use crate::{
     error::Errno,
     header::{
-        errno::{EAGAIN, EINTR, ETIMEDOUT},
+        errno::{EAGAIN, EFAULT, EINTR, ETIMEDOUT},
         time::timespec,
     },
     out::Out,
@@ -99,8 +99,11 @@ impl FutexAtomicTy for AtomicI32 {
 }
 
 pub unsafe fn futex_wake_ptr(ptr: *mut impl FutexTy, n: i32) -> usize {
-    // TODO: unwrap_unchecked?
-    unsafe { Sys::futex_wake(ptr.cast(), n as u32) }.unwrap() as usize
+    match unsafe { Sys::futex_wake(ptr.cast(), n as u32) } {
+        Ok(woken) => woken as usize,
+        Err(Errno(EFAULT)) => 0,
+        Err(err) => panic!("futex_wake failed: {err:?}"),
+    }
 }
 pub unsafe fn futex_wait_ptr<T: FutexTy>(
     ptr: *mut T,

@@ -3016,7 +3016,7 @@
   "components/relibc/src/start.rs": 21,
   "components/relibc/src/sync/barrier.rs": 33,
   "components/relibc/src/sync/cond.rs": 12,
-  "components/relibc/src/sync/mod.rs": 54,
+  "components/relibc/src/sync/mod.rs": 53,
   "components/relibc/src/sync/mutex.rs": 30,
   "components/relibc/src/sync/once.rs": 47,
   "components/relibc/src/sync/pthread_mutex.rs": 25,

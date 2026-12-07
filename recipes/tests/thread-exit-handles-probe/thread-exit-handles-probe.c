@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -39,6 +40,15 @@
 #define FORK_SIBLING_COUNT 2
 #define MAX_SIBLING_LOOPS 2000
 #define MAX_PTHREAD_BATCH 100
+#define FUTEX_SEM_ROUNDS 10
+#define FUTEX_SEM_ITERS 500
+#define FUTEX_JOIN_ROUNDS 8
+#define FUTEX_JOIN_WORKERS 4
+#define FUTEX_JOIN_ITERS 60
+#define FUTEX_FAST_SPINS 4096
+#define FUTEX_SLOW_WAIT_MS 5000
+#define FUTEX_ERR_BUF_SIZE 512
+#define FUTEX_ERR_READ_LIMIT 64
 #define BAD_FD_SENTINEL 999999UL
 
 extern size_t redox_cur_thrfd_v0(void);
@@ -1134,6 +1144,302 @@ static int run_fork_self_signal(void)
     return ok;
 }
 
+typedef struct {
+    _Atomic(sem_t *) target;
+    atomic_int seq;
+    atomic_int done;
+    atomic_int stop;
+} futex_sem_ctx_t;
+
+static void *futex_sem_poster(void *arg)
+{
+    futex_sem_ctx_t *ctx = (futex_sem_ctx_t *)arg;
+    int expected = 1;
+    while (expected <= FUTEX_SEM_ITERS) {
+        int seen = 0;
+        for (int spin = 0; spin < FUTEX_FAST_SPINS; spin++) {
+            if (atomic_load_explicit(&ctx->stop, memory_order_acquire) != 0) {
+                return NULL;
+            }
+            if (atomic_load_explicit(&ctx->seq, memory_order_acquire) >= expected) {
+                seen = 1;
+                break;
+            }
+        }
+        for (int ms = 0; !seen && ms < FUTEX_SLOW_WAIT_MS; ms++) {
+            if (atomic_load_explicit(&ctx->stop, memory_order_acquire) != 0) {
+                return NULL;
+            }
+            if (atomic_load_explicit(&ctx->seq, memory_order_acquire) >= expected) {
+                seen = 1;
+                break;
+            }
+            sleep_ns(1000000L);
+        }
+        if (!seen) {
+            return NULL;
+        }
+        sem_t *s = atomic_load_explicit(&ctx->target, memory_order_acquire);
+        if (s == NULL) {
+            return NULL;
+        }
+        (void)sem_post(s);
+        atomic_store_explicit(&ctx->done, expected, memory_order_release);
+        expected++;
+    }
+    return NULL;
+}
+
+static int run_futex_sem_child(void)
+{
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t page_size = (ps > 0) ? (size_t)ps : 4096U;
+    futex_sem_ctx_t ctx;
+    atomic_store_explicit(&ctx.target, NULL, memory_order_relaxed);
+    atomic_store_explicit(&ctx.seq, 0, memory_order_relaxed);
+    atomic_store_explicit(&ctx.done, 0, memory_order_relaxed);
+    atomic_store_explicit(&ctx.stop, 0, memory_order_relaxed);
+
+    pthread_t poster;
+    if (pthread_create(&poster, NULL, futex_sem_poster, &ctx) != 0) {
+        return 2;
+    }
+
+    int rc = 0;
+    int poster_joined = 0;
+    for (int i = 1; i <= FUTEX_SEM_ITERS; i++) {
+        void *page = mmap(NULL, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (page == MAP_FAILED) {
+            rc = 3;
+            break;
+        }
+        sem_t *s = (sem_t *)page;
+        if (sem_init(s, 0, 0) != 0) {
+            (void)munmap(page, page_size);
+            rc = 4;
+            break;
+        }
+        atomic_store_explicit(&ctx.target, s, memory_order_release);
+        atomic_store_explicit(&ctx.seq, i, memory_order_release);
+
+        int got = 0;
+        for (int spin = 0; spin < FUTEX_FAST_SPINS; spin++) {
+            if (sem_trywait(s) == 0) {
+                got = 1;
+                break;
+            }
+        }
+        for (int ms = 0; !got && ms < FUTEX_SLOW_WAIT_MS; ms++) {
+            if (sem_trywait(s) == 0) {
+                got = 1;
+                break;
+            }
+            sleep_ns(1000000L);
+        }
+        if (!got) {
+            atomic_store_explicit(&ctx.stop, 1, memory_order_release);
+            (void)pthread_join(poster, NULL);
+            poster_joined = 1;
+            (void)sem_destroy(s);
+            (void)munmap(page, page_size);
+            rc = 5;
+            break;
+        }
+        (void)sem_destroy(s);
+        (void)munmap(page, page_size);
+
+        int poster_done = 0;
+        for (int spin = 0; spin < FUTEX_FAST_SPINS; spin++) {
+            if (atomic_load_explicit(&ctx.done, memory_order_acquire) >= i) {
+                poster_done = 1;
+                break;
+            }
+        }
+        for (int ms = 0; !poster_done && ms < FUTEX_SLOW_WAIT_MS; ms++) {
+            if (atomic_load_explicit(&ctx.done, memory_order_acquire) >= i) {
+                poster_done = 1;
+                break;
+            }
+            sleep_ns(1000000L);
+        }
+        if (!poster_done) {
+            rc = 6;
+            break;
+        }
+    }
+
+    if (!poster_joined) {
+        atomic_store_explicit(&ctx.stop, 1, memory_order_release);
+        (void)pthread_join(poster, NULL);
+    }
+    return rc;
+}
+
+static void *futex_join_worker(void *arg)
+{
+    int *fail = (int *)arg;
+    for (int i = 0; i < FUTEX_JOIN_ITERS; i++) {
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, immediate_detached_worker, NULL) != 0) {
+            *fail = 1;
+            return NULL;
+        }
+        if (pthread_join(tid, NULL) != 0) {
+            *fail = 2;
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+static int run_futex_join_child(void)
+{
+    pthread_t workers[FUTEX_JOIN_WORKERS];
+    int fails[FUTEX_JOIN_WORKERS];
+    int created = 0;
+    for (int i = 0; i < FUTEX_JOIN_WORKERS; i++) {
+        fails[i] = 0;
+        if (pthread_create(&workers[i], NULL, futex_join_worker, &fails[i]) != 0) {
+            break;
+        }
+        created++;
+    }
+    int rc = (created == FUTEX_JOIN_WORKERS) ? 0 : 2;
+    for (int i = 0; i < created; i++) {
+        if (pthread_join(workers[i], NULL) != 0) {
+            rc = 3;
+        }
+        if (fails[i] != 0) {
+            rc = 4;
+        }
+    }
+    return rc;
+}
+
+static int run_futex_child_round(int (*child_fn)(void), int *out_status, char *err_buf, size_t err_cap)
+{
+    assert(err_cap >= 2);
+    err_buf[0] = '\0';
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        (void)close(pfd[0]);
+        (void)close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        (void)close(pfd[0]);
+        (void)dup2(pfd[1], STDERR_FILENO);
+        (void)close(pfd[1]);
+        _exit(child_fn());
+    }
+    (void)close(pfd[1]);
+    size_t used = 0;
+    for (int r = 0; r < FUTEX_ERR_READ_LIMIT && used + 1 < err_cap; r++) {
+        ssize_t n = read(pfd[0], err_buf + used, err_cap - 1 - used);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        used += (size_t)n;
+    }
+    (void)close(pfd[0]);
+    err_buf[used] = '\0';
+    for (size_t i = 0; i < used; i++) {
+        if (err_buf[i] == '\n' || err_buf[i] == '\r') {
+            err_buf[i] = ' ';
+        }
+    }
+    int status = 0;
+    pid_t wrc = waitpid(pid, &status, 0);
+    if (wrc != pid) {
+        return -1;
+    }
+    *out_status = status;
+    return 0;
+}
+
+static int run_futex_wake_exit(void)
+{
+    int sem_ok = 0;
+    int sem_panic = 0;
+    int sem_other = 0;
+    char sample_err[FUTEX_ERR_BUF_SIZE];
+    sample_err[0] = '\0';
+
+    for (int round = 0; round < FUTEX_SEM_ROUNDS; round++) {
+        int status = 0;
+        char err_buf[FUTEX_ERR_BUF_SIZE];
+        if (run_futex_child_round(run_futex_sem_child, &status, err_buf, sizeof(err_buf)) != 0) {
+            sem_other++;
+            continue;
+        }
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            sem_ok++;
+        } else {
+            int is_panic = (strstr(err_buf, "RELIBC PANIC") != NULL)
+                || (WIFSIGNALED(status) && (WTERMSIG(status) == SIGILL || WTERMSIG(status) == SIGABRT));
+            if (is_panic) {
+                sem_panic++;
+            } else {
+                sem_other++;
+            }
+            if (sample_err[0] == '\0' && err_buf[0] != '\0') {
+                snprintf(sample_err, sizeof(sample_err), "%s", err_buf);
+            }
+            printf("thread-exit-handles-probe: futex-wake-exit sem round=%d status=0x%x stderr=%s\n",
+                round, status, err_buf[0] ? err_buf : "<empty>");
+        }
+    }
+
+    int join_ok = 0;
+    int join_panic = 0;
+    int join_other = 0;
+    for (int round = 0; round < FUTEX_JOIN_ROUNDS; round++) {
+        int status = 0;
+        char err_buf[FUTEX_ERR_BUF_SIZE];
+        if (run_futex_child_round(run_futex_join_child, &status, err_buf, sizeof(err_buf)) != 0) {
+            join_other++;
+            continue;
+        }
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            join_ok++;
+        } else {
+            int is_panic = (strstr(err_buf, "RELIBC PANIC") != NULL)
+                || (WIFSIGNALED(status) && (WTERMSIG(status) == SIGILL || WTERMSIG(status) == SIGABRT));
+            if (is_panic) {
+                join_panic++;
+            } else {
+                join_other++;
+            }
+            if (sample_err[0] == '\0' && err_buf[0] != '\0') {
+                snprintf(sample_err, sizeof(sample_err), "%s", err_buf);
+            }
+            printf("thread-exit-handles-probe: futex-wake-exit join round=%d status=0x%x stderr=%s\n",
+                round, status, err_buf[0] ? err_buf : "<empty>");
+        }
+    }
+
+    printf("thread-exit-handles-probe: futex-wake-exit sem=%d/%d(panic=%d other=%d) join=%d/%d(panic=%d other=%d)\n",
+        sem_ok, FUTEX_SEM_ROUNDS, sem_panic, sem_other,
+        join_ok, FUTEX_JOIN_ROUNDS, join_panic, join_other);
+    if (sem_ok == FUTEX_SEM_ROUNDS && sem_panic == 0 && sem_other == 0
+            && join_ok == FUTEX_JOIN_ROUNDS && join_panic == 0 && join_other == 0) {
+        printf("thread-exit-handles-probe: pass futex-wake-exit\n");
+        return 1;
+    }
+    printf("thread-exit-handles-probe: FAIL futex-wake-exit\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 4 && strcmp(argv[1], "--hold-consume-multi") == 0) {
@@ -1149,6 +1455,7 @@ int main(int argc, char **argv)
     all_ok &= run_process_exit_race();
     all_ok &= run_detached_exit();
     all_ok &= run_fork_self_signal();
+    all_ok &= run_futex_wake_exit();
 
     if (all_ok) {
         printf("thread-exit-handles-probe: PASS\n");
