@@ -48,7 +48,12 @@ PODMAN_CONFIG=--env ARCH=$(ARCH) --env BOARD=$(BOARD) --env CONFIG_NAME=$(CONFIG
 	--env HOSTED_REDOX=$(HOSTED_REDOX) --env PREFIX_USE_UPSTREAM_RUST_COMPILER=$(PREFIX_USE_UPSTREAM_RUST_COMPILER) --env COOKBOOK_CLEAN_TARGET=$(COOKBOOK_CLEAN_TARGET) \
 	--env VERIFIED_BOOT=$(VERIFIED_BOOT) --env VERIFIED_BOOT_KEYS=$(VERIFIED_BOOT_KEYS) --env 'VERIFIED_BOOT_SIGNER=$(VERIFIED_BOOT_SIGNER)' --env FFMPEG_AAC_LC=$(FFMPEG_AAC_LC) --env HOST_RUST_BACKEND=$(HOST_RUST_BACKEND) $(PODMAN_CONFIG_MIRROR)
 PODMAN_OPTIONS=--rm --workdir $(CONTAINER_WORKDIR) --interactive --tty --cap-add SYS_ADMIN --device /dev/fuse --network=host --env TERM=$(TERM) --pids-limit=-1
-PODMAN_RUN=podman run $(PODMAN_OPTIONS) $(PODMAN_VOLUMES) $(PODMAN_ENV) $(PODMAN_CONFIG) $(IMAGE_TAG)
+ifeq ($(SCCACHE_SHARED),1)
+PODMAN_RUN_HOOK_ARGS=--sccache-shared --sccache-store $(SCCACHE_SHARED_DIR) --sccache-port $(SCCACHE_SHARED_PORT) --sccache-max-bytes $(SCCACHE_SHARED_MAX_BYTES) --sccache-env-dir $(ROOT)/build
+else
+PODMAN_RUN_HOOK_ARGS=
+endif
+PODMAN_RUN=scripts/podman-run.sh $(PODMAN_RUN_HOOK_ARGS) -- $(PODMAN_OPTIONS) $(PODMAN_VOLUMES) $(PODMAN_ENV) $(PODMAN_CONFIG) $(IMAGE_TAG)
 
 container_shell: build/container.tag
 ifeq ($(PODMAN_BUILD),1)
@@ -75,6 +80,25 @@ endif
 
 container_kill: FORCE
 	podman kill --latest --signal SIGKILL
+
+## Remove all cached objects from $(SCCACHE_SHARED_DIR) when no store daemon is active (never deletes the store directory itself)
+sccache-shared-wipe: FORCE
+	@store="$(SCCACHE_SHARED_DIR)"; \
+	if [ -z "$$store" ]; then \
+		common="$$(git rev-parse --git-common-dir 2>/dev/null || true)"; \
+		if [ -n "$$common" ]; then \
+			repo_root="$$(realpath -m "$$common/..")"; \
+			case "$$(dirname "$$repo_root")" in \
+				*/build/worktrees) \
+					outer="$$(realpath -m "$$repo_root/../../..")"; \
+					if [ -e "$$outer/.git" ]; then repo_root="$$outer"; fi ;; \
+			esac; \
+			store="$$repo_root/build/sccache-shared"; \
+		else \
+			store="$$(realpath -m build/sccache-shared)"; \
+		fi; \
+	fi; \
+	./target/release/ferrion-sccache-store wipe --store "$$store"
 
 ## Must match the value of CONTAINER_TAG in config.mk
 build/container.tag: $(CONTAINERFILE) podman/rustinstall.sh

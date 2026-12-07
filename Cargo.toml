@@ -26,6 +26,10 @@ path = "src/bin/repo_editor/main.rs"
 name = "ferrion-release"
 path = "src/bin/ferrion_release.rs"
 
+[[bin]]
+name = "ferrion-sccache-store"
+path = "src/bin/ferrion-sccache-store.rs"
+
 [lib]
 name = "cookbook"
 path = "src/lib.rs"

@@ -72,6 +72,17 @@ FSTOOLS_NO_MOUNT?=0
 ## Enable sccache to speed up cargo builds
 ## only do this by default if this is inside podman
 SCCACHE_BUILD?=$(shell [ -f /run/.containerenv ] && echo 1 || echo 0)
+## Share one host-side sccache store across Podman container runs (0 by default; set to 1 to start ferrion-sccache-store on demand on 127.0.0.1)
+SCCACHE_SHARED?=0
+ifeq ($(filter $(SCCACHE_SHARED),0 1),)
+$(error Unsupported SCCACHE_SHARED '$(SCCACHE_SHARED)': choose 0 or 1)
+endif
+## Directory for the shared sccache store, token (mode 0600), lock files and cached objects (empty defaults to the main checkout's build/sccache-shared via git common dir when SCCACHE_SHARED=1 on the host)
+SCCACHE_SHARED_DIR?=
+## Loopback port for ferrion-sccache-store (0 picks an ephemeral port; a busy fixed port falls back to the private cache)
+SCCACHE_SHARED_PORT?=0
+## Size cap in bytes for the shared sccache store (default 40 GiB)
+SCCACHE_SHARED_MAX_BYTES?=42949672960
 ## The containerfile to use for the Podman base image
 CONTAINERFILE?=podman/redox-base-containerfile
 
@@ -179,6 +190,23 @@ ifeq ($(PODMAN_BUILD),1)
 SKIP_CHECK_TOOLS=1
 ifeq ($(RUNNING_IN_PODMAN),1)
 $(info Please unset PODMAN_BUILD=1 in .config!)
+else
+ifeq ($(SCCACHE_SHARED),1)
+ifeq ($(SCCACHE_SHARED_DIR),)
+SCCACHE_SHARED_GIT_COMMON := $(shell git rev-parse --git-common-dir 2>/dev/null)
+ifneq ($(SCCACHE_SHARED_GIT_COMMON),)
+SCCACHE_SHARED_REPO_ROOT := $(abspath $(SCCACHE_SHARED_GIT_COMMON)/..)
+ifneq ($(filter %/build/worktrees,$(patsubst %/,%,$(dir $(SCCACHE_SHARED_REPO_ROOT)))),)
+ifneq ($(wildcard $(abspath $(SCCACHE_SHARED_REPO_ROOT)/../../../.git)),)
+SCCACHE_SHARED_REPO_ROOT := $(abspath $(SCCACHE_SHARED_REPO_ROOT)/../../..)
+endif
+endif
+SCCACHE_SHARED_DIR := $(SCCACHE_SHARED_REPO_ROOT)/build/sccache-shared
+else
+SCCACHE_SHARED_DIR := $(abspath build/sccache-shared)
+endif
+endif
+endif
 endif
 endif
 
