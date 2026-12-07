@@ -1,0 +1,83 @@
+[package]
+description = "Ladybird web browser engine and headless hub (development build)"
+version = "2026.49.1"
+
+[source]
+git = "https://github.com/LadybirdBrowser/ladybird"
+rev = "621938ed4f505f31384db75d246e44a4b3b0a117"
+shallow_clone = true
+patches = [
+    "ferrion-headless-no-ui.patch",
+    "ferrion-jit-off-dead-code.patch",
+    "ferrion-ak-redox.patch",
+    "ferrion-libcore-redox.patch",
+    "ferrion-libwasm-redox.patch",
+    "ferrion-cmake-redox.patch",
+    "ferrion-sandbox-fail-closed.patch",
+]
+script = """
+rm -rf vendor-crates .cargo ferrion-caches
+mkdir -p .cargo ferrion-caches/HSTSPreload
+cargo vendor --locked vendor-crates > .cargo/config.toml
+printf '\n[net]\noffline = true\n' >> .cargo/config.toml
+hsts_rev="fb47a7d35c023f505f64ffd7af5ace5057d600b7"
+hsts_sha256="fafed0c6c578cd51575a9808137db1268b44c55b31b41dd5a1ff1d5b8e475018"
+hsts_dest="ferrion-caches/HSTSPreload/transport_security_state_static.json"
+curl -fsSL -o "${hsts_dest}" "https://raw.githubusercontent.com/chromium/chromium/${hsts_rev}/net/http/transport_security_state_static.json"
+echo "${hsts_sha256}  ${hsts_dest}" | sha256sum -c -
+"""
+
+[build]
+template = "custom"
+compiler = "clang"
+dependencies = [
+    "curl",
+    "dav1d",
+    "expat",
+    "ffmpeg",
+    "fontconfig",
+    "freetype2",
+    "harfbuzz",
+    "libavif",
+    "libbrotli",
+    "libedit",
+    "libicu",
+    "libjpeg",
+    "libpng",
+    "libpsl",
+    "libtiff",
+    "libwebp",
+    "nghttp2",
+    "openssl3",
+    "sqlite3",
+    "zlib",
+    "zstd",
+]
+script = """
+DYNAMIC_INIT
+export CARGO_NET_OFFLINE=true
+mkdir -p "${COOKBOOK_BUILD}/.cargo"
+sed "s|directory = \"vendor-crates\"|directory = \"${COOKBOOK_SOURCE}/vendor-crates\"|" \
+    "${COOKBOOK_SOURCE}/.cargo/config.toml" > "${COOKBOOK_BUILD}/.cargo/config.toml"
+COOKBOOK_CMAKE_FLAGS+=(
+    -DBUILD_TESTING=OFF
+    -DENABLE_JS_JIT=OFF
+    -DENABLE_NETWORK_DOWNLOADS=OFF
+    -DENABLE_GUI_TARGETS=ON
+    -DLADYBIRD_ENABLE_UI=OFF
+    -DLADYBIRD_BUILD_QT=OFF
+    -DLADYBIRD_ENABLE_CPPTRACE=OFF
+    -DLADYBIRD_ENABLE_UPDATE_CHECK=OFF
+    -DLADYBIRD_ENABLE_CCACHE=OFF
+    -DLADYBIRD_ENABLE_WEBRTC=OFF
+    -DLADYBIRD_ENABLE_GAMEPAD=OFF
+    -DLADYBIRD_ENABLE_ANGLE=OFF
+    -DLADYBIRD_USE_SYSTEM_FFMPEG=ON
+    -DLADYBIRD_REQUIRE_QT_POSITIONING=OFF
+    -DLADYBIRD_HUB_IN_OWN_PROCESS=ON
+    -DLADYBIRD_CACHE_DIR="${COOKBOOK_SOURCE}/ferrion-caches"
+    -DRUST_TARGET_TRIPLE="${TARGET}"
+)
+cookbook_cmake
+install -Dm644 "${COOKBOOK_SOURCE}/LICENSE" "${COOKBOOK_STAGE}/usr/share/licenses/ladybird/LICENSE"
+"""
