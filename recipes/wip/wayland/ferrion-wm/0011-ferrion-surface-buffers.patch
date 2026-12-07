@@ -1,6 +1,13 @@
-diff -ruN a/src/backend/ferrion_syncobj.rs b/src/backend/ferrion_syncobj.rs
---- a/src/backend/ferrion_syncobj.rs	2026-11-29 19:10:53.987567253 -0800
-+++ b/src/backend/ferrion_syncobj.rs	2026-11-29 19:10:54.013346072 -0800
+From: FerrionOS contributors <contributors@ferrion.invalid>
+Subject: [PATCH] ferrion: Log surface buffer types and default client Vulkan device
+
+Log per-surface dmabuf, shm and other buffer commit counts plus per-client
+dmabuf imports in FERRION_SURFACE_BUFFERS, and export
+MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1 when the GBM swapchain is live
+and no override is set so Vulkan clients match the compositor's device.
+---
+--- a/src/backend/ferrion_syncobj.rs
++++ b/src/backend/ferrion_syncobj.rs
 @@ -1,5 +1,5 @@
  // SPDX-License-Identifier: GPL-3.0-or-later
 -// Added for FerrionOS on 2026-11-26, modified 2026-11-28, to niri's backend interface.
@@ -207,9 +214,8 @@ diff -ruN a/src/backend/ferrion_syncobj.rs b/src/backend/ferrion_syncobj.rs
          assert!(self.total_client_dmabufs >= dmabufs_removed);
          self.total_client_dmabufs -= dmabufs_removed;
  
-diff -ruN a/src/handlers/compositor.rs b/src/handlers/compositor.rs
---- a/src/handlers/compositor.rs	2026-11-29 19:10:53.987567253 -0800
-+++ b/src/handlers/compositor.rs	2026-11-29 19:10:54.012415729 -0800
+--- a/src/handlers/compositor.rs
++++ b/src/handlers/compositor.rs
 @@ -1,4 +1,4 @@
 -// Modified for FerrionOS on 2026-11-28; GPL-3.0-or-later (niri).
 +// Modified for FerrionOS on 2026-11-28, 2026-11-29; GPL-3.0-or-later (niri).
@@ -226,9 +232,8 @@ diff -ruN a/src/handlers/compositor.rs b/src/handlers/compositor.rs
      }
  }
  
-diff -ruN a/src/main.rs b/src/main.rs
---- a/src/main.rs	2026-11-29 20:16:38.259223606 -0800
-+++ b/src/main.rs	2026-11-29 20:16:38.279787341 -0800
+--- a/src/main.rs
++++ b/src/main.rs
 @@ -1,4 +1,4 @@
 -// Modified for FerrionOS on 2026-11-21; GPL-3.0-or-later (niri).
 +// Modified for FerrionOS on 2026-11-21, 2026-11-29; GPL-3.0-or-later (niri).
