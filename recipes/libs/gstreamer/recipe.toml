@@ -2,8 +2,8 @@
 description = "Tools and libraries for network video streaming"
 
 [source]
-tar = "https://gitlab.freedesktop.org/gstreamer/gstreamer/-/archive/1.24.12/gstreamer-1.24.12.tar.gz"
-blake3 = "181daf73050f7472ec656e7461b7f67028d6002c1133870576033a32e43a364f"
+tar = "https://gitlab.freedesktop.org/gstreamer/gstreamer/-/archive/1.28.9/gstreamer-1.28.9.tar.gz"
+blake3 = "1bb4db127c0b5b87e64c3be700b4f917e2445db8a90b64b44715baa6f7dbd9bb"
 patches = ["redox.patch"]
 
 [build]
@@ -11,7 +11,7 @@ template = "custom"
 dependencies = [
     "bzip2",
     "curl",
-    "ffmpeg6",
+    "ffmpeg",
     "gdk-pixbuf",
     "libass",
     "libffi",
@@ -21,7 +21,6 @@ dependencies = [
     "libsoup",
     "libwebp",
     "mesa",
-    "libfdk-aac",
     "pango",
 ]
 script = """
@@ -34,6 +33,8 @@ CFLAGS="${CFLAGS} -DM_LN2=0.69314718055994530942"
 cookbook_meson \
     -Ddevtools=disabled \
     -Dexamples=disabled \
+    -Dgpl=disabled \
+    -Dgst-examples=disabled \
     -Dlibav=enabled \
     -Dlibnice=disabled \
     -Dorc=disabled \
@@ -41,12 +42,16 @@ cookbook_meson \
     -Dtools=enabled \
     -Dgstreamer:check=disabled \
     -Dgstreamer:coretracers=disabled \
+    -Dgst-plugins-bad:fdkaac=disabled \
     -Dgst-plugins-bad:shm=disabled \
+    -Dgst-plugins-bad:va=disabled \
+    -Dgst-plugins-bad:vulkan=disabled \
     -Dgst-plugins-bad:x11=disabled \
     -Dgst-plugins-base:x11=disabled \
     -Dgst-plugins-base:xi=disabled \
     -Dgst-plugins-base:xshm=disabled \
     -Dgst-plugins-base:xvideo=disabled \
+    -Dgst-plugins-good:qt-x11=disabled \
     -Dgst-plugins-good:ximagesrc=disabled \
     -Dgst-plugins-good:ximagesrc-xshm=disabled
 """
