@@ -70,10 +70,13 @@ def encode_dtd(
     v_blank: int,
     v_sync_off: int,
     v_sync_width: int,
+    mm_w: int = 600,
+    mm_h: int = 340,
 ) -> bytes:
     assert 1 <= pixel_clock_10khz <= 65535
     assert 1 <= h_active <= 4095 and 1 <= h_blank <= 4095
     assert 1 <= v_active <= 4095 and 1 <= v_blank <= 4095
+    assert 0 <= mm_w <= 4095 and 0 <= mm_h <= 4095
     d = bytearray(18)
     d[0:2] = struct.pack("<H", pixel_clock_10khz)
     d[2] = h_active & 0xFF
@@ -91,23 +94,29 @@ def encode_dtd(
         | (((v_sync_off >> 4) & 0x03) << 2)
         | ((v_sync_width >> 4) & 0x03)
     )
-    d[12] = 0x58
-    d[13] = 0x2C
-    d[14] = 0x25
+    d[12] = mm_w & 0xFF
+    d[13] = mm_h & 0xFF
+    d[14] = (((mm_w >> 8) & 0x0F) << 4) | ((mm_h >> 8) & 0x0F)
     d[17] = 0x1E
     return bytes(d)
 
 
-def make_base_block(dtds: list[bytes], ext_count: int) -> bytes:
+def make_base_block(
+    dtds: list[bytes],
+    ext_count: int,
+    mm_w: int = 600,
+    mm_h: int = 340,
+) -> bytes:
     assert len(dtds) <= 4
+    assert 0 <= mm_w <= 2550 and 0 <= mm_h <= 2550
     block = bytearray(EDID_BLOCK_SIZE)
     block[0:8] = b"\x00\xFF\xFF\xFF\xFF\xFF\xFF\x00"
     block[8:10] = b"\x18\xA5"
     block[18] = 1
     block[19] = 4
     block[20] = 0xA5
-    block[21] = 60
-    block[22] = 34
+    block[21] = min(255, max(1, round(mm_w / 10))) if mm_w > 0 else 0
+    block[22] = min(255, max(1, round(mm_h / 10))) if mm_h > 0 else 0
     block[24] = 0x02 if dtds else 0x00
     for idx, dtd in enumerate(dtds):
         assert len(dtd) == 18
@@ -198,8 +207,8 @@ def build_generated_fixtures() -> list[dict]:
     dtd_1080p_240 = encode_dtd(59400, 1920, 280, 88, 44, 1080, 45, 4, 5)
     dtd_1080p_60_rb = encode_dtd(13870, 1920, 160, 48, 32, 1080, 31, 3, 5)
     dtd_4k_60 = encode_dtd(59400, 3840, 560, 176, 88, 2160, 90, 8, 10)
-    dtd_2560x1600_60 = encode_dtd(26850, 2560, 160, 48, 32, 1600, 46, 3, 6)
-    dtd_3000x2000_60 = encode_dtd(39270, 3000, 160, 48, 32, 2000, 71, 3, 6)
+    dtd_2560x1600_60 = encode_dtd(26850, 2560, 160, 48, 32, 1600, 46, 3, 6, 345, 215)
+    dtd_3000x2000_60 = encode_dtd(39270, 3000, 160, 48, 32, 2000, 71, 3, 6, 285, 190)
     dtd_2848x1600_60 = encode_dtd(29754, 2848, 160, 48, 32, 1600, 48, 3, 6)
 
     did7_1080p_5994 = encode_displayid_timing(148351, 1920, 280, 88, 44, 1080, 45, 4, 5, True, 0x03)
@@ -308,35 +317,35 @@ def build_generated_fixtures() -> list[dict]:
         },
         {
             "name": "vic-only-8k-50-60-120",
-            "edid": make_base_block([], 1) + make_cta_block([199, 198, 201]),
+            "edid": make_base_block([], 1, 710, 400) + make_cta_block([199, 198, 201]),
             "description": "8K advertised only via CTA-861 VICs 199 (60Hz), 198 (50Hz), and 201 (120Hz)",
             "malformed": None,
             "preferred_divergence": None,
         },
         {
             "name": "displayid7-8k120",
-            "edid": make_base_block([], 1) + make_displayid_block(0x20, 0x22, [did7_8k_120]),
+            "edid": make_base_block([], 1, 710, 400) + make_displayid_block(0x20, 0x22, [did7_8k_120]),
             "description": "8K120 via DisplayID 2.0 Type VII (4.365 GHz pixel clock; exceeds u32 kHz*1000)",
             "malformed": None,
             "preferred_divergence": None,
         },
         {
             "name": "aspect-16x10-2560x1600",
-            "edid": make_base_block([dtd_2560x1600_60], 0),
+            "edid": make_base_block([dtd_2560x1600_60], 0, 345, 215),
             "description": "16:10 2560x1600@60Hz base DTD",
             "malformed": None,
             "preferred_divergence": None,
         },
         {
             "name": "aspect-3x2-3000x2000",
-            "edid": make_base_block([dtd_3000x2000_60], 0),
+            "edid": make_base_block([dtd_3000x2000_60], 0, 285, 190),
             "description": "3:2 3000x2000@60Hz base DTD",
             "malformed": None,
             "preferred_divergence": None,
         },
         {
             "name": "aspect-21x9-3440x1440-144",
-            "edid": make_base_block([], 2)
+            "edid": make_base_block([], 2, 800, 340)
             + make_cta_block([90])
             + make_displayid_block(0x13, 0x03, [did1_3440x1440_144]),
             "description": "21:9 3440x1440@144Hz DisplayID Type I + 2560x1080@60 VIC 90",
@@ -345,14 +354,14 @@ def build_generated_fixtures() -> list[dict]:
         },
         {
             "name": "aspect-21x9-5120x2160-vic126",
-            "edid": make_base_block([], 1) + make_cta_block([126, 193]),
+            "edid": make_base_block([], 1, 800, 340) + make_cta_block([126, 193]),
             "description": "21:9 5120x2160 via CTA VIC 126 (60Hz) and VIC 193 (120Hz)",
             "malformed": None,
             "preferred_divergence": None,
         },
         {
             "name": "aspect-32x9-7680x2160",
-            "edid": make_base_block([], 1)
+            "edid": make_base_block([], 1, 1190, 340)
             + make_displayid_block(0x13, 0x03, [did1_7680x2160_60, did1_5120x1440_120]),
             "description": "32:9 7680x2160@60Hz and 5120x1440@120Hz DisplayID Type I",
             "malformed": None,
@@ -360,7 +369,7 @@ def build_generated_fixtures() -> list[dict]:
         },
         {
             "name": "aspect-portrait-2160x3840",
-            "edid": make_base_block([], 1)
+            "edid": make_base_block([], 1, 340, 600)
             + make_displayid_block(0x13, 0x03, [did1_2160x3840_60]),
             "description": "Native portrait 2160x3840@60Hz DisplayID Type I",
             "malformed": None,

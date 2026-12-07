@@ -3,7 +3,7 @@
   "origin": "generated (scripts/edid_fixtures.py)",
   "description": "1920x1080 tie-break: 60.020Hz reduced-blanking (hblank=160) listed before 60.000Hz exact-clock (hblank=280)",
   "size_bytes": 128,
-  "sha256": "068683284173894a4596919989216d6745819473f47d822db9159e3720ae2eb1",
+  "sha256": "a935b5fb14f824808ffb8c49973d485b25b6025467da66ad7b2827465f137f06",
   "oracle_version": "edid-decode 1.32.0",
   "malformed": null,
   "preferred_divergence": null,

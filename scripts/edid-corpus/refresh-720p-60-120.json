@@ -3,7 +3,7 @@
   "origin": "generated (scripts/edid_fixtures.py)",
   "description": "1280x720 and 640x480 base DTDs at 60 and 120 Hz",
   "size_bytes": 128,
-  "sha256": "9d1302722164333d68ff8be12ce4df0a59588f7d2059111a47b5fe1c761c71cf",
+  "sha256": "3b5baadb3ec494ef27e8737fa7dca3eaf53420225a475c3ccab3e03fa3908d36",
   "oracle_version": "edid-decode 1.32.0",
   "malformed": null,
   "preferred_divergence": null,

@@ -3,7 +3,7 @@
   "origin": "generated (scripts/edid_fixtures.py)",
   "description": "Base block with inverted checksum byte",
   "size_bytes": 128,
-  "sha256": "feb8c78020f2c672248e74cc93e144786cdec52756f508bbee879865a4804605",
+  "sha256": "e55840758adfb9ecb4ccab342373962f31578e20a15053868697372dbc8431cc",
   "oracle_version": "edid-decode 1.32.0",
   "malformed": {
     "kind": "bad-base-checksum",

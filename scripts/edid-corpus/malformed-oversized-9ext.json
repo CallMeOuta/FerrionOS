@@ -3,7 +3,7 @@
   "origin": "generated (scripts/edid_fixtures.py)",
   "description": "9 extension blocks (exceeds MAX_EDID_EXTENSION_BLOCKS=8); 9th block holds DisplayID 4K",
   "size_bytes": 1280,
-  "sha256": "c1f13c401517b4a88106121a79ecc8f531785db5682040f84d950462f3d491f2",
+  "sha256": "6115eb5076ab229eb0c869913af2e7e02351d613e8ba401749b2fda9ad02d1fa",
   "oracle_version": "edid-decode 1.32.0",
   "malformed": {
     "kind": "oversized-extensions",
