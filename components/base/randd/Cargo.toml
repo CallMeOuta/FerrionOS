@@ -5,8 +5,6 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-rand_chacha = "0.2"
-rand_core = "0.5"
 daemon = { path = "../daemon" }
 redox_syscall.workspace = true
 libredox.workspace = true

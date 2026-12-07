@@ -2,12 +2,12 @@
 use std::arch::asm;
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{env, hint, ptr};
 
 mod engine;
 
-use engine::{wipe, Engine, SEED_BYTES};
+use engine::{wipe, wipe_digest, Engine, MAX_FILL_BYTES, SEED_BYTES};
 #[cfg(target_arch = "x86_64")]
 use raw_cpuid::CpuId;
 use redox_scheme::scheme::SchemeSync;
@@ -52,17 +52,18 @@ impl Seeder {
         self.strong |= strong;
     }
 
-    fn finish(self) -> ([u8; SEED_BYTES], Vec<&'static str>, bool) {
+    fn finish(mut self) -> ([u8; SEED_BYTES], Vec<&'static str>, bool) {
         let mut seed = [0; SEED_BYTES];
-        seed.copy_from_slice(self.digest.result().as_slice());
+        let mut hash = self.digest.result_reset();
+        wipe_digest(&mut self.digest);
+        seed.copy_from_slice(hash.as_slice());
+        wipe(hash.as_mut_slice());
         (seed, self.sources, self.strong)
     }
 }
 
-/// Mixes in four 64-bit values from the CPU instruction `name`. It is left out when a value never
-/// came or all four are equal: a broken generator returns one value over and over.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn add_cpu_words(seeder: &mut Seeder, name: &'static str, read: fn() -> Option<u64>) {
+fn read_cpu_words(read: fn() -> Option<u64>) -> Option<[u8; SEED_BYTES]> {
     let mut words = [0u64; SEED_BYTES / 8];
     let mut complete = true;
     for word in &mut words {
@@ -72,13 +73,23 @@ fn add_cpu_words(seeder: &mut Seeder, name: &'static str, read: fn() -> Option<u
         }
     }
     if !complete || words.iter().all(|word| *word == words[0]) {
-        println!("randd: {name} is present but returned no usable values; left out");
-        return;
+        return None;
     }
     let mut bytes = [0; SEED_BYTES];
     for (chunk, word) in bytes.chunks_exact_mut(8).zip(words) {
         chunk.copy_from_slice(&word.to_le_bytes());
     }
+    Some(bytes)
+}
+
+/// Mixes in four 64-bit values from the CPU instruction `name`. It is left out when a value never
+/// came or all four are equal: a broken generator returns one value over and over.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn add_cpu_words(seeder: &mut Seeder, name: &'static str, read: fn() -> Option<u64>) {
+    let Some(mut bytes) = read_cpu_words(read) else {
+        println!("randd: {name} is present but returned no usable values; left out");
+        return;
+    };
     seeder.add(name, true, &bytes);
     wipe(&mut bytes);
 }
@@ -118,21 +129,67 @@ fn rdseed_u64() -> Option<u64> {
     None
 }
 
-/// The CPU's random-number instructions: RDSEED and RDRAND on x86_64.
 #[cfg(target_arch = "x86_64")]
-fn cpu_sources(seeder: &mut Seeder) {
-    let cpuid = CpuId::new();
-    if cpuid
-        .get_extended_feature_info()
-        .is_some_and(|info| info.has_rdseed())
-    {
-        add_cpu_words(seeder, "rdseed", rdseed_u64);
+struct CpuRng {
+    has_rdseed: bool,
+    has_rdrand: bool,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl CpuRng {
+    fn detect() -> Self {
+        let cpuid = CpuId::new();
+        let has_rdseed = cpuid
+            .get_extended_feature_info()
+            .is_some_and(|info| info.has_rdseed());
+        let has_rdrand = cpuid
+            .get_feature_info()
+            .is_some_and(|info| info.has_rdrand());
+        Self {
+            has_rdseed,
+            has_rdrand,
+        }
     }
-    if cpuid
-        .get_feature_info()
-        .is_some_and(|info| info.has_rdrand())
-    {
-        add_cpu_words(seeder, "rdrand", rdrand_u64);
+
+    fn seed_initial(&self, seeder: &mut Seeder) {
+        if self.has_rdseed {
+            add_cpu_words(seeder, "rdseed", rdseed_u64);
+        }
+        if self.has_rdrand {
+            add_cpu_words(seeder, "rdrand", rdrand_u64);
+        }
+    }
+
+    fn read_seed(&self) -> Option<[u8; SEED_BYTES]> {
+        let mut digest = Sha256::new();
+        digest.input(b"FerrionOS randd cpu-reseed v1");
+        let mut got = false;
+        if self.has_rdseed {
+            if let Some(mut bytes) = read_cpu_words(rdseed_u64) {
+                digest.input(b"rdseed");
+                digest.input(&bytes);
+                wipe(&mut bytes);
+                got = true;
+            }
+        }
+        if self.has_rdrand {
+            if let Some(mut bytes) = read_cpu_words(rdrand_u64) {
+                digest.input(b"rdrand");
+                digest.input(&bytes);
+                wipe(&mut bytes);
+                got = true;
+            }
+        }
+        if !got {
+            wipe_digest(&mut digest);
+            return None;
+        }
+        let mut hash = digest.result_reset();
+        wipe_digest(&mut digest);
+        let mut seed = [0u8; SEED_BYTES];
+        seed.copy_from_slice(hash.as_slice());
+        wipe(hash.as_mut_slice());
+        Some(seed)
     }
 }
 
@@ -152,27 +209,56 @@ fn rndrrs_u64() -> Option<u64> {
     None
 }
 
-/// The CPU's random-number instruction: RNDRRS on aarch64.
 #[cfg(target_arch = "aarch64")]
-fn cpu_sources(seeder: &mut Seeder) {
-    fn is_cpu_feature_detected(feature: &str) -> bool {
-        if let Ok(cpu) = std::fs::read_to_string("/scheme/sys/cpu") {
-            let found = cpu
-                .lines()
-                .find_map(|s| s.strip_prefix("Features:"))
-                .and_then(|s| s.split(" ").find(|s| s == &feature))
-                .is_some();
-            return found;
-        }
-        false
+struct CpuRng {
+    has_rndrrs: bool,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl CpuRng {
+    fn detect() -> Self {
+        let has_rndrrs = std::fs::read_to_string("/scheme/sys/cpu")
+            .ok()
+            .and_then(|cpu| {
+                cpu.lines()
+                    .find_map(|s| s.strip_prefix("Features:"))
+                    .and_then(|s| s.split(' ').find(|f| *f == "rand"))
+                    .map(|_| true)
+            })
+            .unwrap_or(false);
+        Self { has_rndrrs }
     }
-    if is_cpu_feature_detected("rand") {
-        add_cpu_words(seeder, "rndrrs", rndrrs_u64);
+
+    fn seed_initial(&self, seeder: &mut Seeder) {
+        if self.has_rndrrs {
+            add_cpu_words(seeder, "rndrrs", rndrrs_u64);
+        }
+    }
+
+    fn read_seed(&self) -> Option<[u8; SEED_BYTES]> {
+        if self.has_rndrrs {
+            read_cpu_words(rndrrs_u64)
+        } else {
+            None
+        }
     }
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn cpu_sources(_seeder: &mut Seeder) {}
+struct CpuRng;
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+impl CpuRng {
+    fn detect() -> Self {
+        Self
+    }
+
+    fn seed_initial(&self, _seeder: &mut Seeder) {}
+
+    fn read_seed(&self) -> Option<[u8; SEED_BYTES]> {
+        None
+    }
+}
 
 /// The seed the UEFI bootloader read from the firmware's EFI_RNG_PROTOCOL (FerrionOS). The
 /// bootloader leaves it in a reserved page of physical memory and passes the page's address and
@@ -277,9 +363,9 @@ fn jitter() -> Vec<u8> {
 
 /// Builds the generator's key from every source this machine has, and logs which. Without a
 /// hardware or firmware source the key rests on timing jitter alone, which is logged loudly.
-fn create_seed() -> ([u8; SEED_BYTES], Vec<&'static str>, bool) {
+fn create_seed(cpu_rng: &CpuRng) -> ([u8; SEED_BYTES], Vec<&'static str>, bool) {
     let mut seeder = Seeder::new();
-    cpu_sources(&mut seeder);
+    cpu_rng.seed_initial(&mut seeder);
     if let Some(mut seed) = firmware_seed() {
         seeder.add("firmware", true, &seed);
         wipe(&mut seed);
@@ -334,6 +420,8 @@ impl Handle {
 
 struct RandScheme {
     engine: Engine,
+    cpu_rng: CpuRng,
+    started: Instant,
     handles: HandleMap<Handle>,
     sources: Vec<&'static str>,
     seeded: bool,
@@ -342,11 +430,15 @@ struct RandScheme {
 
 impl RandScheme {
     fn new() -> RandScheme {
-        let (mut seed, sources, seeded) = create_seed();
+        let cpu_rng = CpuRng::detect();
+        let (mut seed, sources, seeded) = create_seed(&cpu_rng);
+        let started = Instant::now();
         let engine = Engine::new(seed, 0);
         wipe(&mut seed);
         RandScheme {
             engine,
+            cpu_rng,
+            started,
             handles: HandleMap::new(),
             sources,
             seeded,
@@ -356,15 +448,17 @@ impl RandScheme {
 
     fn status(&self) -> String {
         format!(
-            "seeded: {}\nsources: {}\nwrites: {}\n",
+            "seeded: {}\nsources: {}\nwrites: {}\nreseeds: {}\n",
             if self.seeded { "yes" } else { "no" },
             self.sources.join(" "),
-            self.writes
+            self.writes,
+            self.engine.reseeds()
         )
     }
 
     fn mix_in(&mut self, buf: &[u8], hardware: bool) {
-        self.engine.mix_in(buf, hardware, 0);
+        let now = self.started.elapsed().as_secs();
+        self.engine.mix_in(buf, hardware, now);
     }
 
     /// Gets the open file info for a file descriptor if it is open - error otherwise.
@@ -473,7 +567,11 @@ impl SchemeSync for RandScheme {
 
         self.can_perform_op_on_fd(id, O_RDONLY)?;
 
-        self.engine.fill_bytes(id as u64, buf, 0, || None);
+        let now = self.started.elapsed().as_secs();
+        for chunk in buf.chunks_mut(MAX_FILL_BYTES) {
+            self.engine
+                .fill_bytes(chunk, now, || self.cpu_rng.read_seed());
+        }
 
         Ok(buf.len())
     }

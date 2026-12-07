@@ -10,16 +10,31 @@ use rand_core::{RngCore, SeedableRng};
 mod engine;
 
 use engine::{
-    Engine, StateSnapshot, BUFFER_BYTES, RESEED_AFTER_BYTES, RESEED_AFTER_SECS, SEED_BYTES,
+    chacha20_block, Engine, StateSnapshot, BUFFER_BYTES, RESEED_AFTER_BYTES, RESEED_AFTER_SECS,
+    SEED_BYTES,
 };
 
 const MAX_SEEDS: u64 = 100_000;
 const MAX_STEPS: usize = 100_000;
-const MAX_SEARCH_WORDS: u128 = 4096;
 const MAX_FORWARD_BYTES: usize = 1024;
 const MAX_SEEN_WINDOWS: usize = 2_000_000;
 const MAX_REGRESSION_SEEDS: usize = 1024;
 const BYTE_RESEED_CHUNK: usize = 65_536;
+const DIFF_CHACHA_CASES: usize = 1024;
+
+const RFC8439_KEY: [u8; 32] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+];
+const RFC8439_NONCE: [u8; 12] = [
+    0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00,
+];
+const RFC8439_EXPECTED: [u8; 64] = [
+    0x10, 0xf1, 0xe7, 0xe4, 0xd1, 0x3b, 0x59, 0x15, 0x50, 0x0f, 0xdd, 0x1f, 0xa3, 0x20, 0x71, 0xc4,
+    0xc7, 0xd1, 0xf4, 0xc7, 0x33, 0xc0, 0x68, 0x03, 0x04, 0x22, 0xaa, 0x9a, 0xc3, 0xd4, 0x6c, 0x4e,
+    0xd2, 0x82, 0x64, 0x46, 0x07, 0x9f, 0xaa, 0x09, 0x14, 0xc2, 0xd7, 0x05, 0xd9, 0x8b, 0x02, 0xa2,
+    0xb5, 0x12, 0x9c, 0xd1, 0xde, 0x16, 0x4e, 0xb9, 0xcb, 0xd0, 0x83, 0xe8, 0xa2, 0x50, 0x3c, 0x4e,
+];
 
 struct DetRng {
     state: u64,
@@ -105,18 +120,6 @@ fn attacker_reproduces_output(snap: &StateSnapshot, out: &[u8]) -> bool {
         if contains_subslice(&forward, out) {
             return true;
         }
-        if let (Some(stream), Some(word_pos)) = (snap.stream, snap.word_pos) {
-            let start_word = word_pos.saturating_sub(MAX_SEARCH_WORDS);
-            let word_count = (word_pos - start_word) as usize;
-            let mut search_buf = vec![0u8; (word_count + 16) * 4];
-            let mut rng = ChaCha20Rng::from_seed(*key);
-            rng.set_stream(stream);
-            rng.set_word_pos(start_word);
-            rng.fill_bytes(&mut search_buf);
-            if contains_subslice(&search_buf, out) {
-                return true;
-            }
-        }
     }
     false
 }
@@ -159,7 +162,6 @@ fn run_seed(seed: u64, steps: usize, failures: &mut Failures) {
     let mut out = Vec::new();
 
     for step in 0..steps {
-        let handle_id = (rng.next_u64() % 16) + 1;
         let len = match rng.next_u64() % 5 {
             0 => 1 + (rng.next_u64() as usize % 31),
             1 => 32,
@@ -172,13 +174,17 @@ fn run_seed(seed: u64, steps: usize, failures: &mut Failures) {
         let hw_ok = (rng.next_u64() % 3) != 0;
         let hw_val = rng.next_seed();
         sim_time = sim_time.saturating_add(rng.next_u64() % 5);
-        engine.fill_bytes(handle_id, &mut out, sim_time, || {
-            if hw_ok {
-                Some(hw_val)
-            } else {
-                None
-            }
-        });
+        engine.fill_bytes(
+            &mut out,
+            sim_time,
+            || {
+                if hw_ok {
+                    Some(hw_val)
+                } else {
+                    None
+                }
+            },
+        );
         let snap = engine.snapshot();
         let check_key = if step == 0 { &prev_key } else { &key_before };
         if step == 0 || snap.key != key_before {
@@ -207,6 +213,19 @@ fn run_seed(seed: u64, steps: usize, failures: &mut Failures) {
         }
     }
 
+    let before_short_hw = engine.reseeds();
+    let key_before_short = engine.snapshot().key;
+    engine.mix_in(&[0x5a], true, sim_time);
+    let snap_after_short = engine.snapshot();
+    if engine.reseeds() != before_short_hw
+        || snap_after_short.key == key_before_short
+        || contains_subslice(&snap_after_short.live_bytes, &key_before_short)
+        || snap_after_short.pos != BUFFER_BYTES
+        || !snap_after_short.buffer.iter().all(|&b| b == 0)
+    {
+        failures.reseed_rule += 1;
+    }
+
     let before_mix = engine.reseeds();
     let mix_seed = rng.next_seed();
     let key_before_mix = engine.snapshot().key;
@@ -223,10 +242,10 @@ fn run_seed(seed: u64, steps: usize, failures: &mut Failures) {
     }
 
     let mut small = [0u8; 32];
-    engine.fill_bytes(1, &mut small, sim_time, || Some(rng.next_seed()));
+    engine.fill_bytes(&mut small, sim_time, || Some(rng.next_seed()));
     let before_time_fail = engine.reseeds();
     sim_time = sim_time.saturating_add(RESEED_AFTER_SECS);
-    engine.fill_bytes(1, &mut small, sim_time, || None);
+    engine.fill_bytes(&mut small, sim_time, || None);
     if engine.reseeds() != before_time_fail {
         failures.reseed_rule += 1;
     }
@@ -235,7 +254,7 @@ fn run_seed(seed: u64, steps: usize, failures: &mut Failures) {
     sim_time = sim_time.saturating_add(RESEED_AFTER_SECS);
     let pre_reseed_buf = engine.snapshot().buffer;
     let hw_time = rng.next_seed();
-    engine.fill_bytes(1, &mut small, sim_time, || Some(hw_time));
+    engine.fill_bytes(&mut small, sim_time, || Some(hw_time));
     if engine.reseeds() != before_time_ok + 1
         || (!pre_reseed_buf.is_empty() && contains_subslice(&pre_reseed_buf, &small))
     {
@@ -246,7 +265,7 @@ fn run_seed(seed: u64, steps: usize, failures: &mut Failures) {
     let mut chunk = vec![0u8; BYTE_RESEED_CHUNK];
     let chunks_needed = (RESEED_AFTER_BYTES as usize / BYTE_RESEED_CHUNK) + 1;
     for _ in 0..chunks_needed {
-        engine.fill_bytes(2, &mut chunk, sim_time, || None);
+        engine.fill_bytes(&mut chunk, sim_time, || None);
     }
     if engine.reseeds() != before_bytes_fail {
         failures.reseed_rule += 1;
@@ -255,10 +274,36 @@ fn run_seed(seed: u64, steps: usize, failures: &mut Failures) {
     let before_bytes_ok = engine.reseeds();
     for _ in 0..chunks_needed {
         let hw_b = rng.next_seed();
-        engine.fill_bytes(2, &mut chunk, sim_time, || Some(hw_b));
+        engine.fill_bytes(&mut chunk, sim_time, || Some(hw_b));
     }
     if engine.reseeds() < before_bytes_ok + 1 {
         failures.reseed_rule += 1;
+    }
+}
+
+fn verify_chacha20(first_seed: u64) {
+    let actual = chacha20_block(&RFC8439_KEY, 1, &RFC8439_NONCE);
+    assert_eq!(actual, RFC8439_EXPECTED, "RFC 8439 2.3.2 vector mismatch");
+
+    let mut rng = DetRng::new(first_seed ^ 0x4368_6143_6861_3230);
+    let zero_nonce = [0u8; 12];
+    for case in 0..DIFF_CHACHA_CASES {
+        let key = rng.next_seed();
+        let counter = if case < 32 {
+            case as u32
+        } else {
+            (rng.next_u64() as u32) & 0x00FF_FFFF
+        };
+        let ours = chacha20_block(&key, counter, &zero_nonce);
+        let mut ref_rng = ChaCha20Rng::from_seed(key);
+        ref_rng.set_stream(0);
+        ref_rng.set_word_pos(u128::from(counter) * 16);
+        let mut reference = [0u8; 64];
+        ref_rng.fill_bytes(&mut reference);
+        assert_eq!(
+            ours, reference,
+            "ChaCha20 differential mismatch at case={case} counter={counter}"
+        );
     }
 }
 
@@ -296,6 +341,8 @@ fn main() {
         .unwrap_or(0);
     assert!(seeds <= MAX_SEEDS);
     assert!(steps <= MAX_STEPS);
+
+    verify_chacha20(first_seed);
 
     let mut all_seeds = load_regressions();
     let reg_count = all_seeds.len();
