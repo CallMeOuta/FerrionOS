@@ -4781,6 +4781,13 @@ def run_firefox_gpu(args, out):
     return check(args, out, VM, root_shell, run_status)
 
 
+def run_gpu_quota(args, out):
+    """Checks GP12a GPU quotas and Control-anchored compositor reserve on ferrion-wm under FERRION_WM_GPU=1: SchemeRoot user spoof gets no reserve, ferrion-wm-spawned client has no display fd and no reserve, shared pool exhaustion (1792 MiB) plus 512-submit flood stall without crashing while ferrion-wm keeps flipping on gbm with copy_us=0, display handoff re-anchors the reserve under exhaustion, and SIGKILL refunds 100% for the next client; use --config wm-columns."""
+    from gpu_quota import run_gpu_quota as check
+
+    return check(args, out, VM, root_shell, run_status)
+
+
 def test_shm_read_back(vm, args):
     """Reads through a descriptor what a shared mapping wrote, while mapped and after munmap; size must stay."""
     if not root_shell(vm, args.timeout):
@@ -14749,6 +14756,7 @@ OWN_IMAGE["vkcube"] = run_vkcube
 OWN_IMAGE["wgpu-window"] = run_wgpu_window
 OWN_IMAGE["wayland-egl-gpu"] = run_wayland_egl_gpu
 OWN_IMAGE["firefox-gpu"] = run_firefox_gpu
+OWN_IMAGE["gpu-quota"] = run_gpu_quota
 OWN_IMAGE["mkfs-reuse"] = test_mkfs_reuse
 OWN_IMAGE["boot-gc-generation"] = test_boot_gc_generation
 OWN_IMAGE["x2apic-cpus"] = test_x2apic_cpus

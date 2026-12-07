@@ -1,0 +1,8 @@
+[build]
+template = "custom"
+script = """
+mkdir -p "${COOKBOOK_STAGE}/usr/bin"
+"${TARGET}-gcc" -O2 -Wall -Wextra -Werror -pthread \
+    -o "${COOKBOOK_STAGE}/usr/bin/gpu-probe-quota" \
+    "${COOKBOOK_RECIPE}/main.c"
+"""

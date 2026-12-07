@@ -59,3 +59,4 @@ Each record explains a decision a reader would otherwise reverse by mistake: its
 | [0056](0056-aslr-exec-layout.md) | Per-process ASLR in the user-space exec path (`fexec_impl`), non-overlapping layout windows and `AT_REDOX_STACK_BASE` |
 | [0059](0059-native-capability-interface.md) | FerrionOS's own programs use a capability interface (handles, spawn, no signals); POSIX in relibc is the compatibility layer |
 | [0061](0061-cryptography-policy.md) | Cryptography policy: hybrid X25519+sntrup761, ChaCha20/AES-256 on AES hardware, TLS 1.3+, four named exceptions and host check |
+| [0062](0062-gpu-quotas-and-compositor-reserve.md) | Per-handle, per-uid and global GPU quotas, wait-based submit backpressure and the Control-anchored compositor reserve |

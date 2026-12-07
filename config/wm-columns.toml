@@ -7,6 +7,7 @@ filesystem_size = 1024
 ferrion-wm = "source"
 desktop-layout-probe = "source"
 gpu-probe = "source"
+gpu-probe-quota = "source"
 gpu-dmabuf-client = "source"
 vulkan-tools = {}
 wgpu-hello = "source"
