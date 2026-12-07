@@ -1,0 +1,50 @@
+include = ["desktop.toml"]
+
+[general]
+filesystem_size = 2048
+
+[packages]
+ferrion-wm = "source"
+cairo = "source"
+gtk3 = "source"
+firefox = "source"
+mesa = "source"
+libglvnd = {}
+libwayland = {}
+libvulkan = {}
+libffi = {}
+xkeyboard-config = {}
+adwaita-icon-theme = {}
+bash = {}
+
+[[files]]
+path = "/usr/lib/init.d/20_orbital"
+data = """
+requires_weak 10_net.target 20_audiod.service 30_console.target
+nowait /bin/bash /usr/lib/ferrion-wm-test-session
+"""
+
+[[files]]
+path = "/usr/lib/ferrion-wm-test-session"
+data = """
+mkdir -p /tmp/ferrion-wm
+chmod 700 /tmp/ferrion-wm
+export XDG_RUNTIME_DIR=/tmp/ferrion-wm
+export HOME="${HOME:-/root}"
+export RUST_LOG=ferrion_wm=info,niri=info,smithay=warn
+export FERRION_WM_GPU="${FERRION_WM_GPU:-1}"
+printf '%s\\n' "$$" > /tmp/ferrion-wm.pid
+[ "${FERRION_WM_GPU}" = 1 ] || export LIBGL_ALWAYS_SOFTWARE=1
+glib-compile-schemas /usr/share/glib-2.0/schemas/
+exec ferrion-wm --config /etc/ferrion-wm/config.kdl -- /bin/bash /usr/lib/ferrion-wm-test-ready > /tmp/ferrion-wm.log 2>&1
+"""
+
+[[files]]
+path = "/usr/lib/ferrion-wm-test-ready"
+data = """
+printf 'unset DISPLAY ORBITAL_DISPLAY\\nexport XDG_RUNTIME_DIR=%q\\nexport WAYLAND_DISPLAY=%q\\nexport FERRION_WM_SOCKET=%q\\nexport GDK_BACKEND=wayland\\nexport MOZ_ENABLE_WAYLAND=1\\n' "$XDG_RUNTIME_DIR" "$WAYLAND_DISPLAY" "$FERRION_WM_SOCKET" > /tmp/ferrion-wm-session
+if [ -n "${MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE:-}" ]; then
+    printf 'export MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=%q\\n' "$MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE" >> /tmp/ferrion-wm-session
+fi
+printf 'DD2_SESSION_READY\\n'
+"""

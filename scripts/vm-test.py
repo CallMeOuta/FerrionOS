@@ -4681,6 +4681,13 @@ def run_wayland_egl_gpu(args, out):
     return check(args, out, VM, root_shell, run_status)
 
 
+def run_firefox_gpu(args, out):
+    """Test-only root session (so /scheme/gpu.* is reachable without widening user's /etc/login_schemes.toml; not a user-session claim): checks unsandboxed master Firefox hardware WebRender in the parent, presented through Mesa's dmabuf buffers, without the native compositor on ferrion-wm under FERRION_WM_GPU=1 (glxtest -w -f 1 zink+venus matching compositor, RenderCompositorEGL vs SWGL positive lines, Firefox DMABuf feature state, fails if a GPU process starts, WebRender content subsurface dma-buf > 0 with zero shm while recording GTK toplevel shm separately, GPU vs software static-page crop diff within 2% at channel tol 8 with crop rect and hashes, and animation frame times; WebGL not covered, relibc 23); use --config firefox-gpu."""
+    from gpu_firefox import run_firefox_gpu as check
+
+    return check(args, out, VM, root_shell, run_status)
+
+
 def test_shm_read_back(vm, args):
     """Reads through a descriptor what a shared mapping wrote, while mapped and after munmap; size must stay."""
     if not root_shell(vm, args.timeout):
@@ -14592,6 +14599,7 @@ OWN_IMAGE["gpu-dmabuf-client"] = run_gpu_dmabuf_client
 OWN_IMAGE["vkcube"] = run_vkcube
 OWN_IMAGE["wgpu-window"] = run_wgpu_window
 OWN_IMAGE["wayland-egl-gpu"] = run_wayland_egl_gpu
+OWN_IMAGE["firefox-gpu"] = run_firefox_gpu
 OWN_IMAGE["mkfs-reuse"] = test_mkfs_reuse
 OWN_IMAGE["boot-gc-generation"] = test_boot_gc_generation
 OWN_IMAGE["x2apic-cpus"] = test_x2apic_cpus
