@@ -1,7 +1,10 @@
 [source]
 tar = "https://curl.se/download/curl-8.23.0.tar.xz"
 blake3 = "c048df2e61382c619b609f94156ea73d29c96f536ff2de5abb8e9a1a871c63ac"
-patches = ["redox.patch"]
+patches = [
+    "redox.patch",
+    "poll-idle-connection-input.patch",
+]
 
 [build]
 template = "cmake"
