@@ -6203,11 +6203,24 @@ def test_rand_seed(vm, args):
                 samples.append(sample)
                 (current.out / "random.txt").write_text(sample.hex() + "\n")
                 since = current.mark()
-                current.type("cat /scheme/rand/status; echo rand-status-$((40+2))\n")
-                found = current.wait_serial(r"(?s)(.*?)\nrand-status-42", 20, since)
+                current.type("echo rand-begin-$((20+1)); cat /scheme/rand/status; echo rand-status-$((40+2))\n")
+                found = current.wait_serial(r"(?s)rand-begin-21\r?\n(.*?)\r?\nrand-status-42", 20, since)
                 status = found.group(1) if found else ""
                 statuses.append(status)
                 (current.out / "random-status.txt").write_text(status)
+                if boot == 0:
+                    since = current.mark()
+                    current.type("dd if=/scheme/rand of=/scheme/null bs=65536 count=64 && echo rand-drain-ok-$((40+2))\n")
+                    drain_match = current.wait_serial(r"(?s)(4194304 bytes[^\r\n]*)\r?\nrand-drain-ok-42", 60, since)
+                    if not drain_match:
+                        return False, f"{case}: 4 MiB read from /scheme/rand did not succeed"
+                    drain_line = drain_match.group(1).strip()
+                    (current.out / "random-drain.txt").write_text(drain_line + "\n")
+                    since = current.mark()
+                    current.type("echo rand-after-$((20+1)); cat /scheme/rand/status; echo rand-status2-$((40+2))\n")
+                    found = current.wait_serial(r"(?s)rand-after-21\r?\n(.*?)\r?\nrand-status2-42", 20, since)
+                    after_status = found.group(1) if found else ""
+                    (current.out / "random-status-after.txt").write_text(after_status)
                 logs.append(current.text())
                 current.kill()
             finally:
@@ -6217,8 +6230,9 @@ def test_rand_seed(vm, args):
             return False, f"{case}: identical 64 random bytes across boots: {samples[0].hex()}"
         expected = "yes" if seeded else "no"
         for boot, (status, log) in enumerate(zip(statuses, logs), 1):
-            if not re.search(rf"(?m)^seeded: {expected}$", status):
-                return False, f"{case} boot {boot}: expected seeded: {expected}"
+            first_line = status.splitlines()[0].strip() if status.splitlines() else ""
+            if first_line != f"seeded: {expected}":
+                return False, f"{case} boot {boot}: expected first line seeded: {expected}, got {first_line!r}"
             sources = re.search(r"(?m)^sources: (.*)$", status)
             names = sources.group(1).split() if sources else []
             if case != "cpu" and any(name in names for name in ("rdseed", "rdrand")):
@@ -6231,7 +6245,15 @@ def test_rand_seed(vm, args):
                        else "randd: NOT SEEDED from a hardware or firmware source")
             if message not in log:
                 return False, f"{case} boot {boot}: seed log missing"
-        notes.append(f"{case}: two boots differ, seeded: {expected}")
+        reseed_match = re.search(r"(?m)^reseeds: (\d+)\r?$", after_status)
+        if not reseed_match:
+            return False, f"{case}: reseeds line missing after 4 MiB read"
+        reseeds = int(reseed_match.group(1))
+        if case == "cpu" and reseeds < 3:
+            return False, f"{case}: expected reseeds >= 3 after 4 MiB read, got {reseeds}"
+        if case != "cpu" and reseeds != 0:
+            return False, f"{case}: expected reseeds == 0 after 4 MiB read, got {reseeds}"
+        notes.append(f"{case}: two boots differ, seeded: {expected}, reseeds: {reseeds} ({drain_line})")
     return True, "; ".join(notes)
 
 
