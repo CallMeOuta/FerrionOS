@@ -2,7 +2,7 @@
 
 There are several programs and tools to try on FerrionOS. Some are installed in the default `desktop` image (`config/x86_64/desktop.toml`), and others can be added to a custom configuration by package name; [Including Programs in FerrionOS](./including-programs.md) describes how to add a package to an image.
 
-FerrionOS publishes no images, so build the `desktop` image yourself with `CI=1 COOKBOOK_LOGS=true make all` ([Building FerrionOS](./podman-build.md)). To try optional packages such as `ffmpeg6`, `git`, or `rustpython`, add them to a custom configuration that includes `desktop.toml`.
+FerrionOS publishes no images, so build the `desktop` image yourself with `CI=1 COOKBOOK_LOGS=true make all` ([Building FerrionOS](./podman-build.md)). To try optional packages such as `git` or `rustpython`, add them to a custom configuration that includes `desktop.toml`.
 
 The system has no Wi-Fi driver, so if you need Internet access for some of the things you want to do, use an Ethernet cable or [run FerrionOS in a virtual machine](./running-vm.md). Most of the suggestions below do not require Internet access.
 
@@ -10,25 +10,21 @@ Many of the available commands are in the folder `/usr/bin`, which is included i
 
 ## Programs
 
-### FFMPEG
+### FFmpeg
 
-The most advanced multimedia library of the world.
+The `desktop` image includes the allow-listed `ffmpeg` package (`ffmpeg` and `ffprobe`, built without `ffplay`).
 
-- Run the following command to play an audio file:
-
-```sh
-ffplay music-name.mp3
-```
-
-(Change the audio format according to your file)
-
-- Run the following command to play a video file:
+- Run the following command to inspect a media file:
 
 ```sh
-ffplay video-name.mp4
+ffprobe clip.mkv
 ```
 
-(Change the video format according to your file)
+- Run the following command to decode an audio or video file:
+
+```sh
+ffmpeg -i clip.mkv -f null -
+```
 
 ### COSMIC Files
 

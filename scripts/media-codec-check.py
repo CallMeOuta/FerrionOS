@@ -21,15 +21,21 @@ OLD_MPV_RECIPE = ROOT / "recipes" / "wip" / "players" / "mpv" / "recipe.toml"
 COMMIT_REV_RE = re.compile(r"^[0-9a-f]{40}$")
 FORBIDDEN_MPV_DEPS = frozenset({
     "ffmpeg6",
+    "ffmpeg9",
     "libfdk-aac",
     "liborbital",
     "sdl1",
     "sdl2",
 })
+RETIRED_FFMPEG_RECIPES = frozenset({
+    "ffmpeg6",
+    "ffmpeg9",
+})
 
 MAX_ARRAY_ITEMS = 256
 MAX_CONFIG_DEPTH = 32
 MAX_CONFIG_FILES = 512
+MAX_RECIPE_FILES = 4096
 
 ALLOWED_IMAGE_DECODERS = frozenset({
     "libdav1d",
@@ -328,6 +334,59 @@ def tracked_configs():
     return paths
 
 
+def tracked_recipes():
+    out = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "recipes/**/recipe.toml"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    paths = [ROOT / p for p in sorted(set(out.stdout.splitlines())) if (ROOT / p).is_file()]
+    if len(paths) > MAX_RECIPE_FILES:
+        raise ValueError(f"recipe count {len(paths)} exceeds bound {MAX_RECIPE_FILES}")
+    return paths
+
+
+def recipe_declared_deps(data):
+    build = data.get("build", {})
+    package = data.get("package", {})
+    deps = set()
+    for section, key in (
+        (build, "dependencies"),
+        (build, "dev-dependencies"),
+        (package, "dependencies"),
+        (package, "optional-dependencies"),
+    ):
+        vals = section.get(key, [])
+        if isinstance(vals, list):
+            for item in vals:
+                if isinstance(item, str):
+                    deps.add(item)
+    return deps
+
+
+def check_retired_recipes():
+    errors = []
+    for path in tracked_recipes():
+        rel = path.relative_to(ROOT).as_posix()
+        name = path.parent.name
+        if name in RETIRED_FFMPEG_RECIPES:
+            errors.append(f"{rel}: retired FFmpeg recipe {name} must not exist")
+            continue
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as err:
+            errors.append(f"{rel}: failed to parse recipe TOML: {err}")
+            continue
+        deps = recipe_declared_deps(data)
+        for retired in sorted(deps & RETIRED_FFMPEG_RECIPES):
+            errors.append(f"{rel}: depends on retired FFmpeg recipe {retired}")
+        if not rel.startswith("recipes/wip/") and "libfdk-aac" in deps:
+            errors.append(f"{rel}: non-wip recipe depends on forbidden unstripped libfdk-aac")
+    return errors
+
+
 def check_config_conflicts():
     errors = []
     for path in tracked_configs():
@@ -337,8 +396,8 @@ def check_config_conflicts():
         except (OSError, ValueError, tomllib.TOMLDecodeError) as err:
             errors.append(f"{rel}: failed to resolve packages: {err}")
             continue
-        if "ffmpeg" in packages and "ffmpeg6" in packages:
-            errors.append(f"{rel}: installs both ffmpeg and ffmpeg6")
+        for retired in sorted(RETIRED_FFMPEG_RECIPES & set(packages)):
+            errors.append(f"{rel}: installs retired FFmpeg package {retired}")
         if "libfdk-aac" in packages:
             errors.append(f"{rel}: installs forbidden unstripped libfdk-aac package")
     return errors
@@ -352,6 +411,7 @@ def main():
     errors.extend(check_libass_recipe())
     errors.extend(check_libplacebo_recipe())
     errors.extend(check_mpv_recipe())
+    errors.extend(check_retired_recipes())
     errors.extend(check_config_conflicts())
     for line in errors:
         print(line)
