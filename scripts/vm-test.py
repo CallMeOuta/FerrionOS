@@ -10472,10 +10472,43 @@ def test_gpu_gbm(vm, args):
                   f"{bo_line.group(1)}, {export_line.group(1)}, {passed} checks passed")
 
 
-def test_gpu_share(vm, args):
+def test_gpu_hostile(vm, args):
+    """Logs in as root on the serial console and runs gpu-probe-hostile on gpu=venus (use --config mesa-cpu on x86_64): sends malformed, overflowing, out-of-bounds, KMS-on-render, cross-scheme PRIME/syncobj, read-only write mmap, double-close, closed-context and closed-syncobj-table sync-file requests, then runs gpu-scanout and gpu-share in the same boot to prove the driver stays healthy."""
+    tag = "gpu-probe-hostile"
+    if not root_shell(vm, args.timeout):
+        return False, "no root serial login"
+    status, output = guest_run(vm, "ghos", tag, 180)
+    _, schemes = guest_run(vm, "ghosl", "ls /scheme", 30)
+    log = vm.out / "gpu-hostile.txt"
+    log.write_text(f"exit {status}\n{output}\n[ls /scheme]\n{schemes}\n")
+    reasons = []
+    summary = re.search(rf"(?m)^{tag}: summary checks=(\d+) failures=(\d+)", output)
+    failed = re.findall(rf"(?m)^{tag}: FAIL (\S+):.*", output)
+    if status != 0 or not summary or int(summary.group(2)) != 0 or int(summary.group(1)) < 40:
+        reasons.append(f"hostile probe exit {status}, failed: {'; '.join(failed) or 'bad summary'}")
+    if "gpu.virtio-gpu" not in schemes.split() or "display.virtio-gpu" not in schemes.split():
+        reasons.append("/scheme missing gpu.virtio-gpu or display.virtio-gpu after hostile probe")
+    if reasons:
+        return False, "; ".join(reasons) + f"; see {log}"
+
+    scan_ok, scan_msg = test_gpu_scanout(vm, args, logged_in=True)
+    if not scan_ok:
+        return False, f"post-hostile gpu-scanout failed: {scan_msg}; hostile ok ({summary.group(1)} checks)"
+
+    share_ok, share_msg = test_gpu_share(vm, args, logged_in=True)
+    if not share_ok:
+        return False, f"post-hostile gpu-share failed: {share_msg}; hostile+scanout ok"
+
+    return True, (
+        f"hostile={summary.group(1)}/{summary.group(1)} ok; "
+        f"post-hostile scanout=({scan_msg}); share=({share_msg})"
+    )
+
+
+def test_gpu_share(vm, args, logged_in=False):
     """Logs in as root on the serial console and runs gpu-probe-share on gpu=venus (use --config mesa-cpu on x86_64): checks cross-process blob PRIME export/import, 1000 fence-synchronized counters with at least one fence unsignaled on arrival, read-only mapping enforcement, third-process isolation, and producer SIGKILL survival."""
     tag = "gpu-probe-share"
-    if not root_shell(vm, args.timeout):
+    if not logged_in and not root_shell(vm, args.timeout):
         return False, "no root serial login"
     status, output = guest_run(vm, "gsh", tag, 180)
     _, schemes = guest_run(vm, "gshl", "ls /scheme", 30)
@@ -10514,12 +10547,12 @@ def scanout_quadrant_diff(frame, quads):
     return sum(1 for i in range(0, len(expected), 3) if frame.rgb[i:i + 3] != expected[i:i + 3])
 
 
-def test_gpu_scanout(vm, args):
+def test_gpu_scanout(vm, args, logged_in=False):
     """Logs in as root on the serial console and runs gpu-probe-scanout on gpu=venus (use --config mesa-cpu on x86_64): checks Vulkan LINEAR dma-buf export, cross-name display import, blob ADD_FB2 validation, exact zero-diff VNC pixels for ARGB8888 and XRGB8888 via SET_SCANOUT_BLOB, creator close survival, 600 flips, and mid-flip compositor close."""
     tag = "gpu-probe-scanout"
     argb_quads = ((0xE8, 0x30, 0x18), (0x20, 0xD4, 0x48), (0x1C, 0x54, 0xEC), (0xD8, 0x90, 0x24))
     xrgb_quads = ((0x34, 0xC8, 0xE0), (0xE4, 0x40, 0xB8), (0xA0, 0xE0, 0x28), (0x78, 0x38, 0xD0))
-    if not root_shell(vm, args.timeout):
+    if not logged_in and not root_shell(vm, args.timeout):
         return False, "no root serial login"
     since = vm.mark()
     vm.type(f"bash -c '{tag} --hold; echo gsc-end-$?'\n")
@@ -14051,6 +14084,7 @@ TESTS["gpu-syncobj"] = test_gpu_syncobj
 TESTS["gpu-flip"] = test_gpu_flip
 TESTS["gpu-share"] = test_gpu_share
 TESTS["gpu-scanout"] = test_gpu_scanout
+TESTS["gpu-hostile"] = test_gpu_hostile
 TESTS["gpu-gbm"] = test_gpu_gbm
 TESTS["vk-exact"] = test_vk_exact
 TESTS["wgpu-headless"] = test_wgpu_headless
@@ -14856,7 +14890,7 @@ def main():
             elif name in ("gpu-syncobj", "gpu-share", "gpu-gbm", "event-readiness-flip"):
                 if not any(assignment.startswith("gpu=") for assignment in args.make):
                     make = ("gpu=venus",)
-            elif name == "gpu-scanout":
+            elif name in ("gpu-scanout", "gpu-hostile"):
                 if not any(assignment.startswith("gpu=") for assignment in args.make):
                     make = ("gpu=venus",)
                 run_args = argparse.Namespace(**{**vars(args), "trace": [*args.trace, *GPU_SCANOUT_TRACE]})

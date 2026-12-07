@@ -1,0 +1,11 @@
+[package]
+description = "Sends malformed and hostile DRM/virtio-gpu requests on a GPU render handle"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -O2 -Wall -Wextra -o "${COOKBOOK_STAGE}/usr/bin/gpu-probe-hostile" \
+    "${COOKBOOK_RECIPE}/main.c" ${LDFLAGS}
+"""
