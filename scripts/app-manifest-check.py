@@ -6,6 +6,9 @@ import sys
 import tomllib
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import host_rust
+
 ROOT = Path(__file__).resolve().parent.parent
 CRATE_MANIFEST = ROOT / "recipes" / "core" / "ferrion-manifest" / "crate" / "Cargo.toml"
 TARGET_DIR = ROOT / "build" / "ferrion-manifest-target"
@@ -40,7 +43,7 @@ def build_checker():
         "--target-dir",
         str(TARGET_DIR),
     ]
-    res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    res = subprocess.run(cmd, cwd=ROOT, env=host_rust.host_cargo_env(), capture_output=True, text=True)
     if res.returncode != 0:
         sys.stderr.write(res.stdout)
         sys.stderr.write(res.stderr)

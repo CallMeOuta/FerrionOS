@@ -24,6 +24,9 @@ import sys
 import tomllib
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import host_rust
+
 ROOT = Path(__file__).resolve().parent.parent
 
 # Copied unchanged from Linux at the tag v7.3, commit c03c1a14507dfaf8b856c2608f9ac216021fc222,
@@ -244,6 +247,7 @@ def build_rust(crate, structs, constants, work):
     pin = crate.parent / "rust-toolchain.toml"
     if pin.is_file():
         env["RUSTUP_TOOLCHAIN"] = tomllib.loads(pin.read_text())["toolchain"]["channel"]
+    host_rust.configure_host_rust_backend(env, error_cls=CannotRun)
     built = run(["cargo", "run", "--quiet", "--manifest-path", str(project / "Cargo.toml")], env=env)
     if built.returncode != 0:
         if re.search(r"^error(\[E\d+\])?:", built.stderr, flags=re.M) and "could not compile" in built.stderr:

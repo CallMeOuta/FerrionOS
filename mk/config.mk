@@ -43,7 +43,13 @@ endif
 else
 FILESYSTEM_CONFIG?=config/$(ARCH)/$(BOARD)/$(CONFIG_NAME).toml
 endif
-HOST_CARGO=env -u RUSTUP_TOOLCHAIN -u CC -u TARGET cargo
+## Codegen backend for host dev-profile Rust builds (cranelift by default; set to llvm to opt out; unsupported hosts skip the rustup component with a warning and fall back to llvm with a one-line notice)
+HOST_RUST_BACKEND?=cranelift
+ifeq ($(filter $(HOST_RUST_BACKEND),cranelift llvm),)
+$(error Unsupported HOST_RUST_BACKEND '$(HOST_RUST_BACKEND)': choose cranelift or llvm)
+endif
+HOST_CARGO_CODEGEN_ENV=
+HOST_CARGO=env -u RUSTUP_TOOLCHAIN -u CC -u TARGET $(if $(HOST_CARGO_CODEGEN_ENV),$(HOST_CARGO_CODEGEN_ENV) )cargo
 ## Filesystem size in MB (default comes from filesystem_size in the FILESYSTEM_CONFIG)
 ## FILESYSTEM_SIZE?=$(shell $(INSTALLER) --filesystem-size -c $(FILESYSTEM_CONFIG))
 ## Flags to pass to redoxfs-mkfs. Add --encrypt to set up disk encryption
@@ -77,7 +83,16 @@ REPO_BIN=./target/release/repo
 
 ifneq ($(PODMAN_BUILD),1)
 FSTOOLS_IN_PODMAN=0
-HOST_TARGET := $(shell env -u RUSTUP_TOOLCHAIN rustc -vV | grep host | cut -d: -f2 | tr -d " ")
+HOST_RUSTC_VV := $(shell env -u RUSTUP_TOOLCHAIN rustc -vV)
+HOST_TARGET := $(patsubst host:%,%,$(filter host:%,$(subst host: ,host:,$(HOST_RUSTC_VV))))
+ifeq ($(HOST_RUST_BACKEND),cranelift)
+HOST_RUST_SYSROOT := $(shell env -u RUSTUP_TOOLCHAIN rustc --print sysroot)
+ifneq ($(if $(findstring nightly,$(HOST_RUSTC_VV)),$(wildcard $(HOST_RUST_SYSROOT)/lib/rustlib/$(HOST_TARGET)/codegen-backends/*rustc_codegen_cranelift*)),)
+HOST_CARGO_CODEGEN_ENV := CARGO_UNSTABLE_CODEGEN_BACKEND=true CARGO_PROFILE_DEV_CODEGEN_BACKEND=cranelift
+else
+$(info HOST_RUST_BACKEND=cranelift unavailable for $(HOST_TARGET); falling back to llvm)
+endif
+endif
 # x86_64 linux hosts have all toolchains
 ifeq ($(PREFIX_BINARY),1)
 ifeq ($(HOST_TARGET),aarch64-unknown-linux-gnu)
