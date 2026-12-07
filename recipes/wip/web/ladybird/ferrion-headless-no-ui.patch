@@ -1,0 +1,191 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ff886075..7d1c64a0 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -135,7 +135,10 @@ if (ENABLE_GUI_TARGETS)
+     add_subdirectory(UI)
+ 
+     include(check_skia_confinement)
+-    set(processes_without_skia ${ladybird_helper_processes} ladybird WebDriver)
++    set(processes_without_skia ${ladybird_helper_processes} WebDriver)
++    if (LADYBIRD_ENABLE_UI)
++        list(APPEND processes_without_skia ladybird)
++    endif()
+     list(REMOVE_ITEM processes_without_skia Compositor)
+     ladybird_check_skia_confinement(${processes_without_skia})
+ endif()
+diff --git a/Meta/CMake/check_for_dependencies.cmake b/Meta/CMake/check_for_dependencies.cmake
+index 964acfa4..727703ca 100644
+--- a/Meta/CMake/check_for_dependencies.cmake
++++ b/Meta/CMake/check_for_dependencies.cmake
+@@ -196,7 +196,7 @@ else()
+     set(HAS_DIRECTX OFF CACHE BOOL "" FORCE)
+ endif()
+ 
+-if (ENABLE_GUI_TARGETS AND NOT ANDROID)
++if (ENABLE_GUI_TARGETS AND LADYBIRD_ENABLE_UI AND NOT ANDROID)
+     set(LADYBIRD_QT_COMPONENTS Core Gui Widgets)
+     if (NOT APPLE)
+         list(APPEND LADYBIRD_QT_COMPONENTS Positioning)
+diff --git a/Meta/CMake/cmake_options.cmake b/Meta/CMake/cmake_options.cmake
+index 95474f09..e560c2f9 100644
+--- a/Meta/CMake/cmake_options.cmake
++++ b/Meta/CMake/cmake_options.cmake
+@@ -34,6 +34,7 @@ else()
+ endif()
+ 
+ option(ENABLE_GUI_TARGETS "Enable building GUI targets" ON)
++option(LADYBIRD_ENABLE_UI "Build the browser UI frontend" ON)
+ option(LADYBIRD_BUILD_QT "Build and bundle Qt with vcpkg on Linux" OFF)
+ option(ENABLE_INSTALL_HEADERS "Enable installing headers" ON)
+ option(ENABLE_INSTALL_FREEDESKTOP_FILES "Enable installing .desktop and .service files" ${freedesktop_files_default})
+diff --git a/Tests/CMakeLists.txt b/Tests/CMakeLists.txt
+index 0d670ed4..90b804e1 100644
+--- a/Tests/CMakeLists.txt
++++ b/Tests/CMakeLists.txt
+@@ -123,7 +123,9 @@ if (ENABLE_GUI_TARGETS)
+     add_subdirectory(LibWeb)
+     add_subdirectory(LibWebCommon)
+     add_subdirectory(LibWebView)
+-    add_subdirectory(UI)
++    if (LADYBIRD_ENABLE_UI)
++        add_subdirectory(UI)
++    endif()
+ endif()
+ 
+ if (ENABLE_CLANG_PLUGINS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang$")
+diff --git a/UI/CMakeLists.txt b/UI/CMakeLists.txt
+index 524499ca..04349094 100644
+--- a/UI/CMakeLists.txt
++++ b/UI/CMakeLists.txt
+@@ -161,6 +161,7 @@ function(create_ladybird_bundle target_name)
+     copy_resources_to_build(${resource_base_dir} ${target_name})
+ endfunction()
+ 
++if (LADYBIRD_ENABLE_UI)
+ add_subdirectory("Qt")
+ 
+ if (NOT TARGET ladybird)
+@@ -190,10 +191,16 @@ target_include_directories(${LADYBIRD_TARGET} ${LADYBIRD_SOURCE_DIR}/Services/)
+ if(WIN32)
+     target_link_libraries(${LADYBIRD_TARGET} LibDevTools)
+ endif()
++else()
++    copy_resources_to_build("${CMAKE_BINARY_DIR}/${IN_BUILD_PREFIX}${CMAKE_INSTALL_DATADIR}/Lagom" Hub)
++    set(hub_helper_dependencies ${ladybird_helper_processes})
++    list(REMOVE_ITEM hub_helper_dependencies Hub)
++    add_dependencies(Hub ${hub_helper_dependencies})
++endif()
+ 
+ function(set_helper_process_properties)
+     set(targets ${ARGV})
+-    if (APPLE OR WIN32)
++    if ((APPLE OR WIN32) AND LADYBIRD_ENABLE_UI)
+         # Store helper processes in the same bundle directory as the main application
+         set_target_properties(${targets} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:ladybird>")
+     else()
+@@ -201,6 +208,7 @@ function(set_helper_process_properties)
+     endif()
+ endfunction()
+ 
++if (LADYBIRD_ENABLE_UI)
+ add_custom_target(run
+     COMMAND "${CMAKE_COMMAND}" -E env "LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR}" "$<TARGET_FILE:ladybird>" $ENV{LAGOM_ARGS}
+     USES_TERMINAL
+@@ -224,9 +232,10 @@ add_dependencies(ladybird ${ladybird_helper_processes})
+ if (NOT WIN32)
+     add_dependencies(WebDriver ladybird)
+ endif()
++endif()
+ 
+ set_helper_process_properties(${ladybird_helper_processes})
+-if (APPLE)
++if (APPLE AND LADYBIRD_ENABLE_UI)
+     set_helper_process_properties(WebDriver)
+ 
+     # WebDriver and the helpers can link into the bundle after ladybird has signed it — and that leaves the seal stale
+diff --git a/UI/cmake/InstallRules.cmake b/UI/cmake/InstallRules.cmake
+index b20e9f26..74d2e8ab 100644
+--- a/UI/cmake/InstallRules.cmake
++++ b/UI/cmake/InstallRules.cmake
+@@ -12,7 +12,11 @@ else()
+     set(ladybird_helper_install_dir ${CMAKE_INSTALL_LIBEXECDIR})
+ endif()
+ 
+-set(ladybird_applications ladybird WebDriver ${ladybird_helper_processes})
++if (LADYBIRD_ENABLE_UI)
++    set(ladybird_applications ladybird WebDriver ${ladybird_helper_processes})
++else()
++    set(ladybird_applications WebDriver ${ladybird_helper_processes})
++endif()
+ 
+ # Builds with vcpkg ship the shared libraries it built, which are found by what the installed binaries link.
+ include(install_vcpkg_libraries)
+@@ -33,7 +37,12 @@ if (NOT MSVC)
+             COMPONENT ladybird_Runtime)
+ endif()
+ 
+-install(TARGETS ladybird WebDriver
++set(ladybird_bin_targets WebDriver)
++if (LADYBIRD_ENABLE_UI)
++    list(PREPEND ladybird_bin_targets ladybird)
++endif()
++
++install(TARGETS ${ladybird_bin_targets}
+   EXPORT ladybirdTargets
+   ${vcpkg_runtime_dependencies}
+   RUNTIME
+@@ -67,7 +76,7 @@ list(REMOVE_DUPLICATES all_required_lagom_libraries)
+ # Remove ladybird shlib if it exists
+ list(REMOVE_ITEM all_required_lagom_libraries ladybird)
+ 
+-if (APPLE)
++if (APPLE AND LADYBIRD_ENABLE_UI)
+     # The build puts the application bundle together around the executables, and the install does the same with the
+     # parts of it that the build made.
+     set(bundle_contents_dir bundle/Ladybird.app/Contents)
+@@ -127,6 +136,7 @@ if (vcpkg_runtime_dependencies)
+         set(qt_conf_dir bundle/Ladybird.app/Contents/Resources)
+         set(qt_conf_plugins PlugIns)
+ 
++        if (LADYBIRD_ENABLE_UI)
+         get_target_property(qt_core_type Qt6::Core TYPE)
+         if (qt_core_type STREQUAL "SHARED_LIBRARY")
+             set(qt_plugins
+@@ -137,7 +147,8 @@ if (vcpkg_runtime_dependencies)
+                 styles/QMacStylePlugin
+             )
+         endif()
+-    elseif (LINUX AND "qt" IN_LIST VCPKG_MANIFEST_FEATURES)
++        endif()
++    elseif (LINUX AND LADYBIRD_ENABLE_UI AND "qt" IN_LIST VCPKG_MANIFEST_FEATURES)
+         # Keep the vcpkg plugin layout, whose relative runtime paths point to lib/.
+         set(qt_plugins_dir Qt6/plugins)
+ 
+@@ -298,7 +309,7 @@ if (NOT APPLE)
+     install_ladybird_resources("${CMAKE_INSTALL_DATADIR}/Lagom" ladybird_Runtime)
+ endif()
+ 
+-if (ENABLE_INSTALL_FREEDESKTOP_FILES OR LINUX)
++if (LADYBIRD_ENABLE_UI AND (ENABLE_INSTALL_FREEDESKTOP_FILES OR LINUX))
+     set(FREEDESKTOP_RESOURCE_DIR "${LADYBIRD_SOURCE_DIR}/Meta/CMake/freedesktop")
+     string(TIMESTAMP DATE "%Y-%m-%d" UTC)
+ 
+@@ -333,7 +344,7 @@ endif()
+ 
+ # The archives and Linux packages leave these out: an archive can be unpacked anywhere, and the Linux packages carry
+ # copies in /usr that point at the installed command.
+-if (ENABLE_INSTALL_FREEDESKTOP_FILES)
++if (LADYBIRD_ENABLE_UI AND ENABLE_INSTALL_FREEDESKTOP_FILES)
+     install(FILES
+         "${FREEDESKTOP_RESOURCE_DIR}/org.ladybird.Ladybird.svg"
+         DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps"
+@@ -358,7 +369,7 @@ endif()
+ 
+ # Linux packages install Ladybird into LADYBIRD_PACKAGE_INSTALL_PREFIX, and only add a command, the desktop integration
+ # and the debug symbols to the rest of the system.
+-if (LINUX)
++if (LADYBIRD_ENABLE_UI AND LINUX)
+     set(system_integration_dir "${CMAKE_CURRENT_BINARY_DIR}/system_integration")
+     set(packaged_ladybird "${LADYBIRD_PACKAGE_INSTALL_PREFIX}/bin/ladybird")
+     foreach (file IN ITEMS org.ladybird.Ladybird.desktop org.ladybird.Ladybird.service)
