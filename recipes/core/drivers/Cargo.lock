@@ -552,6 +552,7 @@ dependencies = [
  "redox-scheme",
  "redox_syscall 0.9.5",
  "scheme-utils",
+ "virtgpu-decode",
 ]
 
 [[package]]
@@ -2157,6 +2158,15 @@ dependencies = [
  "driver-graphics",
  "libredox",
  "redox_event",
+ "redox_syscall 0.9.5",
+]
+
+[[package]]
+name = "virtgpu-decode"
+version = "0.1.0"
+dependencies = [
+ "drm-sys",
+ "redox-ioctl",
  "redox_syscall 0.9.5",
 ]
 
