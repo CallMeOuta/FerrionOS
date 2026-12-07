@@ -61,14 +61,18 @@ pub fn file_op_generic_ext<T>(
     op(&*scheme, file.description, desc, token)
 }
 pub fn copy_path_to_buf(raw_path: UserSliceRo, max_len: usize) -> Result<String> {
-    let mut path_buf = vec![0_u8; max_len];
-    if raw_path.len() > path_buf.len() {
+    let raw_len = raw_path.len();
+    if raw_len > max_len {
         return Err(Error::new(ENAMETOOLONG));
     }
+    let mut path_buf = Vec::new();
+    crate::percpu::user_charged(|| path_buf.try_reserve_exact(raw_len))
+        .map_err(|_| Error::new(ENOMEM))?;
+    assert!(path_buf.capacity() >= raw_len);
+    path_buf.resize(raw_len, 0);
     let path_len = raw_path.copy_common_bytes_to_slice(&mut path_buf)?;
     path_buf.truncate(path_len);
     String::from_utf8(path_buf).map_err(|_| Error::new(EINVAL))
-    //core::str::from_utf8(&path_buf[..path_len]).map_err(|_| Error::new(EINVAL))
 }
 // TODO: Define elsewhere
 const PATH_MAX: usize = PAGE_SIZE;

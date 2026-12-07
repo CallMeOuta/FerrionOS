@@ -29,6 +29,11 @@ unsafe impl GlobalAlloc for Allocator {
         } else {
             crate::memory::AllocClass::Infallible
         };
+        if class == crate::memory::AllocClass::Fallible
+            && crate::memory::global_free_frames() <= crate::memory::kernel_heap_reserve_frames()
+        {
+            return core::ptr::null_mut();
+        }
         unsafe {
             let mut heap_guard = HEAP.lock();
             let Some(ref mut heap) = *heap_guard else {
