@@ -1,0 +1,6 @@
+[source]
+git = "https://example.invalid/openssl1.git"
+branch = "main"
+
+[build]
+template = "custom"

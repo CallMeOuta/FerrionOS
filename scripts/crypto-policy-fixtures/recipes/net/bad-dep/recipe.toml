@@ -1,0 +1,5 @@
+[build]
+template = "custom"
+dependencies = [
+    "openssl1",
+]

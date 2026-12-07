@@ -1,0 +1,9 @@
+[packages]
+openssl1 = {}
+
+[[files]]
+path = "/etc/wifi.conf"
+data = """
+pairwise=CCMP TKIP
+key_mgmt=WEP
+"""

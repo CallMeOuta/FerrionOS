@@ -15,6 +15,7 @@ FerrionOS keeps its rules in `AGENTS.md` and `docs/code-policy.md`, and enforces
 - `scripts/media-codec-check.py` fails when `recipes/libs/ffmpeg/recipe.toml` lacks `--disable-everything`, `--disable-autodetect`, `--disable-ffplay`, `--disable-sdl2` or `--disable-network`, enables GPL/nonfree or a decoder or encoder outside the image allow-list, depends on forbidden display/GPU packages, when `recipes/libs/dav1d` fails to install its AOM `PATENTS` notice or duplicates the `wip` path, when `recipes/libs/libass`, `recipes/libs/libplacebo` or `recipes/video/mpv` lacks pinned hashes/commits, `-Dauto_features=disabled`, `-Dgpl=false`, `-Dferrion-audio=enabled`, `LICENSE.LGPL` or depends on `ffmpeg6`/`ffmpeg9`/`sdl2`/`liborbital` or duplicates a `wip` path, when any recipe named `ffmpeg6` or `ffmpeg9` exists or is depended on, when any non-wip recipe or filesystem config pulls unstripped `libfdk-aac`, or when any filesystem config installs `ffmpeg6` or `ffmpeg9`. It prints each finding and exits 1.
 - `scripts/lint-commit-message.py` checks a commit message against `docs/code-policy.md`: a `Category: Description` subject in the imperative, an empty second line, lines of at most 72 characters except a lone URL, no merge commits and no `Signed-off-by`. It runs as a `commit-msg` hook on a file, or with `--range` on existing commits.
 - `scripts/comment-check.py` keeps code free of comments, as [0001](0001-no-code-comments.md) records.
+- `scripts/crypto-policy-check.py` enforces the static rules of [0061](0061-cryptography-policy.md) against its shrinking baseline `scripts/crypto-policy-check.baseline.jsonl`: no `openssl1` or `redox-ssh` in configs or recipe dependencies, pinned crypto recipes, shipped OpenSSL/OpenSSH/Firefox TLS 1.3 and cipher policies, no disallowed crypto tokens in shipped configs, and no new `Aes128`/`Xts128`/`Aes128Gcm`/`TLS13_AES_128_GCM_SHA256` or `sha1`/`md5` dependencies in owned Rust code. It exits 1 when any finding exceeds the baseline; `--root scripts/crypto-policy-fixtures` proves each rule fires on its negative fixture.
 
 ### Helper scripts
 
@@ -40,7 +41,7 @@ FerrionOS keeps its rules in `AGENTS.md` and `docs/code-policy.md`, and enforces
 
 ## Where
 
-- `scripts/naming-check.py`, `scripts/no-x11-check.py`, `scripts/media-codec-check.py`, `scripts/lint-commit-message.py`, `scripts/comment-check.py`
+- `scripts/naming-check.py`, `scripts/no-x11-check.py`, `scripts/media-codec-check.py`, `scripts/crypto-policy-check.py`, `scripts/lint-commit-message.py`, `scripts/comment-check.py`
 - `scripts/open-recipe.sh`, `scripts/pkg-size.sh`, `scripts/recipe-category.sh`, `scripts/vm-test.py`
 - `.editorconfig`, `.gitignore`
 - `.github/workflows/book.yml`: `concurrency`

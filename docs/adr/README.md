@@ -58,3 +58,4 @@ Each record explains a decision a reader would otherwise reverse by mistake: its
 | [0055](0055-nw2-netd-leases.md) | NW2 ferrion-netd DHCPv4 lease daemon, read-only netstatus, root-only netctl, driver link state, and net-lease |
 | [0056](0056-aslr-exec-layout.md) | Per-process ASLR in the user-space exec path (`fexec_impl`), non-overlapping layout windows and `AT_REDOX_STACK_BASE` |
 | [0059](0059-native-capability-interface.md) | FerrionOS's own programs use a capability interface (handles, spawn, no signals); POSIX in relibc is the compatibility layer |
+| [0061](0061-cryptography-policy.md) | Cryptography policy: hybrid X25519+sntrup761, ChaCha20/AES-256 on AES hardware, TLS 1.3+, four named exceptions and host check |

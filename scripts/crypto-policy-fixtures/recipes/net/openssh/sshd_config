@@ -1,0 +1,3 @@
+KexAlgorithms curve25519-sha256
+Ciphers aes128-ctr
+HostKey /etc/ssh/ssh_host_rsa_key
