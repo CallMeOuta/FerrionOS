@@ -1,0 +1,132 @@
+diff --git a/AK/Format.cpp b/AK/Format.cpp
+index ae4c1661..b37b906e 100644
+--- a/AK/Format.cpp
++++ b/AK/Format.cpp
+@@ -1163,12 +1163,16 @@ void vdbg(StringView fmtstr, TypeErasedFormatParams& params, bool newline)
+             auto thread_id = ThreadID::current();
+ 
+             if (thread_id.is_valid() && thread_id != s_main_thread_id) {
++#if defined(AK_OS_REDOX)
++                builder.append(" Thread"sv);
++#else
+                 char thread_name[16];
+                 auto thread_name_result = pthread_getname_np(pthread_self(), thread_name, sizeof(thread_name));
+                 if (thread_name_result == 0 && strlen(thread_name) > 0)
+                     builder.appendff(" {}", thread_name);
+                 else
+                     builder.append(" Thread"sv);
++#endif
+                 builder.appendff("({})", thread_id);
+             }
+             if (colorize)
+diff --git a/AK/Platform.h b/AK/Platform.h
+index 1e740de9..4fa925db 100644
+--- a/AK/Platform.h
++++ b/AK/Platform.h
+@@ -130,6 +130,10 @@
+ #    define AK_OS_GNU_HURD
+ #endif
+ 
++#if defined(__redox__)
++#    define AK_OS_REDOX
++#endif
++
+ #if defined(__MACH__)
+ #    define AK_OS_MACH
+ #endif
+@@ -303,7 +307,7 @@
+ #    define MSG_NOSIGNAL 0
+ #endif
+ 
+-#if defined(AK_OS_BSD_GENERIC) && !defined(AK_OS_FREEBSD) || defined(AK_OS_HAIKU) || defined(AK_OS_WINDOWS)
++#if defined(AK_OS_BSD_GENERIC) && !defined(AK_OS_FREEBSD) || defined(AK_OS_HAIKU) || defined(AK_OS_WINDOWS) || defined(AK_OS_REDOX)
+ #    define CLOCK_MONOTONIC_COARSE CLOCK_MONOTONIC
+ #    define CLOCK_REALTIME_COARSE CLOCK_REALTIME
+ #endif
+diff --git a/AK/Random.cpp b/AK/Random.cpp
+index 40774910..96908496 100644
+--- a/AK/Random.cpp
++++ b/AK/Random.cpp
+@@ -10,7 +10,7 @@
+ #include <AK/Random.h>
+ #include <AK/String.h>
+ 
+-#if defined(AK_OS_LINUX)
++#if defined(AK_OS_LINUX) || defined(AK_OS_REDOX)
+ #    include <sys/random.h>
+ #endif
+ 
+@@ -25,7 +25,7 @@ static inline ErrorOr<void> csprng(void* const buf, size_t size)
+ #if defined(AK_OS_SERENITY) || defined(AK_OS_ANDROID) || defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU) || AK_LIBC_GLIBC_PREREQ(2, 36)
+     // This target also covers MacOS and iOS and they both seem to support arc4random_buf
+     arc4random_buf(buf, size);
+-#elif defined(AK_OS_LINUX)
++#elif defined(AK_OS_LINUX) || defined(AK_OS_REDOX)
+     unsigned char* out = (unsigned char*)buf;
+     while (size > 0u) {
+         // EINTR can be handled safely by just trying again. Others are fatal
+diff --git a/AK/Rust/src/region.rs b/AK/Rust/src/region.rs
+index f95b3355..78d2e696 100644
+--- a/AK/Rust/src/region.rs
++++ b/AK/Rust/src/region.rs
+@@ -30,6 +30,10 @@ mod system {
+     /// Unless `address` is null, the range must be inside a mapping from `reserve()` that nothing reads or writes.
+     unsafe fn map_inaccessible(address: *mut libc::c_void, size: usize, name: &CStr) -> *mut libc::c_void {
+         let fixed = if address.is_null() { 0 } else { libc::MAP_FIXED };
++        #[cfg(target_os = "redox")]
++        let noreserve = 0;
++        #[cfg(not(target_os = "redox"))]
++        let noreserve = libc::MAP_NORESERVE;
+         // SAFETY: A new mapping at an address of the system's choosing has no preconditions, and the caller keeps the
+         //         contract for a mapping in place of another.
+         let mapping = unsafe {
+@@ -37,7 +41,7 @@ mod system {
+                 address,
+                 size,
+                 libc::PROT_NONE,
+-                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE | fixed,
++                libc::MAP_PRIVATE | libc::MAP_ANON | noreserve | fixed,
+                 -1,
+                 0,
+             )
+diff --git a/AK/StackInfo.cpp b/AK/StackInfo.cpp
+index 80991b0d..c9ddf18c 100644
+--- a/AK/StackInfo.cpp
++++ b/AK/StackInfo.cpp
+@@ -13,7 +13,7 @@
+ 
+ #ifdef AK_OS_SERENITY
+ #    include <serenity.h>
+-#elif defined(AK_OS_LINUX) || defined(AK_LIBC_GLIBC) || defined(AK_OS_MACOS) || defined(AK_OS_IOS) || defined(AK_OS_NETBSD) || defined(AK_OS_SOLARIS) || defined(AK_OS_HAIKU)
++#elif defined(AK_OS_LINUX) || defined(AK_LIBC_GLIBC) || defined(AK_OS_MACOS) || defined(AK_OS_IOS) || defined(AK_OS_NETBSD) || defined(AK_OS_SOLARIS) || defined(AK_OS_HAIKU) || defined(AK_OS_REDOX)
+ #    include <pthread.h>
+ #    include <sys/resource.h>
+ #    if defined(AK_OS_LINUX)
+@@ -50,12 +50,12 @@ StackInfo::StackInfo()
+         perror("get_stack_bounds");
+         VERIFY_NOT_REACHED();
+     }
+-#elif defined(AK_OS_LINUX) or defined(AK_LIBC_GLIBC) or defined(AK_OS_FREEBSD) or defined(AK_OS_NETBSD) or defined(AK_OS_SOLARIS) or defined(AK_OS_HAIKU)
++#elif defined(AK_OS_LINUX) or defined(AK_LIBC_GLIBC) or defined(AK_OS_FREEBSD) or defined(AK_OS_NETBSD) or defined(AK_OS_SOLARIS) or defined(AK_OS_HAIKU) or defined(AK_OS_REDOX)
+     int rc;
+     pthread_attr_t attr;
+     pthread_attr_init(&attr);
+ 
+-#    if defined(AK_OS_LINUX) or defined(AK_LIBC_GLIBC) or defined(AK_OS_HAIKU)
++#    if defined(AK_OS_LINUX) or defined(AK_LIBC_GLIBC) or defined(AK_OS_HAIKU) or defined(AK_OS_REDOX)
+     if ((rc = pthread_getattr_np(pthread_self(), &attr)) != 0) {
+         fprintf(stderr, "pthread_getattr_np: %s\n", strerror(rc));
+         VERIFY_NOT_REACHED();
+diff --git a/AK/ThreadID.cpp b/AK/ThreadID.cpp
+index 505594cd..a80e2d31 100644
+--- a/AK/ThreadID.cpp
++++ b/AK/ThreadID.cpp
+@@ -30,6 +30,8 @@ static u64 query_current_thread_id()
+     return thread_id;
+ #elif defined(AK_OS_FREEBSD)
+     return static_cast<u64>(pthread_getthreadid_np());
++#elif defined(AK_OS_REDOX)
++    return reinterpret_cast<u64>(pthread_self());
+ #else
+     return 0;
+ #endif
