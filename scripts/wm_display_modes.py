@@ -20,15 +20,14 @@ from display_mode_policy import (
 from display_modes import GROUND, framebuffer_errors, near, pixel, shot
 from wm_display_heads import parse_json_list
 
-NIRI_SCALE_RULE_SOURCE = "niri src/utils/scale.rs @ ef54ab5421d13ffed2b5fc1f0308998cac4808d0"
+NIRI_SCALE_RULE_SOURCE = "FerrionOS SK13 integer scale over niri src/utils/scale.rs @ ef54ab5421d13ffed2b5fc1f0308998cac4808d0"
 NIRI_MIN_SCALE = 1
 NIRI_MAX_SCALE = 4
-NIRI_SCALE_STEPS = 4
 NIRI_MIN_LOGICAL_AREA = 800 * 480
 NIRI_MOBILE_TARGET_DPI = 135.0
 NIRI_LARGE_TARGET_DPI = 110.0
 NIRI_LARGE_MIN_SIZE_INCHES = 20.0
-NIRI_FRACTIONAL_SCALE_DENOM = 120.0
+SCALE_ROUND_UP_FRACTION = 0.35
 
 STRUT_TOP_LOGICAL = 44
 SCALE_EPSILON = 1e-4
@@ -53,16 +52,54 @@ FRAME_RE = re.compile(
 CURSOR_RE = re.compile(r"FERRION_CURSOR\s+read_us=(\d+)\s+completed_us=(\d+)\s+x=(-?\d+)\s+y=(-?\d+)")
 
 STANDARD_PANEL_CASES = (
-    ("2560x1600", "aspect-16x10-2560x1600.edid", (2560, 1600), False),
-    ("3000x2000", "aspect-3x2-3000x2000.edid", (3000, 2000), False),
-    ("3440x1440", "aspect-21x9-3440x1440-144.edid", (3440, 1440), False),
-    ("5120x1440", "qemu-5120x1440.edid", (5120, 1440), False),
-    ("5120x2160", "aspect-21x9-5120x2160-vic126.edid", (5120, 2160), False),
-    ("2160x3840-native-portrait", "aspect-portrait-2160x3840.edid", (2160, 3840), False),
-    ("3840x2160", "refresh-4k-60-120-multi.edid", (3840, 2160), True),
+    ("qemu-default", None, (1280, 800), False, None, None),
+    ("2560x1600", "aspect-16x10-2560x1600.edid", (2560, 1600), False, None, None),
+    ("3000x2000", "aspect-3x2-3000x2000.edid", (3000, 2000), False, None, None),
+    ("3440x1440", "aspect-21x9-3440x1440-144.edid", (3440, 1440), False, None, None),
+    ("5120x1440", "qemu-5120x1440.edid", (5120, 1440), False, None, None),
+    ("5120x2160", "aspect-21x9-5120x2160-vic126.edid", (5120, 2160), False, None, None),
+    ("2160x3840-native-portrait", "aspect-portrait-2160x3840.edid", (2160, 3840), False, None, None),
+    ("3840x2160", "refresh-4k-60-120-multi.edid", (3840, 2160), True, None, None),
+    (
+        "3840x2160-explicit-scale",
+        "refresh-4k-60-120-multi.edid",
+        (3840, 2160),
+        False,
+        'output "Virtual-1" { scale 1.5; }\n',
+        1.5,
+    ),
 )
 
-EIGHT_K_CASE = ("7680x4320", "vic-only-8k-50-60-120.edid", (7680, 4320), False)
+EIGHT_K_CASE = ("7680x4320", "vic-only-8k-50-60-120.edid", (7680, 4320), False, None, None)
+
+
+def parse_edid_identity(edid_bytes):
+    assert len(edid_bytes) >= 128
+    raw = (edid_bytes[8] << 8) | edid_bytes[9]
+    letters = [(raw >> shift) & 0x1F for shift in (10, 5, 0)]
+    make = (
+        "".join(chr(v + 64) for v in letters)
+        if all(1 <= v <= 26 for v in letters)
+        else "Unknown"
+    )
+    model = None
+    serial = None
+    for idx in range(4):
+        desc = edid_bytes[54 + idx * 18 : 72 + idx * 18]
+        if desc[0] == 0 and desc[1] == 0 and desc[2] == 0:
+            if desc[3] in (0xFC, 0xFF):
+                raw_text = desc[5:18].split(b"\x0a", 1)[0]
+                text = "".join(chr(b) for b in raw_text if 0x20 <= b <= 0x7E).strip()
+                if text:
+                    if desc[3] == 0xFC and model is None:
+                        model = text
+                    elif desc[3] == 0xFF and serial is None:
+                        serial = text
+    if serial is None:
+        ser32 = int.from_bytes(edid_bytes[12:16], "little")
+        if ser32 != 0:
+            serial = str(ser32)
+    return make, (model or "Unknown"), serial
 
 
 def parse_edid_physical_mm(edid_bytes):
@@ -81,10 +118,6 @@ def parse_edid_physical_mm(edid_bytes):
     return 0, 0
 
 
-def closest_representable_scale(scale):
-    return round(scale * NIRI_FRACTIONAL_SCALE_DENOM) / NIRI_FRACTIONAL_SCALE_DENOM
-
-
 def guess_monitor_scale(mm_w, mm_h, px_w, px_h):
     if mm_w <= 0 or mm_h <= 0:
         return 1.0
@@ -92,17 +125,14 @@ def guess_monitor_scale(mm_w, mm_h, px_w, px_h):
     target_dpi = NIRI_MOBILE_TARGET_DPI if diag_inches < NIRI_LARGE_MIN_SIZE_INCHES else NIRI_LARGE_TARGET_DPI
     physical_dpi = math.hypot(px_w, px_h) / diag_inches
     perfect_scale = physical_dpi / target_dpi
-    best = None
-    for step in range(NIRI_MIN_SCALE * NIRI_SCALE_STEPS, NIRI_MAX_SCALE * NIRI_SCALE_STEPS + 1):
-        cand = step / float(NIRI_SCALE_STEPS)
+    desired = int(math.floor(perfect_scale + (1.0 - SCALE_ROUND_UP_FRACTION)))
+    desired = max(NIRI_MIN_SCALE, min(NIRI_MAX_SCALE, desired))
+    for cand in range(desired, NIRI_MIN_SCALE - 1, -1):
         logical_w = round(px_w / cand)
         logical_h = round(px_h / cand)
         if logical_w * logical_h >= NIRI_MIN_LOGICAL_AREA:
-            diff = abs(cand - perfect_scale)
-            if best is None or diff < best[0]:
-                best = (diff, cand)
-    raw = best[1] if best is not None else 1.0
-    return closest_representable_scale(min(10.0, max(0.1, raw)))
+            return float(cand)
+    return 1.0
 
 
 def expected_logical_geometry(px_w, px_h, scale, transform):
@@ -278,20 +308,43 @@ def stage_edids(vm, run_status, root, fixture_names):
         write_binary_rle(vm, run_status, f"/var/lib/edid-stage/{name}", data)
 
 
-def check_one_head(vm, run_status, args, out_dir, root, label, edid_name, expected_size, do_transform_90, qmp_send):
+def check_one_head(
+    vm,
+    run_status,
+    args,
+    out_dir,
+    root,
+    label,
+    edid_name,
+    expected_size,
+    do_transform_90,
+    qmp_send,
+    scale_override=None,
+):
     case_out = Path(out_dir) / label
     case_out.mkdir(parents=True, exist_ok=True)
-    edid_bytes = (root / "scripts" / "edid-corpus" / edid_name).read_bytes()
-    edid_mm_w, edid_mm_h = parse_edid_physical_mm(edid_bytes)
     px_w, px_h = expected_size
-    exp_scale = guess_monitor_scale(edid_mm_w, edid_mm_h, px_w, px_h)
+    if edid_name is not None:
+        edid_bytes = (root / "scripts" / "edid-corpus" / edid_name).read_bytes()
+        edid_mm_w, edid_mm_h = parse_edid_physical_mm(edid_bytes)
+        exp_make, exp_model, exp_serial = parse_edid_identity(edid_bytes)
+        exp_scale = (
+            scale_override
+            if scale_override is not None
+            else guess_monitor_scale(edid_mm_w, edid_mm_h, px_w, px_h)
+        )
+    else:
+        edid_mm_w, edid_mm_h = None, None
+        exp_make, exp_model, exp_serial = "RHT", "QEMU Monitor", None
+        exp_scale = scale_override if scale_override is not None else 1.0
     exp_lw, exp_lh = expected_logical_geometry(px_w, px_h, exp_scale, "Normal")
 
     problems = []
     record = {
         "label": label,
         "edid": edid_name,
-        "edid_mm": [edid_mm_w, edid_mm_h],
+        "edid_mm": [edid_mm_w, edid_mm_h] if edid_mm_w is not None else None,
+        "expected_identity": {"make": exp_make, "model": exp_model, "serial": exp_serial},
         "expected_physical": [px_w, px_h],
         "expected_scale": exp_scale,
         "expected_logical": [exp_lw, exp_lh],
@@ -303,6 +356,11 @@ def check_one_head(vm, run_status, args, out_dir, root, label, edid_name, expect
     cur = current_mode_tuple(v1)
     logical = v1.get("logical") or {}
     record["wm_alive"] = alive
+    record["identity_ipc"] = {
+        "make": v1.get("make"),
+        "model": v1.get("model"),
+        "serial": v1.get("serial"),
+    }
     record["physical_size_ipc"] = v1.get("physical_size")
     record["current_mode"] = list(cur) if cur else None
     record["logical"] = logical
@@ -311,8 +369,13 @@ def check_one_head(vm, run_status, args, out_dir, root, label, edid_name, expect
         problems.append(f"{label}: ferrion-wm not alive")
     if cur is None or (cur[0], cur[1]) != expected_size:
         problems.append(f"{label}: expected mode {px_w}x{px_h}, got {cur}")
-    if v1.get("physical_size") != [edid_mm_w, edid_mm_h]:
+    if edid_mm_w is not None and v1.get("physical_size") != [edid_mm_w, edid_mm_h]:
         problems.append(f"{label}: physical_size {v1.get('physical_size')} != {[edid_mm_w, edid_mm_h]}")
+    if (v1.get("make"), v1.get("model"), v1.get("serial")) != (exp_make, exp_model, exp_serial):
+        problems.append(
+            f"{label}: identity {(v1.get('make'), v1.get('model'), v1.get('serial'))} "
+            f"!= {(exp_make, exp_model, exp_serial)}"
+        )
     got_scale = logical.get("scale")
     if got_scale is None or abs(float(got_scale) - exp_scale) > SCALE_EPSILON:
         problems.append(f"{label}: scale {got_scale} != expected {exp_scale}")
@@ -504,17 +567,30 @@ def run_wm_display_modes(
                 qmp_sock, _stream, qmp_send, _ = open_qmp(qmp_path, args.timeout)
                 if not root_shell(vm, args.timeout):
                     return False, "standard VM: no root serial login"
-                stage_edids(vm, run_status, root, [c[1] for c in std_cases])
-                for label, edid_name, expected_size, do_t90 in std_cases:
-                    run_status(
-                        vm,
-                        f"cp /var/lib/edid-stage/{edid_name} /usr/lib/firmware/edid/Virtual-1.edid",
-                        60,
-                    )
-                    write_outputs_kdl(vm, run_status, 'output "Virtual-1" {}\n')
+                stage_edids(vm, run_status, root, [c[1] for c in std_cases if c[1] is not None])
+                for label, edid_name, expected_size, do_t90, kdl_text, scale_override in std_cases:
+                    if edid_name is not None:
+                        run_status(
+                            vm,
+                            f"cp /var/lib/edid-stage/{edid_name} /usr/lib/firmware/edid/Virtual-1.edid",
+                            60,
+                        )
+                    else:
+                        run_status(vm, "rm -f /usr/lib/firmware/edid/Virtual-1.edid", 60)
+                    write_outputs_kdl(vm, run_status, kdl_text)
                     reboot_to_root(vm, login_fn, args.timeout)
                     rec, probs = check_one_head(
-                        vm, run_status, args, std_out, root, label, edid_name, expected_size, do_t90, qmp_send
+                        vm,
+                        run_status,
+                        args,
+                        std_out,
+                        root,
+                        label,
+                        edid_name,
+                        expected_size,
+                        do_t90,
+                        qmp_send,
+                        scale_override=scale_override,
                     )
                     report["cases"][label] = rec
                     all_problems.extend(probs)
@@ -533,7 +609,7 @@ def run_wm_display_modes(
                 vm.close()
 
     if run_8k:
-        label, edid_name, expected_size, do_t90 = EIGHT_K_CASE
+        label, edid_name, expected_size, do_t90, kdl_text, scale_override = EIGHT_K_CASE
         k8_out = out / "8k"
         k8_out.mkdir(parents=True, exist_ok=True)
         hostmem_opt = f",max_hostmem={eight_k_max_hostmem}" if eight_k_max_hostmem else ""
@@ -559,10 +635,20 @@ def run_wm_display_modes(
                     f"cp /var/lib/edid-stage/{edid_name} /usr/lib/firmware/edid/Virtual-1.edid",
                     60,
                 )
-                write_outputs_kdl(vm, run_status, 'output "Virtual-1" {}\n')
+                write_outputs_kdl(vm, run_status, kdl_text)
                 reboot_to_root(vm, login_fn, args.timeout)
                 rec, probs = check_one_head(
-                    vm, run_status, args, k8_out, root, label, edid_name, expected_size, do_t90, qmp_send
+                    vm,
+                    run_status,
+                    args,
+                    k8_out,
+                    root,
+                    label,
+                    edid_name,
+                    expected_size,
+                    do_t90,
+                    qmp_send,
+                    scale_override=scale_override,
                 )
                 rec["max_hostmem"] = eight_k_max_hostmem or "default(256M)"
                 rec["qemu_mem"] = eight_k_qemu_mem or "default(2048)"

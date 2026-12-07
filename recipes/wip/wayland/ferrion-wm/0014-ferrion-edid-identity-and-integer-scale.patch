@@ -1,0 +1,293 @@
+From: CallMeOuta <105896574+CallMeOuta@users.noreply.github.com>
+Subject: [PATCH] ferrion: Wire EDID identity and integer default auto-scale (SK13)
+
+Propagate EDID make, model and serial from ferrion-wm-backend into
+Smithay PhysicalProperties, niri OutputName and IPC outputs on startup,
+mode change and hotplug (rebuilding the output when its identity or
+physical mm changes) so config.kdl can pin QEMU's virtual monitor by
+EDID identity instead of connector name.
+
+Change guess_monitor_scale in src/utils/scale.rs to round niri's
+perfect-scale value to an integer (rounding up at >= 0.35, bounded by
+MIN_SCALE..=MAX_SCALE and MIN_LOGICAL_AREA, returning 1 for 0x0 mm).
+FerrionOS departs from niri's fractional default for sharper text and
+cheaper composition; fractional scales remain available by explicit
+choice in outputs.kdl.
+---
+--- a/src/backend/ferrion.rs
++++ b/src/backend/ferrion.rs
+@@ -484,6 +484,8 @@
+     id: u32,
+     crtc: u32,
+     ipc_id: OutputId,
++    name: OutputName,
++    mm_size: (u32, u32),
+     output: Output,
+     mode: DisplayMode,
+     texture: GlesTexture,
+@@ -571,15 +573,38 @@
+     }
+ }
+ 
+-fn output_name_for_connector(connector: &str) -> OutputName {
++fn output_name_from_identity(
++    connector: &str,
++    make: Option<&str>,
++    model: Option<&str>,
++    serial: Option<&str>,
++) -> OutputName {
+     OutputName {
+         connector: connector.to_owned(),
+-        make: Some("FerrionOS".into()),
+-        model: Some("CPU display".into()),
+-        serial: None,
++        make: make.map(str::to_owned),
++        model: model.map(str::to_owned),
++        serial: serial.map(str::to_owned),
+     }
+ }
+ 
++fn output_name_for_info(info: &OutputInfo) -> OutputName {
++    output_name_from_identity(
++        &info.name,
++        info.make.as_deref(),
++        info.model.as_deref(),
++        info.serial.as_deref(),
++    )
++}
++
++fn output_name_for_disabled_info(info: &DisabledOutputInfo) -> OutputName {
++    output_name_from_identity(
++        &info.name,
++        info.make.as_deref(),
++        info.model.as_deref(),
++        info.serial.as_deref(),
++    )
++}
++
+ fn mode_request_from_config(cfg: &niri_config::Output) -> Option<ModeRequest> {
+     let mode = cfg.mode?.mode;
+     let refresh_mhz = mode.refresh.and_then(|hz| {
+@@ -632,12 +657,11 @@
+     map
+ }
+ 
+-fn config_for_connector<'a>(
++fn config_for_output<'a>(
+     config: &'a Config,
+-    connector: &str,
++    output_name: &OutputName,
+ ) -> Option<&'a niri_config::Output> {
+-    let output_name = output_name_for_connector(connector);
+-    config.outputs.find(&output_name)
++    config.outputs.find(output_name)
+ }
+ 
+ fn log_fallback_if_needed(
+@@ -679,19 +703,22 @@
+         info.mm_width.min(i32::MAX as u32) as i32,
+         info.mm_height.min(i32::MAX as u32) as i32,
+     );
++    let output_name = output_name_for_info(info);
++    let make_str = info.make.clone().unwrap_or_else(|| "Unknown".into());
++    let model_str = info.model.clone().unwrap_or_else(|| "Unknown".into());
+     let output = Output::new(
+         info.name.clone(),
+         PhysicalProperties {
+             size: physical_mm.into(),
+             subpixel: Subpixel::Unknown,
+-            make: "FerrionOS".into(),
+-            model: "CPU display".into(),
+-            serial_number: String::new(),
++            make: make_str.clone(),
++            model: model_str.clone(),
++            serial_number: info.serial.clone().unwrap_or_default(),
+         },
+     );
+     output
+         .user_data()
+-        .insert_if_missing(|| output_name_for_connector(&info.name));
++        .insert_if_missing(|| output_name.clone());
+     let output_mode = mode.output_mode();
+     output.change_current_state(
+         Some(output_mode),
+@@ -714,9 +741,9 @@
+         ipc_id,
+         niri_ipc::Output {
+             name: info.name.clone(),
+-            make: "FerrionOS".into(),
+-            model: "CPU display".into(),
+-            serial: None,
++            make: make_str,
++            model: model_str,
++            serial: info.serial.clone(),
+             physical_size,
+             modes: ipc_modes,
+             current_mode: Some(info.current_mode),
+@@ -731,6 +758,8 @@
+         id: info.id,
+         crtc: info.crtc,
+         ipc_id,
++        name: output_name,
++        mm_size: (info.mm_width, info.mm_height),
+         output,
+         mode,
+         texture,
+@@ -754,13 +783,14 @@
+     let ipc_modes = modes_to_ipc(&info.modes)?;
+     let physical_size =
+         (info.mm_width > 0 && info.mm_height > 0).then_some((info.mm_width, info.mm_height));
++    let output_name = output_name_for_disabled_info(info);
+     ipc_outputs.lock().unwrap().insert(
+         ipc_id,
+         niri_ipc::Output {
+             name: info.name.clone(),
+-            make: "FerrionOS".into(),
+-            model: "CPU display".into(),
+-            serial: None,
++            make: info.make.clone().unwrap_or_else(|| "Unknown".into()),
++            model: info.model.clone().unwrap_or_else(|| "Unknown".into()),
++            serial: info.serial.clone(),
+             physical_size,
+             modes: ipc_modes,
+             current_mode: None,
+@@ -774,7 +804,7 @@
+     Ok(DisabledHeadState {
+         id: info.id,
+         ipc_id,
+-        name: output_name_for_connector(&info.name),
++        name: output_name,
+     })
+ }
+ 
+@@ -824,7 +854,8 @@
+         {
+             let cfg = config.borrow();
+             for info in &output_infos {
+-                let req = config_for_connector(&cfg, &info.name).and_then(mode_request_from_config);
++                let output_name = output_name_for_info(info);
++                let req = config_for_output(&cfg, &output_name).and_then(mode_request_from_config);
+                 if let Some(res) = mode_policy::resolve_mode(&info.modes, req) {
+                     log_fallback_if_needed(
+                         &mut warned_fallbacks,
+@@ -1278,9 +1309,13 @@
+         head.cursor = CursorPlane::Unknown;
+         head.scheduler = next_mode.build_scheduler();
+         head.mode = next_mode;
++        head.name = output_name_for_info(&info);
+         {
+             let mut ipc_outputs = self.ipc_outputs.lock().unwrap();
+             if let Some(entry) = ipc_outputs.get_mut(&head.ipc_id) {
++                entry.make = info.make.clone().unwrap_or_else(|| "Unknown".into());
++                entry.model = info.model.clone().unwrap_or_else(|| "Unknown".into());
++                entry.serial = info.serial.clone();
+                 entry.modes = ipc_modes;
+                 entry.current_mode = Some(info.current_mode);
+                 entry.is_custom_mode = false;
+@@ -1308,7 +1343,7 @@
+                 .iter()
+                 .map(|head| {
+                     let name = head.output.name();
+-                    let entry = config_for_connector(&cfg, &name);
++                    let entry = config_for_output(&cfg, &head.name);
+                     let want_off = entry.is_some_and(|c| c.off);
+                     let want_mode = entry.and_then(mode_request_from_config);
+                     (head.id, name, want_off, want_mode)
+@@ -1319,7 +1354,7 @@
+                 .iter()
+                 .map(|head| {
+                     let name = head.name.connector.clone();
+-                    let entry = config_for_connector(&cfg, &name);
++                    let entry = config_for_output(&cfg, &head.name);
+                     let want_on = !entry.is_some_and(|c| c.off);
+                     let want_mode = entry.and_then(mode_request_from_config);
+                     (head.id, name, want_on, want_mode)
+@@ -1369,7 +1404,7 @@
+                 self.disabled_heads.push(DisabledHeadState {
+                     id: head.id,
+                     ipc_id: head.ipc_id,
+-                    name: output_name_for_connector(&name),
++                    name: head.name,
+                 });
+                 changed = true;
+             }
+@@ -1569,7 +1604,7 @@
+                         DisabledHeadState {
+                             id: head.id,
+                             ipc_id: head.ipc_id,
+-                            name: output_name_for_connector(&head.output.name()),
++                            name: head.name,
+                         },
+                     );
+                 } else {
+@@ -1591,9 +1626,10 @@
+ 
+         let mut next_heads = Vec::with_capacity(new_infos.len());
+         for info in &new_infos {
++            let output_name = output_name_for_info(info);
+             let req = {
+                 let cfg = self.config.borrow();
+-                config_for_connector(&cfg, &info.name).and_then(mode_request_from_config)
++                config_for_output(&cfg, &output_name).and_then(mode_request_from_config)
+             };
+             if let Some(res) = mode_policy::resolve_mode(&info.modes, req) {
+                 log_fallback_if_needed(
+@@ -1605,6 +1641,22 @@
+                 );
+             }
+             if let Some(mut head) = old_by_id.remove(&info.id) {
++                let identity_changed = head.name.connector != info.name
++                    || head.name.make != info.make
++                    || head.name.model != info.model
++                    || head.name.serial != info.serial
++                    || head.mm_size != (info.mm_width, info.mm_height);
++                if identity_changed {
++                    if let Pacing::Armed(token) = mem::replace(&mut head.pacing, Pacing::Idle) {
++                        niri.event_loop.remove(token);
++                    }
++                    niri.remove_output(&head.output);
++                    let rebuilt =
++                        build_head(&mut self.renderer, &self.ipc_outputs, info, Some(head.ipc_id))?;
++                    niri.add_output(rebuilt.output.clone(), rebuilt.mode.refresh_interval, false);
++                    next_heads.push(rebuilt);
++                    continue;
++                }
+                 let next_mode = DisplayMode::from_output_info(info);
+                 head.crtc = info.crtc;
+                 let ipc_modes = modes_to_ipc(&info.modes)?;
+--- a/src/utils/scale.rs
++++ b/src/utils/scale.rs
+@@ -1,3 +1,4 @@
++// Modified for FerrionOS on 2026-12-06: default auto-scale uses integer scales (SK13).
+ //! Default monitor scale calculation.
+ //!
+ //! This module follows logic and tests from Mutter:
+@@ -9,6 +10,7 @@
+ const MAX_SCALE: i32 = 4;
+ const STEPS: i32 = 4;
+ const MIN_LOGICAL_AREA: i32 = 800 * 480;
++const SCALE_ROUND_UP_FRACTION: f64 = 0.35;
+ 
+ const MOBILE_TARGET_DPI: f64 = 135.;
+ const LARGE_TARGET_DPI: f64 = 110.;
+@@ -32,10 +34,16 @@
+         f64::from(resolution.w * resolution.w + resolution.h * resolution.h).sqrt() / diag_inches;
+     let perfect_scale = physical_dpi / target_dpi;
+ 
+-    supported_scales(resolution)
+-        .map(|scale| (scale, (scale - perfect_scale).abs()))
+-        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+-        .map_or(1., |(scale, _)| scale)
++    let desired = (perfect_scale + (1. - SCALE_ROUND_UP_FRACTION))
++        .floor()
++        .clamp(f64::from(MIN_SCALE), f64::from(MAX_SCALE)) as i32;
++    for scale in (MIN_SCALE..=desired).rev() {
++        let scale = f64::from(scale);
++        if is_valid_for_resolution(resolution, scale) {
++            return scale;
++        }
++    }
++    1.
+ }
+ 
+ pub fn supported_scales(resolution: Size<i32, Physical>) -> impl Iterator<Item = f64> {
