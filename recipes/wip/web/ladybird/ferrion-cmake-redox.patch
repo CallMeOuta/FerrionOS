@@ -1,0 +1,325 @@
+diff --git a/Libraries/CMakeLists.txt b/Libraries/CMakeLists.txt
+index 40d060d2..66cc3267 100644
+--- a/Libraries/CMakeLists.txt
++++ b/Libraries/CMakeLists.txt
+@@ -23,7 +23,7 @@ add_subdirectory(LibThreading)
+ add_subdirectory(LibURL)
+ add_subdirectory(LibUnicode)
+ add_subdirectory(LibWasm)
+-if (NOT WIN32)
++if (NOT WIN32 AND LADYBIRD_ENABLE_WEBRTC)
+     add_subdirectory(LibWebRTC)
+ endif()
+ add_subdirectory(LibWebRTCClient)
+@@ -47,7 +47,9 @@ if (ENABLE_GUI_TARGETS)
+     add_subdirectory(LibWeb)
+     add_subdirectory(LibWakeLock)
+     add_subdirectory(LibWebView)
+-    add_subdirectory(LibGamepad)
++    if (LADYBIRD_ENABLE_GAMEPAD)
++        add_subdirectory(LibGamepad)
++    endif()
+ endif()
+ 
+ # FIXME: Increase support for building targets on Windows
+diff --git a/Meta/CMake/check_for_dependencies.cmake b/Meta/CMake/check_for_dependencies.cmake
+index 727703ca..30a4ae7b 100644
+--- a/Meta/CMake/check_for_dependencies.cmake
++++ b/Meta/CMake/check_for_dependencies.cmake
+@@ -25,7 +25,11 @@ find_package(WebP REQUIRED)
+ find_path(WUFFS_INCLUDE_DIR NAMES wuffs/wuffs-v0.3.c REQUIRED)
+ 
+ # TODO: Figure out if we can do this the same way on all platforms
+-if (NOT ANDROID)
++if (LADYBIRD_USE_SYSTEM_FFMPEG)
++    pkg_check_modules(AVCODEC REQUIRED IMPORTED_TARGET libavcodec)
++    pkg_check_modules(AVUTIL REQUIRED IMPORTED_TARGET libavutil)
++    pkg_check_modules(LIBSWRESAMPLE REQUIRED IMPORTED_TARGET libswresample)
++elseif (NOT ANDROID)
+     pkg_check_modules(AVCODEC REQUIRED IMPORTED_TARGET libavcodec-ladybird)
+     pkg_check_modules(AVUTIL REQUIRED IMPORTED_TARGET libavutil-ladybird)
+     pkg_check_modules(LIBSWRESAMPLE REQUIRED IMPORTED_TARGET libswresample-ladybird)
+@@ -121,7 +125,9 @@ endif()
+ find_package(CURL REQUIRED)
+ find_package(ICU 78.3 EXACT REQUIRED COMPONENTS data i18n uc)
+ find_package(OpenSSL REQUIRED)
+-find_package(SDL3 CONFIG REQUIRED)
++if (LADYBIRD_ENABLE_GAMEPAD)
++    find_package(SDL3 CONFIG REQUIRED)
++endif()
+ find_package(simdjson CONFIG REQUIRED)
+ find_package(SQLite3 REQUIRED)
+ find_package(Threads REQUIRED)
+@@ -129,6 +135,7 @@ find_package(ZLIB REQUIRED)
+ 
+ pkg_check_modules(LIBPSL REQUIRED IMPORTED_TARGET libpsl)
+ 
++if (LADYBIRD_ENABLE_ANGLE)
+ find_package(unofficial-angle CONFIG)
+ if(unofficial-angle_FOUND)
+     set(ANGLE_TARGETS unofficial::angle::libEGL unofficial::angle::libGLESv2)
+@@ -136,6 +143,10 @@ else()
+     pkg_check_modules(angle REQUIRED IMPORTED_TARGET angle)
+     set(ANGLE_TARGETS PkgConfig::angle)
+ endif()
++else()
++    set(ANGLE_TARGETS "")
++    add_cxx_compile_definitions(LADYBIRD_DISABLE_ANGLE=1)
++endif()
+ 
+ if (WIN32)
+     find_package(pthread REQUIRED)
+@@ -198,7 +209,7 @@ endif()
+ 
+ if (ENABLE_GUI_TARGETS AND LADYBIRD_ENABLE_UI AND NOT ANDROID)
+     set(LADYBIRD_QT_COMPONENTS Core Gui Widgets)
+-    if (NOT APPLE)
++    if (NOT APPLE AND LADYBIRD_REQUIRE_QT_POSITIONING)
+         list(APPEND LADYBIRD_QT_COMPONENTS Positioning)
+     endif()
+ 
+diff --git a/Meta/CMake/cmake_options.cmake b/Meta/CMake/cmake_options.cmake
+index e560c2f9..7bc1c32b 100644
+--- a/Meta/CMake/cmake_options.cmake
++++ b/Meta/CMake/cmake_options.cmake
+@@ -35,6 +35,17 @@ endif()
+ 
+ option(ENABLE_GUI_TARGETS "Enable building GUI targets" ON)
+ option(LADYBIRD_ENABLE_UI "Build the browser UI frontend" ON)
++option(LADYBIRD_ENABLE_WEBRTC "Build LibWebRTC and the WebRTCClient helper" ON)
++option(LADYBIRD_ENABLE_GAMEPAD "Build LibGamepad using SDL3" ON)
++option(LADYBIRD_ENABLE_ANGLE "Link ANGLE and enable WebGL" ON)
++option(LADYBIRD_USE_SYSTEM_FFMPEG "Use un-suffixed system FFmpeg pkg-config packages" OFF)
++option(LADYBIRD_REQUIRE_QT_POSITIONING "Require Qt6 Positioning in the Qt UI" ON)
++if (LINUX OR APPLE)
++    set(hub_in_own_process_default ON)
++else()
++    set(hub_in_own_process_default OFF)
++endif()
++option(LADYBIRD_HUB_IN_OWN_PROCESS "Run Hub in its own helper process" ${hub_in_own_process_default})
+ option(LADYBIRD_BUILD_QT "Build and bundle Qt with vcpkg on Linux" OFF)
+ option(ENABLE_INSTALL_HEADERS "Enable installing headers" ON)
+ option(ENABLE_INSTALL_FREEDESKTOP_FILES "Enable installing .desktop and .service files" ${freedesktop_files_default})
+diff --git a/Meta/CMake/ladybird_helper_processes.cmake b/Meta/CMake/ladybird_helper_processes.cmake
+index fa686bce..a1b1aa49 100644
+--- a/Meta/CMake/ladybird_helper_processes.cmake
++++ b/Meta/CMake/ladybird_helper_processes.cmake
+@@ -9,9 +9,12 @@ set(ladybird_helper_processes
+     SystemProbe
+     VideoDecoderServer
+     WebContent
+-    WebRTCClient
+ )
+ 
++if (LADYBIRD_ENABLE_WEBRTC)
++    list(APPEND ladybird_helper_processes WebRTCClient)
++endif()
++
+ # Kills the helpers when the Browser is gone, which the kernel cannot do on macOS.
+ if (APPLE)
+     list(APPEND ladybird_helper_processes ProcessReaper)
+diff --git a/Meta/CMake/rust_crate.cmake b/Meta/CMake/rust_crate.cmake
+index 5584aa27..6e61a03d 100644
+--- a/Meta/CMake/rust_crate.cmake
++++ b/Meta/CMake/rust_crate.cmake
+@@ -395,7 +395,11 @@ function(_rust_crate_common_setup)
+         "CARGO_BUILD_RUSTC=${RUST_RUSTC}"
+     )
+ 
+-    list(APPEND cargo_env "CARGO_TARGET_${target_upper}_RUSTFLAGS=${RUSTC_TARGET_FLAGS}")
++    set(effective_rustflags "${RUSTC_TARGET_FLAGS}")
++    if (DEFINED ENV{CARGO_TARGET_${target_upper}_RUSTFLAGS})
++        string(APPEND effective_rustflags " $ENV{CARGO_TARGET_${target_upper}_RUSTFLAGS}")
++    endif()
++    list(APPEND cargo_env "CARGO_TARGET_${target_upper}_RUSTFLAGS=${effective_rustflags}")
+ 
+     # The optimized builds otherwise leave out every debug assertion, which then runs only in unit tests. A sanitizer
+     # build is one that is run to find bugs, so it checks them too.
+diff --git a/Services/CMakeLists.txt b/Services/CMakeLists.txt
+index 9152aaec..b364fff8 100644
+--- a/Services/CMakeLists.txt
++++ b/Services/CMakeLists.txt
+@@ -12,7 +12,9 @@ add_subdirectory(SystemProbe)
+ add_subdirectory(VideoDecoderServer)
+ add_subdirectory(WebContent)
+ add_subdirectory(WebDriver)
+-add_subdirectory(WebRTCClient)
++if (LADYBIRD_ENABLE_WEBRTC)
++    add_subdirectory(WebRTCClient)
++endif()
+ 
+ if (LINUX)
+     foreach (helper IN LISTS ladybird_helper_processes)
+diff --git a/Services/Compositor/OpenGLContext.cpp b/Services/Compositor/OpenGLContext.cpp
+index 2ef26827..6f5dff39 100644
+--- a/Services/Compositor/OpenGLContext.cpp
++++ b/Services/Compositor/OpenGLContext.cpp
+@@ -4,6 +4,96 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#ifdef LADYBIRD_DISABLE_ANGLE
++
++#include <Compositor/OpenGLContext.h>
++#include <Compositor/SkiaBackendContext.h>
++
++namespace Compositor {
++
++struct OpenGLContext::Impl {
++    AK_ALLOC_WITH_KMALLOC;
++};
++
++OpenGLContext::OpenGLContext(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, Impl impl, WebGLVersion webgl_version, DrawingBufferOptions drawing_buffer_options)
++    : m_skia_backend_context(move(skia_backend_context))
++    , m_impl(make<Impl>(move(impl)))
++    , m_webgl_version(webgl_version)
++    , m_drawing_buffer_options(drawing_buffer_options)
++{
++}
++
++OpenGLContext::~OpenGLContext() = default;
++
++OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext>, WebGLVersion, DrawingBufferOptions)
++{
++    return nullptr;
++}
++
++void const* OpenGLContext::address_of_function(char const*)
++{
++    return nullptr;
++}
++
++void OpenGLContext::allocate_painting_surface_if_needed() { }
++void OpenGLContext::make_current() { }
++void OpenGLContext::flush_drawing_buffer() { }
++void OpenGLContext::present_drawing_buffer(bool) { }
++
++void OpenGLContext::set_size(Gfx::IntSize const& size)
++{
++    m_size = size;
++}
++
++RefPtr<Gfx::PaintingSurface> OpenGLContext::drawing_buffer_surface()
++{
++    return nullptr;
++}
++
++RefPtr<Gfx::PaintingSurface> OpenGLContext::presented_surface()
++{
++    return nullptr;
++}
++
++RefPtr<PresentableSurface> OpenGLContext::presented_presentable_surface()
++{
++    return nullptr;
++}
++
++u32 OpenGLContext::default_framebuffer() const
++{
++    return 0;
++}
++
++u32 OpenGLContext::default_renderbuffer() const
++{
++    return 0;
++}
++
++bool OpenGLContext::supports_pixel_buffer_objects() const
++{
++    return false;
++}
++
++bool OpenGLContext::supports_pack_subimage_parameters() const
++{
++    return false;
++}
++
++bool OpenGLContext::can_copy_images_into_textures()
++{
++    return false;
++}
++
++bool OpenGLContext::copy_image_into_bound_texture(SkImage const&, Gfx::IntSize, Gfx::IntSize, u32, i32, i32, i32, bool, bool)
++{
++    return false;
++}
++
++}
++
++#else
++
+ // Define GL_GLEXT_PROTOTYPES before OpenGLContext.h pulls in the GL headers without it.
+ #define GL_GLEXT_PROTOTYPES 1
+ #include <GLES2/gl2.h>
+@@ -982,3 +1072,5 @@ u32 OpenGLContext::default_framebuffer() const
+ }
+ 
+ }
++
++#endif
+diff --git a/Services/Compositor/OpenGLContext.h b/Services/Compositor/OpenGLContext.h
+index 6c4bc0cc..1e99247a 100644
+--- a/Services/Compositor/OpenGLContext.h
++++ b/Services/Compositor/OpenGLContext.h
+@@ -20,7 +20,7 @@
+ 
+ class SkImage;
+ 
+-#if defined(AK_OS_MACOS) || (defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)) || defined(AK_OS_WINDOWS) || defined(USE_VULKAN_DMABUF_IMAGES)
++#if !defined(LADYBIRD_DISABLE_ANGLE) && (defined(AK_OS_MACOS) || (defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)) || defined(AK_OS_WINDOWS) || defined(USE_VULKAN_DMABUF_IMAGES))
+ #    define ENABLE_WEBGL
+ #endif
+ 
+diff --git a/UI/CMakeLists.txt b/UI/CMakeLists.txt
+index 04349094..fbb3879f 100644
+--- a/UI/CMakeLists.txt
++++ b/UI/CMakeLists.txt
+@@ -174,9 +174,13 @@ else()
+     set(LADYBIRD_TARGET ladybird PRIVATE)
+ endif()
+ 
+-set(LADYBIRD_LIBS AK LibCore LibGfx LibIPC LibMain LibThreading LibWebView LibURL LibWakeLock LibGamepad hubipc)
++set(LADYBIRD_LIBS AK LibCore LibGfx LibIPC LibMain LibThreading LibWebView LibURL LibWakeLock hubipc)
++if (LADYBIRD_ENABLE_GAMEPAD)
++    list(APPEND LADYBIRD_LIBS LibGamepad)
++    target_compile_definitions(${LADYBIRD_TARGET} LADYBIRD_ENABLE_GAMEPAD=1)
++endif()
+ # NB: Where the Hub is a process of its own, the UI must not be able to reach into it.
+-if (LINUX OR APPLE)
++if (LADYBIRD_HUB_IN_OWN_PROCESS)
+     target_compile_definitions(${LADYBIRD_TARGET} LADYBIRD_HUB_IN_OWN_PROCESS)
+ else()
+     list(APPEND LADYBIRD_LIBS hubservice)
+diff --git a/UI/Qt/HubConnection.cpp b/UI/Qt/HubConnection.cpp
+index 4b14c8c9..9b88ca42 100644
+--- a/UI/Qt/HubConnection.cpp
++++ b/UI/Qt/HubConnection.cpp
+@@ -6,7 +6,9 @@
+ 
+ #include <AK/JsonValue.h>
+ #include <LibCore/Process.h>
+-#include <LibGamepad/SDLGamepadSource.h>
++#if defined(LADYBIRD_ENABLE_GAMEPAD)
++#    include <LibGamepad/SDLGamepadSource.h>
++#endif
+ #include <LibWebView/CrashReportOutbox.h>
+ #include <LibWebView/MicrophoneAuthorizer.h>
+ #include <UI/Qt/Application.h>
+@@ -667,6 +669,7 @@ void HubConnection::default_browser_make_default()
+ // NB: The gamepads are read here, as the Hub links no platform input library. The Hub decides which pages learn of them.
+ void HubConnection::gamepad_start(bool ignore_system_gamepads)
+ {
++#if defined(LADYBIRD_ENABLE_GAMEPAD)
+     if (m_gamepad_source)
+         return;
+     m_gamepad_source = make<Gamepad::SDLGamepadSource>(ignore_system_gamepads ? Gamepad::IgnoreSystemGamepads::Yes : Gamepad::IgnoreSystemGamepads::No);
+@@ -681,6 +684,9 @@ void HubConnection::gamepad_start(bool ignore_system_gamepads)
+             async_gamepad_states_changed(states);
+     };
+     m_gamepad_source->start();
++#else
++    (void)ignore_system_gamepads;
++#endif
+ }
+ 
+ void HubConnection::gamepad_set_polling(bool polling)
