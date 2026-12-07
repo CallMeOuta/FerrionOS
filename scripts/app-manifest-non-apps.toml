@@ -261,6 +261,9 @@ reason = "In-OS test probe for posix_spawn failure cleanup checks."
 [non_app.thread-exit-handles-probe]
 reason = "In-OS test probe for thread-exit and CONSUME handle cleanup checks."
 
+[non_app.dlopen-tls-probe]
+reason = "In-OS test probe for cross-thread dlopen dynamic ELF TLS checks."
+
 [non_app.tiocsctty-probe]
 reason = "In-OS test probe for forkpty and controlling-terminal checks."
 

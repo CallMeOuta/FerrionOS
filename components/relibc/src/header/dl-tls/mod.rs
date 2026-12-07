@@ -22,7 +22,7 @@ pub struct dl_tls_index {
 pub unsafe extern "C" fn __tls_get_addr(ti: *mut dl_tls_index) -> *mut c_void {
     let tcb = unsafe { Tcb::current().unwrap() };
     let ti = unsafe { &*ti };
-    let masters = tcb.masters().unwrap();
+    let masters = tcb.masters().expect("dl-tls: missing TLS masters table");
 
     #[cfg(feature = "trace_tls")]
     log::trace!(
@@ -39,17 +39,20 @@ pub unsafe extern "C" fn __tls_get_addr(ti: *mut dl_tls_index) -> *mut c_void {
         tcb.setup_dtv(masters.len());
     }
 
-    let dtv_index = ti.ti_module - 1;
+    assert!(
+        ti.ti_module > 0 && ti.ti_module <= masters.len(),
+        "dl-tls: __tls_get_addr requested out-of-bounds module {} (masters len {})",
+        ti.ti_module,
+        masters.len()
+    );
 
-    if dtv_index >= tcb.dtv_mut().len() {
-        // TODO: handle this?
-        log::warn!(
-            "dl-tls: __tls_get_addr requested out-of-bounds module {} (DTV len {})",
-            ti.ti_module,
-            tcb.dtv_mut().len()
-        );
-        return ptr::null_mut();
-    }
+    let dtv_index = ti.ti_module - 1;
+    assert!(
+        dtv_index < tcb.dtv_mut().len(),
+        "dl-tls: __tls_get_addr DTV index {} out of bounds (DTV len {})",
+        dtv_index,
+        tcb.dtv_mut().len()
+    );
 
     if tcb.dtv_mut()[dtv_index].is_null() {
         // Allocate TLS for module.
@@ -57,8 +60,14 @@ pub unsafe extern "C" fn __tls_get_addr(ti: *mut dl_tls_index) -> *mut c_void {
 
         let module_tls = unsafe {
             // FIXME(andypython): master.align
-            let layout = Layout::from_size_align_unchecked(master.segment_size, 16);
+            let alloc_size = master.segment_size.max(1);
+            let layout = Layout::from_size_align_unchecked(alloc_size, 16);
             let ptr = alloc(layout);
+            assert!(
+                !ptr.is_null(),
+                "dl-tls: allocation failed for module {} ({alloc_size} bytes)",
+                ti.ti_module
+            );
 
             ptr::copy_nonoverlapping(master.ptr, ptr, master.image_size);
             ptr::write_bytes(

@@ -11,7 +11,7 @@ use object::{
     read::elf::ProgramHeader,
 };
 
-use self::tcb::{Master, Tcb};
+use self::tcb::{Master, MastersTable, Tcb};
 use crate::{
     header::sys_auxv::{AT_NULL, AT_PHDR, AT_PHENT, AT_PHNUM},
     platform::{Pal, Sys},
@@ -34,6 +34,9 @@ static mut STATIC_TCB_MASTER: Master = Master {
     offset: 0,
     is_static: true,
 };
+
+static STATIC_MASTERS_TABLE: MastersTable =
+    unsafe { MastersTable::from_static(&raw mut STATIC_TCB_MASTER, 1, 0) };
 
 #[inline(never)]
 fn static_init(
@@ -138,11 +141,12 @@ fn static_init(
         unsafe {
             STATIC_TCB_MASTER.ptr = tls_addr as *const u8;
             STATIC_TCB_MASTER.image_size = p_filesz;
+            STATIC_TCB_MASTER.segment_size = p_memsz;
             STATIC_TCB_MASTER.offset = valign;
+            STATIC_MASTERS_TABLE.set_static_len(1);
 
             let tcb = Tcb::new(vsize).expect("failed to allocate TCB");
-            tcb.masters_ptr = ptr::addr_of_mut!(STATIC_TCB_MASTER);
-            tcb.masters_len = mem::size_of::<Master>();
+            tcb.masters_table = &raw const STATIC_MASTERS_TABLE;
             tcb.copy_masters().expect("failed to copy TLS master data");
             tcb.activate(
                 #[cfg(target_os = "redox")]

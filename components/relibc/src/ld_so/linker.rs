@@ -44,7 +44,7 @@ use super::{
     access::accessible,
     debug::{_dl_debug_state, _r_debug, RTLDState},
     dso::{DSO, ProgramHeader},
-    tcb::{Master, Tcb},
+    tcb::{MAX_TLS_MODULES, Master, MastersTable, Tcb},
 };
 
 #[derive(Debug, Copy, Clone)]
@@ -57,6 +57,7 @@ pub enum DlError {
     InvalidHandle,
     /// Out of memory.
     Oom,
+    TooManyTlsModules,
 }
 
 impl DlError {
@@ -76,6 +77,8 @@ impl DlError {
             }
 
             DlError::Oom => c"Out of memory.",
+
+            DlError::TooManyTlsModules => c"Too many TLS modules loaded.",
         }
     }
 }
@@ -727,7 +730,8 @@ impl Linker {
         let mut new_objects = Vec::new();
         let mut objects_data = Vec::new();
         let mut tcb_masters = Vec::new();
-        let loaded_dso = self.load_objects_recursive(
+        let prev_tls_module_id = self.next_tls_module_id;
+        let loaded_dso = match self.load_objects_recursive(
             path,
             runpath,
             base_addr,
@@ -737,7 +741,13 @@ impl Linker {
             &mut tcb_masters,
             None,
             scope,
-        )?;
+        ) {
+            Ok(dso) => dso,
+            Err(err) => {
+                self.next_tls_module_id = prev_tls_module_id;
+                return Err(err);
+            }
+        };
 
         unsafe {
             if !dlopened {
@@ -830,7 +840,22 @@ impl Linker {
                     }
                 }
 
-                tcb.append_masters(tcb_masters);
+                tcb.masters_table = match MastersTable::new_dynamic() {
+                    Ok(table) => table,
+                    Err(err) => {
+                        self.next_tls_module_id = prev_tls_module_id;
+                        return Err(err);
+                    }
+                };
+                assert!(!tcb.masters_table.is_null());
+                let published_len = match tcb.append_masters(&tcb_masters) {
+                    Ok(len) => len,
+                    Err(err) => {
+                        self.next_tls_module_id = prev_tls_module_id;
+                        return Err(err);
+                    }
+                };
+                assert_eq!(published_len, self.next_tls_module_id - 1);
                 // Copy the master data into the static TLS block.
                 tcb.copy_masters().map_err(|_| DlError::Malformed)?;
                 tcb.activate(
@@ -846,9 +871,17 @@ impl Linker {
                 }
             } else {
                 let tcb = Tcb::current().expect("failed to get current tcb");
+                assert!(!tcb.masters_table.is_null());
 
                 // TLS variables for dlopen'ed objects are lazily allocated in `__tls_get_addr`.
-                tcb.append_masters(tcb_masters);
+                let published_len = match tcb.append_masters(&tcb_masters) {
+                    Ok(len) => len,
+                    Err(err) => {
+                        self.next_tls_module_id = prev_tls_module_id;
+                        return Err(err);
+                    }
+                };
+                assert_eq!(published_len, self.next_tls_module_id - 1);
             }
         }
 
@@ -945,6 +978,9 @@ impl Linker {
                 );
             }
 
+            if self.next_tls_module_id > MAX_TLS_MODULES {
+                return Err(DlError::TooManyTlsModules);
+            }
             self.tls_size = master.offset;
             self.next_tls_module_id += 1;
             self.next_object_id += 1;
@@ -1005,6 +1041,9 @@ impl Linker {
         self.next_object_id += 1;
 
         if let Some(master) = tcb_master {
+            if self.next_tls_module_id > MAX_TLS_MODULES {
+                return Err(DlError::TooManyTlsModules);
+            }
             if !dlopened {
                 self.tls_size = master.offset; // => aligned ph.p_memsz
             }

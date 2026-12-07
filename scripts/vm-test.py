@@ -1654,6 +1654,19 @@ def test_thread_exit_handles(vm, args):
     return True, "CONSUME validation, proc status CONSUME exit, and joined/detached pthread handle cleanup all passed with iostat verification"
 
 
+def test_dlopen_tls_threads(vm, args):
+    """Checks that pre-existing and post-dlopen threads read and write independent dynamic ELF TLS storage across sequential dlopen() loads (use --config desktop)."""
+    passes = (
+        "preexisting-1",
+        "preexisting-10",
+        "preexisting-64",
+    )
+    ok, note = user_probe(vm, args, "dlopen-tls-probe", passes, timeout=120)
+    if not ok:
+        return False, note
+    return True, "pre-existing (1, 10, 64; DTV-init and DTV-resize), constructor, and post-dlopen dynamic ELF TLS passed across sequential dlopen()s"
+
+
 def test_exec_handles(vm, args):
     """Checks that an exec'd or spawned program from a single-threaded or multithreaded parent, or through ferrion-run and ferrion-scoped, holds only the runtime handles exec gives it and that exec ends sibling threads before the new program runs (use --config desktop)."""
     passes = (
@@ -13985,6 +13998,7 @@ TESTS["fdtable-race"] = test_fdtable_race
 TESTS["fork-filetable"] = test_fork_filetable
 TESTS["exec-handles"] = test_exec_handles
 TESTS["thread-exit-handles"] = test_thread_exit_handles
+TESTS["dlopen-tls-threads"] = test_dlopen_tls_threads
 TESTS["forcekill-wakeup"] = test_forcekill_wakeup
 TESTS["sigkill-exit"] = test_sigkill_exit
 TESTS["spawn-failure"] = test_spawn_failure

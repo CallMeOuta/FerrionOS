@@ -1,0 +1,21 @@
+[package]
+description = "Checks cross-thread dlopen dynamic ELF TLS access on pre-existing and new threads"
+
+[build]
+template = "custom"
+dependencies = ["relibc"]
+script = """
+DYNAMIC_INIT
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
+    "${COOKBOOK_RECIPE}/lib_pre.c" ${LDFLAGS} -o libdlopen-tls-pre.so
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
+    "${COOKBOOK_RECIPE}/lib_a.c" ${LDFLAGS} -o libdlopen-tls-a.so
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
+    "${COOKBOOK_RECIPE}/lib_b.c" ${LDFLAGS} -o libdlopen-tls-b.so
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie -pthread \
+    -Wl,-rpath,/usr/lib/dlopen-tls-probe \
+    "${COOKBOOK_RECIPE}/dlopen-tls-probe.c" -L. -ldlopen-tls-pre ${LDFLAGS} -pthread -o dlopen-tls-probe
+mkdir -p "${COOKBOOK_STAGE}/usr/bin" "${COOKBOOK_STAGE}/usr/lib/dlopen-tls-probe"
+cp dlopen-tls-probe "${COOKBOOK_STAGE}/usr/bin/"
+cp libdlopen-tls-pre.so libdlopen-tls-a.so libdlopen-tls-b.so "${COOKBOOK_STAGE}/usr/lib/dlopen-tls-probe/"
+"""

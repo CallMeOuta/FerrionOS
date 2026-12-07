@@ -1,10 +1,9 @@
-use alloc::vec::Vec;
 use core::{
     cell::UnsafeCell,
     mem,
     ops::{Deref, DerefMut},
     ptr, slice,
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use generic_rt::GenericTcb;
 
@@ -17,6 +16,96 @@ use crate::{
 };
 
 use super::linker::DlError;
+
+pub const MAX_TLS_MODULES: usize = 1024;
+
+#[repr(C)]
+pub struct MastersTable {
+    entries: *mut Master,
+    cap: usize,
+    len: AtomicUsize,
+}
+
+unsafe impl Sync for MastersTable {}
+
+impl MastersTable {
+    pub const unsafe fn from_static(entries: *mut Master, cap: usize, len: usize) -> Self {
+        Self {
+            entries,
+            cap,
+            len: AtomicUsize::new(len),
+        }
+    }
+
+    pub fn set_static_len(&self, len: usize) {
+        assert!(len <= self.cap);
+        self.len.store(len, Ordering::Release);
+    }
+
+    pub unsafe fn new_dynamic() -> Result<*const Self, DlError> {
+        let header_size = mem::size_of::<Self>().next_multiple_of(mem::align_of::<Master>());
+        let entries_size = MAX_TLS_MODULES
+            .checked_mul(mem::size_of::<Master>())
+            .ok_or(DlError::Oom)?;
+        let total_size = header_size
+            .checked_add(entries_size)
+            .ok_or(DlError::Oom)?
+            .next_multiple_of(Sys::getpagesize());
+
+        let base = unsafe {
+            Sys::mmap(
+                ptr::null_mut(),
+                total_size,
+                sys_mman::PROT_READ | sys_mman::PROT_WRITE,
+                sys_mman::MAP_ANONYMOUS | sys_mman::MAP_PRIVATE,
+                -1,
+                0,
+            )
+        }
+        .map_err(|_| DlError::Oom)?;
+
+        let table_ptr = base.cast::<Self>();
+        let entries_ptr = unsafe { base.cast::<u8>().add(header_size).cast::<Master>() };
+        unsafe {
+            table_ptr.write(Self {
+                entries: entries_ptr,
+                cap: MAX_TLS_MODULES,
+                len: AtomicUsize::new(0),
+            });
+        }
+        Ok(table_ptr.cast_const())
+    }
+
+    pub fn slice(&self) -> &[Master] {
+        let len = self.len.load(Ordering::Acquire);
+        assert!(len <= self.cap);
+        if len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(self.entries, len) }
+        }
+    }
+
+    pub unsafe fn append(&self, new_masters: &[Master]) -> Result<usize, DlError> {
+        let old_len = self.len.load(Ordering::Acquire);
+        assert!(old_len <= self.cap);
+        let new_len = old_len
+            .checked_add(new_masters.len())
+            .ok_or(DlError::TooManyTlsModules)?;
+        if new_len > self.cap {
+            return Err(DlError::TooManyTlsModules);
+        }
+        for (i, master) in new_masters.iter().enumerate() {
+            unsafe { self.entries.add(old_len + i).write(master.clone()) };
+        }
+        self.len.store(new_len, Ordering::Release);
+        assert!(new_len >= old_len && new_len <= self.cap);
+        if !new_masters.is_empty() {
+            assert!(new_len > old_len);
+        }
+        Ok(new_len)
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone)]
@@ -50,10 +139,7 @@ pub type OsSpecific = redox_rt::signal::RtSigarea;
 // FIXME: Only return &Tcb, and use interior mutability, since it contains the Pthread struct
 pub struct Tcb {
     pub generic: GenericTcb<OsSpecific>,
-    /// Pointer to a list of initial TLS data
-    pub masters_ptr: *mut Master,
-    /// Size of the masters list in bytes (multiple of `mem::size_of::<Master>()`)
-    pub masters_len: usize,
+    pub masters_table: *const MastersTable,
     /// Index of last copied Master
     pub num_copied_masters: usize,
     /// Pointer to dynamic linker
@@ -94,8 +180,7 @@ impl Tcb {
                     tcb_len: tcb_page.len(),
                     os_specific: OsSpecific::default(),
                 },
-                masters_ptr: ptr::null_mut(),
-                masters_len: 0,
+                masters_table: ptr::null(),
                 num_copied_masters: 0,
                 linker_ptr: ptr::null(),
                 pthread: Pthread {
@@ -136,16 +221,11 @@ impl Tcb {
     }
 
     /// The initial images for TLS
-    pub fn masters(&self) -> Option<&'static mut [Master]> {
-        if self.masters_ptr.is_null() || self.masters_len == 0 {
+    pub fn masters(&self) -> Option<&'static [Master]> {
+        if self.masters_table.is_null() {
             None
         } else {
-            Some(unsafe {
-                slice::from_raw_parts_mut(
-                    self.masters_ptr,
-                    self.masters_len / mem::size_of::<Master>(),
-                )
-            })
+            Some(unsafe { (&*self.masters_table).slice() })
         }
     }
 
@@ -193,21 +273,9 @@ impl Tcb {
     }
 
     /// The initial images for TLS
-    pub unsafe fn append_masters(&mut self, mut new_masters: Vec<Master>) {
-        if self.masters_ptr.is_null() {
-            self.masters_ptr = new_masters.as_mut_ptr();
-            self.masters_len = new_masters.len() * mem::size_of::<Master>();
-            mem::forget(new_masters);
-        } else {
-            // XXX: [`Vec::from_raw_parts`] cannot be used here as the masters were originally
-            // allocated by the ld.so allocator and that would violate that function's invariants.
-            let mut masters = self.masters().unwrap().to_vec();
-            masters.extend(new_masters);
-
-            self.masters_ptr = masters.as_mut_ptr();
-            self.masters_len = masters.len() * mem::size_of::<Master>();
-            mem::forget(masters);
-        }
+    pub unsafe fn append_masters(&self, new_masters: &[Master]) -> Result<usize, DlError> {
+        assert!(!self.masters_table.is_null());
+        unsafe { (&*self.masters_table).append(new_masters) }
     }
 
     /// Activate TLS
