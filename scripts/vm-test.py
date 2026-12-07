@@ -3360,6 +3360,34 @@ def test_scheme_short_read(vm, args):
     return True, f"{sum('pass ' in line for line in lines)} short-read cases left the caller's bytes untouched"
 
 
+def test_event_del_purge(vm, args):
+    """Logs in as root on the serial console (for scheme creation) and runs event-del-purge-probe: a failed epoll DEL still purges already-queued events and drops the registration (s1), while a failed epoll MOD preserves both the registration and queued events (s3), and `ls /` works afterwards (use --config event-readiness)."""
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, f"no serial login prompt within {args.timeout}s"
+    since = vm.mark()
+    vm.type("root\n")
+    if not vm.wait_serial(r"(?i)password: ", 20, since):
+        return False, f"no password prompt for root; see {vm.out}"
+    vm.type("password\n")
+    if not vm.wait_serial(r"root:.*# ", 20, since):
+        return False, f"no root shell; see {vm.out}"
+    results = {}
+    for tag, line in (("probe", "event-del-purge-probe"), ("after", "ls / >/dev/null")):
+        since = vm.mark()
+        vm.type(f"bash -c '{line}; echo edp-end-{tag}-$?'\n")
+        found = vm.wait_serial(rf"(?s)\n(.*)edp-end-{tag}-(\d+)", 60, since)
+        results[tag] = (int(found.group(2)) if found else None, found.group(1) if found else vm.text(since))
+    log = vm.out / "event-del-purge.txt"
+    log.write_text("".join(f"[{tag}] exit {status}\n{output}\n" for tag, (status, output) in results.items()))
+    summary = re.search(r"event-del-purge-probe: (PASS|FAIL) ([^\r\n]+)", results["probe"][1])
+    if results["probe"][0] != 0 or not summary or summary.group(1) != "PASS":
+        detail = summary.group(0).strip() if summary else "no PASS/FAIL line"
+        return False, f"probe exit {results['probe'][0]}: {detail}; see {log}"
+    if results["after"][0] != 0:
+        return False, f"the shell could not run `ls /` afterwards (exit {results['after'][0]}); see {log}"
+    return True, summary.group(0).strip()
+
+
 def test_event_poll(vm, args):
     """Logs in as `user` on the serial console and runs event-poll-probe: zero-timeout polls of 200 empty pipes, kept open, do not grow the kernel's event subscriber count in /scheme/sys/stat."""
     if not vm.wait_serial(r"login: ", args.timeout):
@@ -13260,6 +13288,7 @@ TESTS["epoll-shared-fd"] = test_epoll_shared_fd
 TESTS["event-readiness"] = test_event_readiness
 TESTS["event-readiness-flip"] = test_event_readiness_flip
 TESTS["event-trigger-churn"] = test_event_trigger_churn
+TESTS["event-del-purge"] = test_event_del_purge
 TESTS["desktop-regions"] = test_desktop_regions
 TESTS["shm-reuse"] = test_shm_reuse
 TESTS["shm-read-back"] = test_shm_read_back

@@ -4,3 +4,4 @@ include = ["../minimal.toml"]
 bash = "source"
 event-readiness-probe = "source"
 epoll-shared-fd-probe = "source"
+event-del-purge-probe = "source"

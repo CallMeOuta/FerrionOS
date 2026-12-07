@@ -1,0 +1,9 @@
+[package]
+description = "Checks that a failed epoll DEL purges queued events while a failed MOD preserves them"
+
+[build]
+template = "custom"
+script = """
+COOKBOOK_SOURCE="${COOKBOOK_RECIPE}/crate"
+cookbook_cargo
+"""
