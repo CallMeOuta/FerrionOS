@@ -15,6 +15,7 @@
 //! ioctl return, not at physical scanout. Presentation timing ends at dirty-fb
 //! return. Neither is a vblank timestamp or an input-device hardware timestamp.
 
+pub mod edid_identity;
 pub mod event_queue;
 pub mod flip_drain;
 mod input;
@@ -59,6 +60,9 @@ pub struct DmabufFbDesc {
     pub modifier: u64,
 }
 
+pub use edid_identity::{
+    parse_edid_identity, EdidIdentity, EDID_BASE_BLOCK_SIZE, MAX_EDID_BLOB_BYTES,
+};
 pub use mode_policy::{
     ModeRequest, ModeResolution, OutputMode, RequestedOutput, EQUAL_REFRESH_TOLERANCE_MHZ,
     MAX_MODES_PER_OUTPUT, MAX_PERIOD_NS, MAX_REDUCED_HBLANK, MIN_PERIOD_NS,
@@ -69,6 +73,9 @@ pub struct OutputInfo {
     pub id: u32,
     pub crtc: u32,
     pub name: String,
+    pub make: Option<String>,
+    pub model: Option<String>,
+    pub serial: Option<String>,
     pub width: u32,
     pub height: u32,
     pub refresh_mhz: u32,
@@ -98,6 +105,9 @@ impl OutputInfo {
 pub struct DisabledOutputInfo {
     pub id: u32,
     pub name: String,
+    pub make: Option<String>,
+    pub model: Option<String>,
+    pub serial: Option<String>,
     pub mm_width: u32,
     pub mm_height: u32,
     pub modes: Vec<OutputMode>,

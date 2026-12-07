@@ -18,6 +18,7 @@ use graphics_ipc::redox_uapi_exts::REDOX_DRM_CLIENT_CAP_HOTPLUG_EVENTS;
 use graphics_ipc::{DrmHandle, RedoxDrmEvent};
 use inputd::ControlHandle;
 
+use crate::edid_identity::{EdidIdentity, parse_edid_identity};
 use crate::event_queue::{EventQueue, MAX_ENTRIES_PER_WIRE, MAX_READ_WIRE_EVENTS};
 use crate::flip_drain::DrainOutcome;
 use crate::input::{InputState, OutputRect};
@@ -767,8 +768,12 @@ impl Backend {
             }
         };
         log_modeset(&head.info.name, &target_mode, "runtime");
+        let identity = read_connector_edid_identity(&self.display.drm, head.connector);
         head.presenter = new_presenter;
         head.mode = target_drm_mode;
+        head.info.make = identity.make;
+        head.info.model = identity.model;
+        head.info.serial = identity.serial;
         head.info.width = target_mode.width;
         head.info.height = target_mode.height;
         head.info.refresh_mhz = target_mode.refresh_mhz;
@@ -836,6 +841,9 @@ impl Backend {
                 info: DisabledOutputInfo {
                     id: head.info.id,
                     name: head.info.name,
+                    make: head.info.make,
+                    model: head.info.model,
+                    serial: head.info.serial,
                     mm_width: head.info.mm_width,
                     mm_height: head.info.mm_height,
                     modes: head.info.modes,
@@ -885,7 +893,12 @@ impl Backend {
         else {
             return Err(io::Error::other("no free CRTC for output"));
         };
-        let req = requested_for(&self.display.requested_outputs, &disabled.info.name);
+        let identity = read_connector_edid_identity(&self.display.drm, disabled.connector);
+        let req = requested_for(
+            &self.display.requested_outputs,
+            &disabled.info.name,
+            &identity,
+        );
         let res =
             resolve_mode(&disabled.info.modes, req.and_then(|r| r.mode)).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::Unsupported, "output has no supported modes")
@@ -931,6 +944,9 @@ impl Backend {
             id: disabled.info.id,
             crtc: u32::from(crtc),
             name: disabled.info.name,
+            make: identity.make,
+            model: identity.model,
+            serial: identity.serial,
             width: target_mode.width,
             height: target_mode.height,
             refresh_mhz: target_mode.refresh_mhz,
@@ -1057,10 +1073,12 @@ impl Drop for Backend {
 }
 
 const MAX_DISPLAY_OPEN_ATTEMPTS: usize = 4;
+const MAX_CONNECTOR_PROPERTIES: usize = 64;
 
 struct ConnectedCandidate {
     connector: connector::Handle,
     name: String,
+    identity: EdidIdentity,
     modes: Vec<OutputMode>,
     drm_modes: Vec<drm::control::Mode>,
     preferred_mode: usize,
@@ -1068,13 +1086,51 @@ struct ConnectedCandidate {
     possible_crtcs: Vec<crtc::Handle>,
 }
 
-fn requested_for(map: &HashMap<String, RequestedOutput>, name: &str) -> Option<RequestedOutput> {
-    if let Some(&req) = map.get(name) {
+fn read_connector_edid_identity(drm: &DrmHandle, connector: connector::Handle) -> EdidIdentity {
+    let Ok(props) = drm.get_properties(connector) else {
+        return EdidIdentity::default();
+    };
+    for (&property, &value) in props.iter().take(MAX_CONNECTOR_PROPERTIES) {
+        let Ok(info) = drm.get_property(property) else {
+            continue;
+        };
+        if info.name() == c"EDID" {
+            if let Some(blob_id) = info.value_type().convert_value(value).as_blob() {
+                if blob_id != 0 {
+                    if let Ok(blob) = drm.get_property_blob(blob_id) {
+                        return parse_edid_identity(&blob);
+                    }
+                }
+            }
+            break;
+        }
+    }
+    EdidIdentity::default()
+}
+
+fn requested_for_key(
+    map: &HashMap<String, RequestedOutput>,
+    target: &str,
+) -> Option<RequestedOutput> {
+    if let Some(&req) = map.get(target) {
         return Some(req);
     }
     map.iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .find(|(key, _)| key.eq_ignore_ascii_case(target))
         .map(|(_, &req)| req)
+}
+
+fn requested_for(
+    map: &HashMap<String, RequestedOutput>,
+    name: &str,
+    identity: &EdidIdentity,
+) -> Option<RequestedOutput> {
+    if let Some(req) = requested_for_key(map, name) {
+        return Some(req);
+    }
+    identity
+        .format_make_model_serial()
+        .and_then(|mms| requested_for_key(map, &mms))
 }
 
 fn log_modeset(name: &str, mode: &OutputMode, reason: &str) {
@@ -1167,9 +1223,11 @@ fn scan_connected(drm: &DrmHandle) -> io::Result<Vec<ConnectedCandidate>> {
         }
         let preferred_mode = modes.iter().position(|m| m.is_preferred).unwrap_or(0);
         let mm_size = info.size().unwrap_or((0, 0));
+        let identity = read_connector_edid_identity(drm, connector);
         candidates.push(ConnectedCandidate {
             connector,
             name,
+            identity,
             modes,
             drm_modes,
             preferred_mode,
@@ -1282,12 +1340,15 @@ impl Display {
             let mut cursors: Vec<Option<Cursor>> = Vec::with_capacity(candidates.len());
             let mut hotplug_seen = false;
             for candidate in candidates {
-                let req = requested_for(&requested_outputs, &candidate.name);
+                let req = requested_for(&requested_outputs, &candidate.name, &candidate.identity);
                 if req.is_some_and(|r| !r.enabled) {
                     disabled_heads.push(DisabledHead {
                         info: DisabledOutputInfo {
                             id: u32::from(candidate.connector),
                             name: candidate.name,
+                            make: candidate.identity.make,
+                            model: candidate.identity.model,
+                            serial: candidate.identity.serial,
                             mm_width: candidate.mm_size.0,
                             mm_height: candidate.mm_size.1,
                             modes: candidate.modes,
@@ -1343,6 +1404,9 @@ impl Display {
                     id: u32::from(candidate.connector),
                     crtc: u32::from(crtc),
                     name: candidate.name,
+                    make: candidate.identity.make,
+                    model: candidate.identity.model,
+                    serial: candidate.identity.serial,
                     width: target_mode.width,
                     height: target_mode.height,
                     refresh_mhz: target_mode.refresh_mhz,
@@ -1487,7 +1551,11 @@ impl Display {
         let mut new_cursors: Vec<Option<Cursor>> = Vec::with_capacity(candidates.len());
 
         for candidate in candidates {
-            let req = requested_for(&self.requested_outputs, &candidate.name);
+            let req = requested_for(
+                &self.requested_outputs,
+                &candidate.name,
+                &candidate.identity,
+            );
             if req.is_some_and(|r| !r.enabled) {
                 if let Some(mut existing) = old_heads.remove(&candidate.connector) {
                     let old_id = existing.info.id;
@@ -1508,6 +1576,9 @@ impl Display {
                     info: DisabledOutputInfo {
                         id: u32::from(candidate.connector),
                         name: candidate.name,
+                        make: candidate.identity.make,
+                        model: candidate.identity.model,
+                        serial: candidate.identity.serial,
                         mm_width: candidate.mm_size.0,
                         mm_height: candidate.mm_size.1,
                         modes: candidate.modes,
@@ -1528,6 +1599,9 @@ impl Display {
                 let old_id = existing.info.id;
                 if modes_equal(&existing.mode, &target_drm_mode) {
                     existing.info.name = candidate.name;
+                    existing.info.make = candidate.identity.make;
+                    existing.info.model = candidate.identity.model;
+                    existing.info.serial = candidate.identity.serial;
                     existing.info.mm_width = candidate.mm_size.0;
                     existing.info.mm_height = candidate.mm_size.1;
                     existing.info.modes = candidate.modes;
@@ -1563,6 +1637,9 @@ impl Display {
                     id: u32::from(candidate.connector),
                     crtc: u32::from(existing.crtc),
                     name: candidate.name,
+                    make: candidate.identity.make,
+                    model: candidate.identity.model,
+                    serial: candidate.identity.serial,
                     width: target_mode.width,
                     height: target_mode.height,
                     refresh_mhz: target_mode.refresh_mhz,
@@ -1628,6 +1705,9 @@ impl Display {
                 id: u32::from(candidate.connector),
                 crtc: u32::from(crtc),
                 name: candidate.name,
+                make: candidate.identity.make,
+                model: candidate.identity.model,
+                serial: candidate.identity.serial,
                 width: target_mode.width,
                 height: target_mode.height,
                 refresh_mhz: target_mode.refresh_mhz,
