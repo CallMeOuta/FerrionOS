@@ -3867,7 +3867,6 @@
   "recipes/libs/cairo/recipe.toml": 0,
   "recipes/libs/duktape/recipe.toml": 0,
   "recipes/libs/expat/recipe.toml": 0,
-  "recipes/libs/ffmpeg6/recipe.toml": 0,
   "recipes/libs/freetype2/recipe.toml": 0,
   "recipes/libs/fribidi/recipe.toml": 0,
   "recipes/libs/glib/recipe.toml": 0,

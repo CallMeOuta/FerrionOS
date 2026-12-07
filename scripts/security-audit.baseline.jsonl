@@ -257,7 +257,6 @@
 {"check": "sources", "subject": "recipes/libs/duktape", "status": "pass", "note": "tar source pinned by blake3", "fix": ""}
 {"check": "sources", "subject": "recipes/libs/expat", "status": "pass", "note": "tar source pinned by blake3", "fix": ""}
 {"check": "sources", "subject": "recipes/libs/ffmpeg", "status": "pass", "note": "tar source pinned by blake3", "fix": ""}
-{"check": "sources", "subject": "recipes/libs/ffmpeg6", "status": "pass", "note": "tar source pinned by blake3", "fix": ""}
 {"check": "sources", "subject": "recipes/libs/freetype2", "status": "pass", "note": "tar source pinned by blake3", "fix": ""}
 {"check": "sources", "subject": "recipes/libs/fribidi", "status": "pass", "note": "tar source pinned by blake3", "fix": ""}
 {"check": "sources", "subject": "recipes/libs/glib", "status": "pass", "note": "tar source pinned by blake3", "fix": ""}
