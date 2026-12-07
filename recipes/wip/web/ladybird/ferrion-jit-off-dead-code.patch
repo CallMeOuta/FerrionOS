@@ -1,0 +1,12 @@
+diff --git a/Libraries/LibJS/Rust/src/bytecode/executable.rs b/Libraries/LibJS/Rust/src/bytecode/executable.rs
+index 41efafa0..b2a55fcc 100644
+--- a/Libraries/LibJS/Rust/src/bytecode/executable.rs
++++ b/Libraries/LibJS/Rust/src/bytecode/executable.rs
+@@ -2056,6 +2056,7 @@ impl Executable {
+         self.feedback().map_or(&[], ExecutableFeedback::call_caches)
+     }
+ 
++    #[cfg(feature = "jit")]
+     fn clear_call_caches(&self) {
+         for cache in self.call_caches() {
+             cache.clear();
