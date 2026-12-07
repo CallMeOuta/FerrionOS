@@ -1,10 +1,10 @@
 use alloc::{collections::VecDeque, sync::Arc};
+use arrayvec::ArrayVec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use hashbrown::{
     hash_map::{DefaultHashBuilder, Entry},
     HashMap,
 };
-use smallvec::SmallVec;
 use syscall::{data::GlobalSchemes, EAGAIN, EINTR, EINVAL};
 
 use crate::{
@@ -39,9 +39,14 @@ const TRIGGER_MASK: EventFlags = EventFlags::EVENT_READ
     .union(EventFlags::EVENT_HUP)
     .union(EventFlags::EVENT_ERR);
 const MAX_TRIGGER_PASSES: usize = (MAX_EVENT_REGISTRATIONS * STAMP_FLAGS.len()) / MAX_EVENT + 1;
+const MAX_TRIGGER_DEPTH: usize = 8;
+const MAX_TRIGGER_DONE: usize = 64;
+const MAX_NESTED_TRIGGERS: usize = MAX_EVENT_REGISTRATIONS * STAMP_FLAGS.len();
 
 static NEXT_TRIGGER_SEQ: AtomicU64 = AtomicU64::new(1);
 static TRIGGER_BOUND_LOGGED: AtomicBool = AtomicBool::new(false);
+static TRIGGER_DEPTH_BOUND_LOGGED: AtomicBool = AtomicBool::new(false);
+static TRIGGER_NESTED_BOUND_LOGGED: AtomicBool = AtomicBool::new(false);
 static EVENT_QUEUE_OVERFLOW_LOGGED: AtomicBool = AtomicBool::new(false);
 static EVENT_REPEAT_CAP_LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -755,17 +760,30 @@ pub fn unregister_queue(queue: EventQueueId, token: &mut CleanLockToken) {
     registry.retain(|_, queue_list| !queue_list.is_empty());
 }
 
+struct SweepFrame {
+    scheme: SchemeId,
+    number: usize,
+    flags: EventFlags,
+    seq: u64,
+    hint: usize,
+    passes: usize,
+    last_count: usize,
+    more: bool,
+    pending_children: ArrayVec<EventQueueId, MAX_EVENT>,
+}
+
 #[must_use]
 fn trigger_inner(
     scheme: SchemeId,
     number: usize,
     flags: EventFlags,
     seq: u64,
-    todo: &mut SmallVec<[EventQueueId; MAX_EVENT]>,
+    done_full: bool,
+    pending_children: &mut ArrayVec<EventQueueId, MAX_EVENT>,
     hint: &mut usize,
     mut token: LockToken<'_, L1>,
 ) -> (bool, usize) {
-    let mut matching_keys: SmallVec<[(QueueKey, EventFlags, usize); MAX_EVENT]> = SmallVec::new();
+    let mut matching_keys: ArrayVec<(QueueKey, EventFlags, usize), MAX_EVENT> = ArrayVec::new();
     let mut full = false;
     let mut entry_count = 0;
     let trigger_flags = flags & TRIGGER_MASK;
@@ -798,7 +816,7 @@ fn trigger_inner(
                     if !pending {
                         continue;
                     }
-                    if matching_keys.len() == matching_keys.inline_size() {
+                    if matching_keys.is_full() {
                         full = true;
                         *hint = (start + visited) % len;
                         break;
@@ -830,42 +848,24 @@ fn trigger_inner(
             data,
         };
 
-        todo.push(queue_key.queue);
-        let _ = queue.queue.send_coalesced_locked(event, token.token());
+        let (new_or_flags, repeat_incremented) =
+            queue.queue.send_coalesced_locked(event, token.token());
+        let state_changed = new_or_flags || (repeat_incremented && !done_full);
+        if state_changed {
+            let watched = REGISTRY.read(token.token()).contains_key(&RegKey {
+                scheme: GlobalSchemes::Event.scheme_id(),
+                number: queue_key.queue.into(),
+            });
+            if watched && !pending_children.contains(&queue_key.queue) {
+                pending_children.push(queue_key.queue);
+            }
+        }
         if let Some(queue) = Arc::into_inner(queue) {
             queue.into_drop(token.token());
         }
     }
 
     (full, entry_count)
-}
-
-fn trigger_key(
-    scheme: SchemeId,
-    number: usize,
-    flags: EventFlags,
-    todo: &mut SmallVec<[EventQueueId; MAX_EVENT]>,
-    mut token: LockToken<'_, L1>,
-) {
-    let seq = next_trigger_seq();
-    let mut hint = 0;
-    let mut last_count = 0;
-    let mut full = false;
-    for _ in 0..MAX_TRIGGER_PASSES {
-        let (more, count) =
-            trigger_inner(scheme, number, flags, seq, todo, &mut hint, token.token());
-        last_count = count;
-        full = more;
-        if !full {
-            break;
-        }
-    }
-    if full && !TRIGGER_BOUND_LOGGED.swap(true, Ordering::Relaxed) {
-        warn!(
-            "event::trigger pass bound reached: scheme={:?} number={} seq={} entries={}",
-            scheme, number, seq, last_count
-        );
-    }
 }
 
 pub fn trigger(scheme: SchemeId, number: usize, flags: EventFlags, token: &mut CleanLockToken) {
@@ -878,21 +878,99 @@ pub fn trigger_locked(
     flags: EventFlags,
     mut token: LockToken<'_, L1>,
 ) {
-    let mut todo = SmallVec::<[EventQueueId; MAX_EVENT]>::new();
-    let mut done = SmallVec::<[EventQueueId; MAX_EVENT]>::new();
+    let mut frames: ArrayVec<SweepFrame, MAX_TRIGGER_DEPTH> = ArrayVec::new();
+    let mut done: ArrayVec<EventQueueId, MAX_TRIGGER_DONE> = ArrayVec::new();
+    let mut nested_triggers = 0usize;
 
-    trigger_key(scheme, number, flags, &mut todo, token.token());
+    frames.push(SweepFrame {
+        scheme,
+        number,
+        flags,
+        seq: next_trigger_seq(),
+        hint: 0,
+        passes: 0,
+        last_count: 0,
+        more: true,
+        pending_children: ArrayVec::new(),
+    });
 
-    while let Some(queue_id) = todo.pop() {
-        if let Err(insert_idx) = done.binary_search(&queue_id) {
-            done.insert(insert_idx, queue_id);
-            trigger_key(
-                GlobalSchemes::Event.scheme_id(),
-                queue_id.into(),
-                EventFlags::EVENT_READ,
-                &mut todo,
-                token.token(),
-            );
+    while let Some(frame) = frames.last_mut() {
+        if let Some(queue_id) = frame.pending_children.pop() {
+            if done.binary_search(&queue_id).is_ok() {
+                continue;
+            }
+            if nested_triggers >= MAX_NESTED_TRIGGERS {
+                if !TRIGGER_NESTED_BOUND_LOGGED.swap(true, Ordering::Relaxed) {
+                    warn!(
+                        "event::trigger nested trigger bound reached: limit={}",
+                        MAX_NESTED_TRIGGERS
+                    );
+                }
+                frame.pending_children.clear();
+                continue;
+            }
+            if frames.is_full() {
+                if !TRIGGER_DEPTH_BOUND_LOGGED.swap(true, Ordering::Relaxed) {
+                    warn!(
+                        "event::trigger nesting depth bound reached: depth={}",
+                        MAX_TRIGGER_DEPTH
+                    );
+                }
+                continue;
+            }
+            if !done.is_full() {
+                let insert_idx = done
+                    .binary_search(&queue_id)
+                    .expect_err("checked not in done");
+                done.insert(insert_idx, queue_id);
+            }
+            nested_triggers += 1;
+            assert!(nested_triggers <= MAX_NESTED_TRIGGERS);
+            frames.push(SweepFrame {
+                scheme: GlobalSchemes::Event.scheme_id(),
+                number: queue_id.into(),
+                flags: EventFlags::EVENT_READ,
+                seq: next_trigger_seq(),
+                hint: 0,
+                passes: 0,
+                last_count: 0,
+                more: true,
+                pending_children: ArrayVec::new(),
+            });
+            continue;
+        }
+
+        if !frame.more {
+            frames.pop();
+            continue;
+        }
+
+        if frame.passes >= MAX_TRIGGER_PASSES {
+            if !TRIGGER_BOUND_LOGGED.swap(true, Ordering::Relaxed) {
+                warn!(
+                    "event::trigger pass bound reached: scheme={:?} number={} seq={} entries={}",
+                    frame.scheme, frame.number, frame.seq, frame.last_count
+                );
+            }
+            frames.pop();
+            continue;
+        }
+
+        let (more, count) = trigger_inner(
+            frame.scheme,
+            frame.number,
+            frame.flags,
+            frame.seq,
+            done.is_full(),
+            &mut frame.pending_children,
+            &mut frame.hint,
+            token.token(),
+        );
+        frame.passes += 1;
+        frame.last_count = count;
+        frame.more = more;
+        if !frame.more && frame.pending_children.is_empty() {
+            frames.pop();
         }
     }
 }
