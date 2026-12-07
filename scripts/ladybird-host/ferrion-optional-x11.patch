@@ -1,0 +1,102 @@
+diff --git a/Meta/CMake/cmake_options.cmake b/Meta/CMake/cmake_options.cmake
+index 95474f09..9871f892 100644
+--- a/Meta/CMake/cmake_options.cmake
++++ b/Meta/CMake/cmake_options.cmake
+@@ -20,6 +20,7 @@ else()
+ endif()
+ option(ENABLE_JS_JIT "Enable the optimizing JIT for JavaScript" ${js_jit_default})
+ option(ENABLE_VAAPI "Decode video through VA-API on Linux, which needs libva's headers to build" ON)
++option(LADYBIRD_ENABLE_X11 "Enable X11 window helpers and plugins in the Linux Qt UI" ON)
+ 
+ set(LADYBIRD_CACHE_DIR "${PROJECT_BINARY_DIR}/../caches" CACHE PATH "Location of shared cache of downloaded files")
+ option(ENABLE_NETWORK_DOWNLOADS "Allow downloads of required files. If OFF, required files must already be present in LADYBIRD_CACHE_DIR" ON)
+diff --git a/UI/Qt/CMakeLists.txt b/UI/Qt/CMakeLists.txt
+index f2bfc10c..c506d903 100644
+--- a/UI/Qt/CMakeLists.txt
++++ b/UI/Qt/CMakeLists.txt
+@@ -9,7 +9,9 @@ if (LINUX AND NOT ANDROID)
+     pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
+     # The Wayland scanner is used for external activation and direct page presentation.
+     pkg_check_modules(WAYLAND_SCANNER wayland-scanner)
+-    pkg_check_modules(XCB_ICCCM REQUIRED IMPORTED_TARGET xcb-icccm)
++    if (LADYBIRD_ENABLE_X11)
++        pkg_check_modules(XCB_ICCCM REQUIRED IMPORTED_TARGET xcb-icccm)
++    endif()
+ endif()
+ 
+ add_library(ladybird_impl STATIC
+@@ -98,8 +100,14 @@ if (TARGET Qt6::Positioning)
+ endif()
+ 
+ if (LINUX AND NOT ANDROID)
+-    target_sources(ladybird_impl PRIVATE DefaultBrowserLinux.cpp ExternalURLActivationToken.cpp ExternalURLHandler.cpp X11Window.cpp X11Window.h)
+-    target_link_libraries(ladybird_impl PRIVATE LibThreading PkgConfig::GIO PkgConfig::XCB_ICCCM)
++    target_sources(ladybird_impl PRIVATE DefaultBrowserLinux.cpp ExternalURLActivationToken.cpp ExternalURLHandler.cpp X11Window.h)
++    target_link_libraries(ladybird_impl PRIVATE LibThreading PkgConfig::GIO)
++    if (LADYBIRD_ENABLE_X11)
++        target_sources(ladybird_impl PRIVATE X11Window.cpp)
++        target_link_libraries(ladybird_impl PRIVATE PkgConfig::XCB_ICCCM)
++    else()
++        target_sources(ladybird_impl PRIVATE X11WindowNone.cpp)
++    endif()
+     if (WAYLAND_CLIENT_FOUND)
+         target_sources(ladybird_impl PRIVATE WaylandWindow.cpp WaylandWindow.h)
+         target_link_libraries(ladybird_impl PRIVATE PkgConfig::WAYLAND_CLIENT)
+diff --git a/UI/Qt/X11WindowNone.cpp b/UI/Qt/X11WindowNone.cpp
+new file mode 100644
+index 00000000..956ede5e
+--- /dev/null
++++ b/UI/Qt/X11WindowNone.cpp
+@@ -0,0 +1,24 @@
++#include <LibGfx/Size.h>
++#include <UI/Qt/X11Window.h>
++
++namespace Ladybird {
++
++void set_x11_window_aspect_ratio(QWidget&, Gfx::IntSize)
++{
++}
++
++bool windows_blend_with_desktop()
++{
++    return true;
++}
++
++void clip_translucent_windows_that_cannot_blend()
++{
++}
++
++bool is_clipped_to_its_opaque_pixels(QWidget const&)
++{
++    return false;
++}
++
++}
+diff --git a/UI/cmake/InstallRules.cmake b/UI/cmake/InstallRules.cmake
+index b20e9f26..fcde6525 100644
+--- a/UI/cmake/InstallRules.cmake
++++ b/UI/cmake/InstallRules.cmake
+@@ -159,16 +159,20 @@ if (vcpkg_runtime_dependencies)
+             platforminputcontexts/QIbusPlatformInputContextPlugin
+             platforms/QOffscreenIntegrationPlugin
+             platforms/QWaylandIntegrationPlugin
+-            platforms/QXcbIntegrationPlugin
+             platformthemes/QXdgDesktopPortalThemePlugin
+             position/QGeoPositionInfoSourceFactoryGeoclue2Plugin
+             position/QGeoPositionInfoSourceFactoryNmeaPlugin
+             wayland-decoration-client/QWaylandBradientDecorationPlugin
+             wayland-graphics-integration-client/QWaylandEglClientBufferPlugin
+             wayland-shell-integration/QWaylandXdgShellIntegrationPlugin
+-            xcbglintegrations/QXcbEglIntegrationPlugin
+-            xcbglintegrations/QXcbGlxIntegrationPlugin
+         )
++        if (LADYBIRD_ENABLE_X11)
++            list(APPEND qt_plugins
++                platforms/QXcbIntegrationPlugin
++                xcbglintegrations/QXcbEglIntegrationPlugin
++                xcbglintegrations/QXcbGlxIntegrationPlugin
++            )
++        endif()
+         install(DIRECTORY "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/sbom/"
+             DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/ladybird/qt
+             COMPONENT ladybird_Runtime
