@@ -5,8 +5,9 @@ use alloc::{
 use core::{
     mem::{self, size_of, ManuallyDrop},
     num::NonZeroUsize,
+    ops::{Index, IndexMut},
+    sync::atomic::{AtomicUsize, Ordering},
 };
-use slab::Slab;
 use syscall::{
     schemev2::{Cqe, CqeOpcode, Opcode, Sqe, SqeFlags},
     CallFlags, FmoveFdFlags, FobtainFdFlags, MunmapFlags, RecvFdFlags, SchemeSocketCall,
@@ -38,14 +39,176 @@ use crate::{
 
 use super::{CallerCtx, FileHandle, KernelScheme, OpenResult};
 
+const MAX_USER_SCHEME_INFLIGHT: usize = 4096;
+
+enum StateEntry {
+    Vacant(usize),
+    Occupied(State),
+}
+
+struct StateSlab {
+    entries: Vec<StateEntry>,
+    next_free: usize,
+    len: usize,
+}
+
+impl StateSlab {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_free: 0,
+            len: 0,
+        }
+    }
+
+    fn try_insert(&mut self, value: State) -> Result<usize> {
+        if self.len >= MAX_USER_SCHEME_INFLIGHT {
+            return Err(Error::new(EAGAIN));
+        }
+        let key = self.next_free;
+        if key == self.entries.len() {
+            crate::percpu::user_charged(|| self.entries.try_reserve(1))
+                .map_err(|_| Error::new(ENOMEM))?;
+            self.entries.push(StateEntry::Occupied(value));
+            self.next_free = key + 1;
+        } else {
+            let prev = mem::replace(&mut self.entries[key], StateEntry::Occupied(value));
+            match prev {
+                StateEntry::Vacant(next) => self.next_free = next,
+                StateEntry::Occupied(_) => panic!("StateSlab freelist pointed to occupied entry"),
+            }
+        }
+        self.len += 1;
+        assert!(self.len <= MAX_USER_SCHEME_INFLIGHT);
+        Ok(key)
+    }
+
+    fn get(&self, key: usize) -> Option<&State> {
+        match self.entries.get(key) {
+            Some(StateEntry::Occupied(state)) => Some(state),
+            _ => None,
+        }
+    }
+
+    fn get_mut(&mut self, key: usize) -> Option<&mut State> {
+        match self.entries.get_mut(key) {
+            Some(StateEntry::Occupied(state)) => Some(state),
+            _ => None,
+        }
+    }
+
+    fn remove(&mut self, key: usize) -> State {
+        let prev = mem::replace(&mut self.entries[key], StateEntry::Vacant(self.next_free));
+        match prev {
+            StateEntry::Occupied(state) => {
+                assert!(self.len > 0);
+                self.len -= 1;
+                self.next_free = key;
+                state
+            }
+            StateEntry::Vacant(old_next) => {
+                self.entries[key] = StateEntry::Vacant(old_next);
+                panic!("StateSlab double remove");
+            }
+        }
+    }
+}
+
+impl Index<usize> for StateSlab {
+    type Output = State;
+
+    fn index(&self, key: usize) -> &State {
+        self.get(key).expect("StateSlab invalid key")
+    }
+}
+
+impl IndexMut<usize> for StateSlab {
+    fn index_mut(&mut self, key: usize) -> &mut State {
+        self.get_mut(key).expect("StateSlab invalid key")
+    }
+}
+
+pub struct UserTodoSlot {
+    inner: Option<Weak<UserInner>>,
+    count: usize,
+}
+
+impl core::fmt::Debug for UserTodoSlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UserTodoSlot")
+            .field("count", &self.count)
+            .finish()
+    }
+}
+
+impl UserTodoSlot {
+    pub const fn empty() -> Self {
+        Self {
+            inner: None,
+            count: 0,
+        }
+    }
+
+    pub fn from_committed(inner: Weak<UserInner>) -> Self {
+        Self {
+            inner: Some(inner),
+            count: 1,
+        }
+    }
+
+    pub fn commit(mut self) {
+        self.count = 0;
+    }
+
+    fn take_one(&mut self) -> bool {
+        if self.count > 0 {
+            self.count -= 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Clone for UserTodoSlot {
+    fn clone(&self) -> Self {
+        Self::empty()
+    }
+}
+
+impl Drop for UserTodoSlot {
+    fn drop(&mut self) {
+        if self.count > 0
+            && let Some(ref weak) = self.inner
+            && let Some(inner) = weak.upgrade()
+        {
+            inner.release_reserved_slots(self.count);
+        }
+    }
+}
+
+struct ScopedTodoSlot<'a> {
+    inner: &'a UserInner,
+    remaining: usize,
+}
+
+impl<'a> Drop for ScopedTodoSlot<'a> {
+    fn drop(&mut self) {
+        if self.remaining > 0 {
+            self.inner.release_reserved_slots(self.remaining);
+        }
+    }
+}
+
 pub struct UserInner {
     root_id: SchemeId,
     pub scheme_id: SchemeId,
     context: Weak<ContextLock>,
     todo: WaitQueue<Sqe>,
+    reserved_todo_slots: AtomicUsize,
 
     // TODO: custom packed radix tree data structure
-    states: Mutex<L1, Slab<State>>,
+    states: Mutex<L1, StateSlab>,
 }
 
 enum State {
@@ -178,14 +341,60 @@ impl UserInner {
             scheme_id,
             context,
             todo: WaitQueue::new(),
-            states: Mutex::new(Slab::with_capacity(32)),
+            reserved_todo_slots: AtomicUsize::new(0),
+            states: Mutex::new(StateSlab::new()),
         }
+    }
+
+    pub fn reserve_todo_slots(
+        self: &Arc<Self>,
+        count: usize,
+        token: LockToken<'_, L1>,
+    ) -> Result<UserTodoSlot> {
+        if count == 0 || self.context.upgrade().is_none() {
+            return Ok(UserTodoSlot::empty());
+        }
+        self.todo
+            .try_reserve_slots(&self.reserved_todo_slots, count, token)?;
+        Ok(UserTodoSlot {
+            inner: Some(Arc::downgrade(self)),
+            count,
+        })
+    }
+
+    fn reserve_scoped_slots(&self, count: usize, token: LockToken<'_, L1>) -> Result<ScopedTodoSlot<'_>> {
+        self.todo
+            .try_reserve_slots(&self.reserved_todo_slots, count, token)?;
+        Ok(ScopedTodoSlot {
+            inner: self,
+            remaining: count,
+        })
+    }
+
+    pub fn release_reserved_slots(&self, count: usize) {
+        if count == 0 || self.context.upgrade().is_none() {
+            return;
+        }
+        let prev = self.reserved_todo_slots.fetch_sub(count, Ordering::AcqRel);
+        assert!(prev >= count);
+    }
+
+    fn send_with_scoped_slot(
+        &self,
+        sqe: Sqe,
+        slot: &mut ScopedTodoSlot<'_>,
+        token: LockToken<'_, L1>,
+    ) {
+        assert!(slot.remaining > 0);
+        slot.remaining -= 1;
+        self.todo
+            .send_into_reserved_locked(sqe, &self.reserved_todo_slots, token);
     }
 
     fn next_id(&self, token: &mut CleanLockToken) -> Result<u32> {
         let idx = {
             let mut states = self.states.lock(token.token());
-            states.insert(State::Placeholder)
+            states.try_insert(State::Placeholder)?
         };
 
         // TODO: implement blocking?
@@ -252,6 +461,13 @@ impl UserInner {
         token: &mut CleanLockToken,
         allow_direct_switch: bool,
     ) -> Result<Response> {
+        let mut todo_slots = match self.reserve_scoped_slots(2, token.token().downgrade()) {
+            Ok(slots) => slots,
+            Err(err) => {
+                self.states.lock(token.token()).remove(sqe.tag as usize);
+                return Err(err);
+            }
+        };
         {
             let current_context = context::current();
             let mut context_guard = current_context.write(token.token());
@@ -275,7 +491,7 @@ impl UserInner {
                     callee_responsible: PageSpan::empty(),
                 };
             }
-            self.todo.send(sqe, token);
+            self.send_with_scoped_slot(sqe, &mut todo_slots, token.token().downgrade());
 
             event::trigger(self.root_id, self.scheme_id.get(), EVENT_READ, token);
         }
@@ -381,13 +597,14 @@ impl UserInner {
                             let mut preempt = PreemptGuardL1::new(&current_context, &mut token);
                             let token = preempt.token();
 
-                            self.todo.send_locked(
+                            self.send_with_scoped_slot(
                                 Sqe {
                                     opcode: Opcode::Cancel as u8,
                                     sqe_flags: SqeFlags::ONEWAY,
                                     tag: sqe.tag,
                                     ..Default::default()
                                 },
+                                &mut todo_slots,
                                 token.token(),
                             );
                             event::trigger_locked(
@@ -826,13 +1043,14 @@ impl UserInner {
     ) -> Result<u32> {
         info!("REQUEST FMAP");
 
+        let mut todo_slot = self.reserve_scoped_slots(1, token.token().downgrade())?;
         let tag = self.next_id(token)?;
         {
             let mut states = self.states.lock(token.token());
             states[tag as usize] = State::Fmap(Arc::downgrade(&context::current()));
         }
 
-        self.todo.send(
+        self.send_with_scoped_slot(
             Sqe {
                 opcode: Opcode::RequestMmap as u8,
                 sqe_flags: SqeFlags::empty(),
@@ -846,7 +1064,8 @@ impl UserInner {
                 caller: { context::current().read(token.token()).pid as u64 },
                 ..Default::default()
             },
-            token,
+            &mut todo_slot,
+            token.token().downgrade(),
         );
         event::trigger(self.root_id, self.scheme_id.get(), EVENT_READ, token);
 
@@ -875,20 +1094,18 @@ impl UserInner {
             ParsedCqe::RespondAndNotifyOnDetach { tag, res, extra0 } => {
                 self.respond(tag, Response::Regular(res, extra0, true), token)?
             }
-            ParsedCqe::ResponseWithFd { tag, fd } => self.respond(
-                tag,
-                Response::Fd({
-                    {
-                        let current_lock = context::current();
-                        let mut current = current_lock.read(token.token());
-                        let (context, mut token) = current.token_split();
-                        context.remove_file(FileHandle::from(fd), &mut token)
-                    }
-                    .ok_or(Error::new(EINVAL))?
-                    .description
-                }),
-                token,
-            )?,
+            ParsedCqe::ResponseWithFd { tag, fd } => {
+                let desc = {
+                    let current_lock = context::current();
+                    let mut current = current_lock.read(token.token());
+                    let (context, mut token) = current.token_split();
+                    context.remove_file(FileHandle::from(fd), &mut token)
+                }
+                .ok_or(Error::new(EINVAL))?
+                .description;
+                crate::context::file::release_user_detach_slot(&desc, &mut token.token().downgrade());
+                self.respond(tag, Response::Fd(desc), token)?;
+            }
             ParsedCqe::ResponseWithMultipleFds { tag, num_fds: _ } => {
                 self.respond(tag, Response::MultipleFds(None), token)?;
             }
@@ -915,14 +1132,33 @@ impl UserInner {
                 };
 
                 // FIXME: Description can leak if there is no additional file table space.
-                let current_lock = context::current();
-                let mut current = current_lock.read(token.token());
-                let (context, mut token) = current.token_split();
-                context.insert_file(
-                    FileHandle::from(dst_fd_or_ptr),
-                    FileDescriptor { description },
-                    &mut token,
-                );
+                let detach_slot = match crate::context::file::reserve_user_detach_slot(
+                    &description,
+                    &mut token.token().downgrade(),
+                ) {
+                    Ok(slot) => slot,
+                    Err(err) => {
+                        if let Some(State::Waiting { fds, .. }) =
+                            self.states.lock(token.token()).get_mut(tag as usize)
+                        {
+                            fds.insert(0, description);
+                        }
+                        return Err(err);
+                    }
+                };
+                let inserted = {
+                    let current_lock = context::current();
+                    let mut current = current_lock.read(token.token());
+                    let (context, mut token) = current.token_split();
+                    context.insert_file(
+                        FileHandle::from(dst_fd_or_ptr),
+                        FileDescriptor { description },
+                        &mut token,
+                    )
+                };
+                if inserted.is_some() {
+                    detach_slot.commit();
+                }
             }
             ParsedCqe::ProvideMmap {
                 tag,
@@ -1583,6 +1819,81 @@ impl UserScheme {
     }
 }
 
+impl UserScheme {
+    pub fn is_daemon_alive(&self) -> bool {
+        self.inner.context.upgrade().is_some()
+    }
+
+    pub fn close_with_slot(
+        &self,
+        id: usize,
+        mut slot: UserTodoSlot,
+        token: &mut CleanLockToken,
+    ) -> Result<()> {
+        if self.inner.context.upgrade().is_none() {
+            return Ok(());
+        }
+        assert!(
+            slot.take_one(),
+            "scheme::user close_with_slot called without a reserved todo slot"
+        );
+        let sqe = Sqe {
+            opcode: Opcode::CloseMsg as u8,
+            sqe_flags: SqeFlags::empty(),
+            args: [id as u64].args(),
+            caller: 0,
+            ..Default::default()
+        };
+        self.inner.todo.send_into_reserved_locked(
+            sqe,
+            &self.inner.reserved_todo_slots,
+            token.token().downgrade(),
+        );
+        event::trigger(
+            self.inner.root_id,
+            self.inner.scheme_id.get(),
+            EVENT_READ | EVENT_HUP,
+            token,
+        );
+        Ok(())
+    }
+
+    pub fn detach_with_slot(
+        &self,
+        id: usize,
+        mut slot: UserTodoSlot,
+        token: &mut CleanLockToken,
+    ) -> Result<()> {
+        if self.inner.context.upgrade().is_none() {
+            return Ok(());
+        }
+        assert!(
+            slot.take_one(),
+            "scheme::user detach_with_slot called without a reserved todo slot"
+        );
+        let ctx = { context::current().read(token.token()).caller_ctx() };
+        let sqe = Sqe {
+            opcode: Opcode::Detach as u8,
+            sqe_flags: SqeFlags::empty(),
+            args: [id as u64].args(),
+            caller: ctx.pid as u64,
+            ..Default::default()
+        };
+        self.inner.todo.send_into_reserved_locked(
+            sqe,
+            &self.inner.reserved_todo_slots,
+            token.token().downgrade(),
+        );
+        event::trigger(
+            self.inner.root_id,
+            self.inner.scheme_id.get(),
+            EVENT_READ,
+            token,
+        );
+        Ok(())
+    }
+}
+
 impl KernelScheme for UserScheme {
     fn kopenat(
         &self,
@@ -1775,47 +2086,12 @@ impl KernelScheme for UserScheme {
         Ok(())
     }
 
-    fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
-        self.inner.todo.send(
-            Sqe {
-                opcode: Opcode::CloseMsg as u8,
-                sqe_flags: SqeFlags::empty(),
-                args: [id as u64].args(),
-                caller: 0, // TODO?
-                ..Default::default()
-            },
-            token,
-        );
-
-        event::trigger(
-            self.inner.root_id,
-            self.inner.scheme_id.get(),
-            EVENT_READ | EVENT_HUP,
-            token,
-        );
-
-        Ok(())
+    fn close(&self, _id: usize, _token: &mut CleanLockToken) -> Result<()> {
+        unreachable!("UserScheme::close must use close_with_slot");
     }
 
-    fn detach(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
-        let ctx = { context::current().read(token.token()).caller_ctx() };
-        self.inner.todo.send(
-            Sqe {
-                opcode: Opcode::Detach as u8,
-                sqe_flags: SqeFlags::empty(),
-                args: [id as u64].args(),
-                caller: ctx.pid as u64,
-                ..Default::default()
-            },
-            token,
-        );
-        event::trigger(
-            self.inner.root_id,
-            self.inner.scheme_id.get(),
-            EVENT_READ,
-            token,
-        );
-        Ok(())
+    fn detach(&self, _id: usize, _token: &mut CleanLockToken) -> Result<()> {
+        unreachable!("UserScheme::detach must use detach_with_slot");
     }
 
     fn kdup(

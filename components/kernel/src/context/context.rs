@@ -716,6 +716,53 @@ impl FdTbl {
         })
     }
 
+    pub fn try_clone_with_reservations(
+        table: &LockedFdTbl,
+        token: &mut CleanLockToken,
+    ) -> Result<Self> {
+        let cloned = table.read(token.token()).try_clone()?;
+        let mut reserved_count = 0usize;
+        let mut err_out = None;
+        cloned.for_each(|file_opt| {
+            if err_out.is_some() {
+                return;
+            }
+            let Some(file) = file_opt else {
+                return;
+            };
+            match super::file::reserve_user_detach_slot(
+                &file.description,
+                &mut token.token().downgrade(),
+            ) {
+                Ok(slot) => {
+                    slot.commit();
+                    reserved_count += 1;
+                }
+                Err(err) => {
+                    err_out = Some(err);
+                }
+            }
+        });
+        if let Some(err) = err_out {
+            let mut released = 0usize;
+            cloned.for_each(|file_opt| {
+                if released >= reserved_count {
+                    return;
+                }
+                let Some(file) = file_opt else {
+                    return;
+                };
+                super::file::release_user_detach_slot(
+                    &file.description,
+                    &mut token.token().downgrade(),
+                );
+                released += 1;
+            });
+            return Err(err);
+        }
+        Ok(cloned)
+    }
+
     pub fn resize(&mut self, which: usize, size: usize) -> Result<()> {
         let (fdtbl, _) = self.select_fdtbl_mut(which);
         if super::CONTEXT_MAX_FILES < size {
@@ -1068,16 +1115,38 @@ pub fn bulk_insert_fds_or_return(
         Ok(handles) => handles,
         Err(err) => return Err((err, descriptions)),
     };
+    let mut reserved_count = 0usize;
+    for desc in &descriptions {
+        match super::file::reserve_user_detach_slot(desc, token) {
+            Ok(slot) => {
+                slot.commit();
+                reserved_count += 1;
+            }
+            Err(err) => {
+                for prev in descriptions.iter().take(reserved_count) {
+                    super::file::release_user_detach_slot(prev, token);
+                }
+                return Err((err, descriptions));
+            }
+        }
+    }
+
     let files = descriptions
         .into_iter()
         .map(|description| FileDescriptor { description })
         .collect::<Vec<_>>();
 
-    let current_lock = context::current();
-    let mut current = current_lock.read(token.token());
-    let (current, mut token) = current.token_split();
-    if let Err((err, files)) = current.bulk_insert_files_or_return(files, &handles, &mut token) {
-        let descriptions = files.into_iter().map(|f| f.description).collect();
+    let result = {
+        let current_lock = context::current();
+        let mut current = current_lock.read(token.token());
+        let (current, mut lock_token) = current.token_split();
+        current.bulk_insert_files_or_return(files, &handles, &mut lock_token)
+    };
+    if let Err((err, files)) = result {
+        let descriptions: Vec<_> = files.into_iter().map(|f| f.description).collect();
+        for desc in &descriptions {
+            super::file::release_user_detach_slot(desc, token);
+        }
         return Err((err, descriptions));
     }
     Ok(handles.len())

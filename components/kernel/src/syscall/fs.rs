@@ -8,6 +8,7 @@ use crate::{
     context::{
         self,
         file::{
+            release_user_detach_slot, reserve_user_close_slot, reserve_user_detach_slot,
             FileDescription, FileDescriptionSnapshot, FileDescriptor, InternalFlags,
             LockedFileDescription,
         },
@@ -17,7 +18,10 @@ use crate::{
         },
     },
     memory::{Page, VirtualAddress, PAGE_SIZE},
-    scheme::{proc::ProcScheme, CallerCtx, FileHandle, KernelScheme, KernelSchemes, OpenResult, StrOrBytes},
+    scheme::{
+        proc::ProcScheme, user::UserTodoSlot, CallerCtx, FileHandle, KernelScheme, KernelSchemes,
+        OpenResult, StrOrBytes,
+    },
     sync::{CleanLockToken, LockToken, L4},
     syscall::{error::*, flag::*},
 };
@@ -85,12 +89,27 @@ fn new_scheme_local_description(
     number: usize,
     flags: u32,
     internal_flags: InternalFlags,
+    close_slot: UserTodoSlot,
     token: &mut CleanLockToken,
 ) -> Result<Arc<LockedFileDescription>> {
-    match FileDescription::try_new_locked(0, scheme.downgrade(), number, flags, internal_flags) {
+    match FileDescription::try_new_locked_with_slot(
+        0,
+        scheme.downgrade(),
+        number,
+        flags,
+        internal_flags,
+        close_slot,
+    ) {
         Ok(desc) => Ok(desc),
-        Err(err) => {
-            let _ = scheme.close(number, token);
+        Err((err, close_slot)) => {
+            match scheme {
+                KernelSchemes::User(user) => {
+                    let _ = user.close_with_slot(number, close_slot, token);
+                }
+                _ => {
+                    let _ = scheme.close(number, token);
+                }
+            }
             Err(err)
         }
     }
@@ -114,6 +133,8 @@ pub fn openat_into(
         Ok((caller_ctx, desc.scheme_ref.upgrade()?, desc.number))
     })?;
 
+    let close_slot = reserve_user_close_slot(&scheme, &mut token.token().downgrade())?;
+
     let new_description = {
         let res = scheme.kopenat(
             number,
@@ -125,14 +146,30 @@ pub fn openat_into(
         );
 
         match res? {
-            OpenResult::SchemeLocal(number, internal_flags) => {
-                new_scheme_local_description(&scheme, number, flags as u32, internal_flags, token)?
-            }
+            OpenResult::SchemeLocal(number, internal_flags) => new_scheme_local_description(
+                &scheme,
+                number,
+                flags as u32,
+                internal_flags,
+                close_slot,
+                token,
+            )?,
             OpenResult::External(desc) => desc,
         }
     };
 
-    with_current_ctx(token, |context, token| {
+    let detach_slot = match reserve_user_detach_slot(&new_description, &mut token.token().downgrade()) {
+        Ok(slot) => slot,
+        Err(err) => {
+            FileDescriptor {
+                description: new_description,
+            }
+            .close_in_flight(token);
+            return Err(err);
+        }
+    };
+
+    let inserted = with_current_ctx(token, |context, token| {
         context
             .insert_file(
                 new_fd,
@@ -142,7 +179,9 @@ pub fn openat_into(
                 token,
             )
             .ok_or(Error::new(EEXIST))
-    })
+    })?;
+    detach_slot.commit();
+    Ok(inserted)
 }
 
 /// Close syscall
@@ -170,10 +209,17 @@ fn duplicate_file(
     let description = { file.description.read(token.token()).snapshot() };
     let scheme = description.scheme_ref.upgrade()?;
 
+    let close_slot = reserve_user_close_slot(&scheme, &mut token.token().downgrade())?;
+
     let new_description = match scheme.kdup(description.number, user_buf, caller_ctx, token)? {
-        OpenResult::SchemeLocal(number, internal_flags) => {
-            new_scheme_local_description(&scheme, number, description.flags, internal_flags, token)?
-        }
+        OpenResult::SchemeLocal(number, internal_flags) => new_scheme_local_description(
+            &scheme,
+            number,
+            description.flags,
+            internal_flags,
+            close_slot,
+            token,
+        )?,
         OpenResult::External(desc) => desc,
     };
 
@@ -194,11 +240,21 @@ pub fn dup_into(
         Ok((context.caller_ctx(), file))
     })?;
     let new_file = duplicate_file(file, buf, caller_ctx, token)?;
-    with_current_ctx(token, |context, token| {
+    let detach_slot =
+        match reserve_user_detach_slot(&new_file.description, &mut token.token().downgrade()) {
+            Ok(slot) => slot,
+            Err(err) => {
+                new_file.close_in_flight(token);
+                return Err(err);
+            }
+        };
+    let inserted = with_current_ctx(token, |context, token| {
         context
             .insert_file(new_fd, new_file, token)
             .ok_or(Error::new(EEXIST))
-    })
+    })?;
+    detach_slot.commit();
+    Ok(inserted)
 }
 
 pub fn call(
@@ -276,6 +332,7 @@ fn call_normal(
             Ok((file, scheme, number))
         })?;
 
+        release_user_detach_slot(&target_file.description, &mut token.token().downgrade());
         let last = target_file.take_last();
         let call_flags = if last.is_some() {
             flags
@@ -373,6 +430,12 @@ fn call_fdwrite(
     let mut descs_to_send: Vec<Arc<LockedFileDescription>> = Vec::new();
     crate::percpu::user_charged(|| descs_to_send.try_reserve_exact(fds.len()))
         .map_err(|_| Error::new(ENOMEM))?;
+    let mut sent_user_schemes: Vec<Option<alloc::sync::Weak<crate::scheme::user::UserInner>>> =
+        Vec::new();
+    if !is_clone {
+        crate::percpu::user_charged(|| sent_user_schemes.try_reserve_exact(fds.len()))
+            .map_err(|_| Error::new(ENOMEM))?;
+    }
     with_current_ctx(token, |context, token| {
         let files = if is_clone {
             if is_exclusive && !fds.is_empty() {
@@ -387,11 +450,29 @@ fn call_fdwrite(
                 .bulk_remove_files_checked(&fds, is_exclusive)?
         };
         assert!(descs_to_send.capacity() >= files.len());
+        if !is_clone {
+            for f in &files {
+                let weak = match f.description.read(token.token()).scheme_ref {
+                    crate::context::file::KernelSchemeRef::User(ref w) => Some(w.clone()),
+                    _ => None,
+                };
+                sent_user_schemes.push(weak);
+            }
+        }
         descs_to_send.extend(files.into_iter().map(|f| f.description));
         Ok(())
     })?;
 
     let res = scheme.kfdwrite(number, &mut descs_to_send, flags_to_scheme, metadata, token);
+
+    if !is_clone {
+        let sent_count = fds.len() - descs_to_send.len();
+        for weak in sent_user_schemes.into_iter().take(sent_count).flatten() {
+            if let Some(user) = weak.upgrade() {
+                user.release_reserved_slots(1);
+            }
+        }
+    }
 
     if !descs_to_send.is_empty() {
         assert!(descs_to_send.len() <= fds.len());

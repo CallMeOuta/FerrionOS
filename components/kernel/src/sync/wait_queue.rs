@@ -1,10 +1,11 @@
 use alloc::collections::VecDeque;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use syscall::{EAGAIN, EINTR};
 
 use crate::{
     sync::{CleanLockToken, LockToken, Mutex, WaitCondition, L1, L2},
     syscall::{
-        error::{Error, Result, EINVAL},
+        error::{Error, Result, EINVAL, ENOMEM},
         usercopy::UserSliceWo,
     },
 };
@@ -89,6 +90,48 @@ impl<T> WaitQueue<T> {
         let len = {
             let mut inner = self.inner.lock(token.token());
             inner.push_back(value);
+            inner.len()
+        };
+        self.condition.notify_locked(token);
+        len
+    }
+
+    pub fn try_reserve_slots(
+        &self,
+        reserved_slots: &AtomicUsize,
+        delta: usize,
+        mut token: LockToken<'_, L1>,
+    ) -> Result<()> {
+        let mut inner = self.inner.lock(token.token());
+        let queued = inner.len();
+        let reserved = reserved_slots.load(Ordering::Acquire);
+        let total_needed = queued
+            .checked_add(reserved)
+            .and_then(|v| v.checked_add(delta))
+            .ok_or(Error::new(ENOMEM))?;
+        let additional = total_needed.saturating_sub(queued);
+        crate::percpu::user_charged(|| inner.try_reserve(additional))
+            .map_err(|_| Error::new(ENOMEM))?;
+        assert!(inner.capacity() >= total_needed);
+        reserved_slots.fetch_add(delta, Ordering::AcqRel);
+        Ok(())
+    }
+
+    pub fn send_into_reserved_locked(
+        &self,
+        value: T,
+        reserved_slots: &AtomicUsize,
+        mut token: LockToken<'_, L1>,
+    ) -> usize {
+        let len = {
+            let mut inner = self.inner.lock(token.token());
+            assert!(
+                inner.len() < inner.capacity(),
+                "WaitQueue reserved slot invariant violated"
+            );
+            inner.push_back(value);
+            let prev = reserved_slots.fetch_sub(1, Ordering::AcqRel);
+            assert!(prev > 0);
             inner.len()
         };
         self.condition.notify_locked(token);

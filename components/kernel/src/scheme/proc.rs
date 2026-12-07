@@ -372,7 +372,7 @@ mod handle_store {
             let mut ft_slot = crate::percpu::user_charged(|| Arc::<LockedFdTbl>::try_new_uninit())
                 .map_err(|_| Error::new(ENOMEM))?;
             let cloned_data = try_clone_boxed_slice(data)?;
-            let cloned_ft = src.read(token.token()).try_clone()?;
+            let cloned_ft = FdTbl::try_clone_with_reservations(src, token)?;
             Arc::get_mut(&mut ft_slot)
                 .expect("fresh Arc::try_new_uninit is unique")
                 .write(RwLock::new(cloned_ft));
@@ -1570,6 +1570,16 @@ impl KernelScheme for ProcScheme {
 
         let current_pid = context::current().read(token.token()).pid;
         let description = descs.pop().unwrap();
+        let detach_slot = match crate::context::file::reserve_user_detach_slot(
+            &description,
+            &mut token.token().downgrade(),
+        ) {
+            Ok(slot) => slot,
+            Err(err) => {
+                descs.push(description);
+                return Err(err);
+            }
+        };
         let replaced = {
             let mut context_guard = context.read(token.token());
             let same_proc = context_guard.pid == current_pid;
@@ -1583,6 +1593,13 @@ impl KernelScheme for ProcScheme {
 
         match replaced {
             Ok((Some(old_file), same_proc)) => {
+                detach_slot.commit();
+                if !same_proc {
+                    crate::context::file::release_user_detach_slot(
+                        &old_file.description,
+                        &mut token.token().downgrade(),
+                    );
+                }
                 let _ = crate::context::file::close_item(
                     crate::context::file::CloseItem::Descriptor {
                         file: old_file,
@@ -1592,7 +1609,10 @@ impl KernelScheme for ProcScheme {
                 );
                 Ok(1)
             }
-            Ok((None, _)) => Ok(1),
+            Ok((None, _)) => {
+                detach_slot.commit();
+                Ok(1)
+            }
             Err(rejected) => {
                 descs.push(rejected);
                 Err(Error::new(EMFILE))
@@ -2343,16 +2363,39 @@ impl TransientContextHandle {
                             file.close(token)?;
                         }
 
-                        let mut context = context.read(token.token());
-                        let (context, mut token) = context.token_split();
-                        let file = match op {
-                            FileTableVerb::Move => context.remove_file(old, &mut token),
-                            _ => context.get_file(old, &mut token),
+                        let file = {
+                            let mut context = context.read(token.token());
+                            let (context, mut lock_token) = context.token_split();
+                            match op {
+                                FileTableVerb::Move => context.remove_file(old, &mut lock_token),
+                                _ => context.get_file(old, &mut lock_token),
+                            }
                         }
                         .ok_or(Error::new(EBADF))?;
-                        context
-                            .insert_file(new, file, &mut token)
-                            .ok_or(Error::new(EMFILE))?;
+                        let detach_slot = if matches!(op, FileTableVerb::Dup2) {
+                            crate::context::file::reserve_user_detach_slot(
+                                &file.description,
+                                &mut token.token().downgrade(),
+                            )?
+                        } else {
+                            crate::scheme::user::UserTodoSlot::empty()
+                        };
+                        let desc = Arc::clone(&file.description);
+                        let inserted = {
+                            let mut context = context.read(token.token());
+                            let (context, mut lock_token) = context.token_split();
+                            context.insert_file(new, file, &mut lock_token)
+                        };
+                        if inserted.is_none() {
+                            if matches!(op, FileTableVerb::Move) {
+                                crate::context::file::release_user_detach_slot(
+                                    &desc,
+                                    &mut token.token().downgrade(),
+                                );
+                            }
+                            return Err(Error::new(EMFILE));
+                        }
+                        detach_slot.commit();
 
                         Ok(0)
                     }
@@ -2391,16 +2434,17 @@ impl TransientContextHandle {
                         }
                         let mut context = context.read(token.token());
                         let (context, mut token) = context.token_split();
-                        let file1_opt = context.remove_file(fd1, &mut token);
-                        let file2_opt = context.remove_file(fd2, &mut token);
-                        let (Some(file1), Some(file2)) = (file1_opt, file2_opt) else {
+                        let mut files = context.files.write(token.token());
+                        if files.get_file(fd1).is_none() || files.get_file(fd2).is_none() {
                             return Err(Error::new(EBADF));
-                        };
-                        context
-                            .insert_file(fd1, file2, &mut token)
+                        }
+                        let file1 = files.remove_file(fd1).expect("validated occupied");
+                        let file2 = files.remove_file(fd2).expect("validated occupied");
+                        files
+                            .try_insert_free_file(fd1, file2)
                             .expect("already removed, must succeed");
-                        context
-                            .insert_file(fd2, file1, &mut token)
+                        files
+                            .try_insert_free_file(fd2, file1)
                             .expect("already removed, must succeed");
                         Ok(0)
                     }

@@ -4,10 +4,10 @@ use crate::{
     context::{self, context::FdTbl, ContextLock},
     event,
     scheme::{
-        user::{UserInner, UserScheme},
+        user::{UserInner, UserScheme, UserTodoSlot},
         KernelSchemes,
     },
-    sync::{CleanLockToken, RwLock, L6},
+    sync::{CleanLockToken, LockToken, RwLock, L1, L6},
     syscall::error::Result,
 };
 use alloc::sync::{Arc, Weak};
@@ -160,6 +160,7 @@ pub struct FileDescription {
     /// The flags passed to open or fcntl(SETFL)
     pub flags: u32,
     pub internal_flags: InternalFlags,
+    close_slot: UserTodoSlot,
     _live: LiveFileDescGuard,
 }
 #[derive(Clone, Debug)]
@@ -190,12 +191,13 @@ bitflags! {
     }
 }
 impl FileDescription {
-    pub fn new(
+    fn new_with_slot(
         offset: u64,
         scheme_ref: KernelSchemeRef,
         number: usize,
         flags: u32,
         internal_flags: InternalFlags,
+        close_slot: UserTodoSlot,
     ) -> Self {
         let scheme_id = scheme_ref.upgrade().ok().map(|s| s.scheme_id().get());
         Self {
@@ -204,8 +206,54 @@ impl FileDescription {
             number,
             flags,
             internal_flags,
+            close_slot,
             _live: LiveFileDescGuard::new(scheme_id, number),
         }
+    }
+
+    pub fn new(
+        offset: u64,
+        scheme_ref: KernelSchemeRef,
+        number: usize,
+        flags: u32,
+        internal_flags: InternalFlags,
+    ) -> Self {
+        assert!(!matches!(scheme_ref, KernelSchemeRef::User(_)));
+        Self::new_with_slot(
+            offset,
+            scheme_ref,
+            number,
+            flags,
+            internal_flags,
+            UserTodoSlot::empty(),
+        )
+    }
+
+    pub fn try_new_locked_with_slot(
+        offset: u64,
+        scheme_ref: KernelSchemeRef,
+        number: usize,
+        flags: u32,
+        internal_flags: InternalFlags,
+        close_slot: UserTodoSlot,
+    ) -> core::result::Result<Arc<LockedFileDescription>, (Error, UserTodoSlot)> {
+        let mut slot = match crate::percpu::user_charged(|| {
+            Arc::<LockedFileDescription>::try_new_uninit()
+        }) {
+            Ok(slot) => slot,
+            Err(_) => return Err((Error::new(ENOMEM), close_slot)),
+        };
+        let slot_mut = Arc::get_mut(&mut slot).expect("fresh Arc::try_new_uninit is unique");
+        let desc = Self::new_with_slot(
+            offset,
+            scheme_ref,
+            number,
+            flags,
+            internal_flags,
+            close_slot,
+        );
+        slot_mut.write(RwLock::new(desc));
+        Ok(unsafe { slot.assume_init() })
     }
 
     pub fn try_new_locked(
@@ -214,19 +262,24 @@ impl FileDescription {
         number: usize,
         flags: u32,
         internal_flags: InternalFlags,
+        token: LockToken<'_, L1>,
     ) -> Result<Arc<LockedFileDescription>> {
-        let mut slot =
-            crate::percpu::user_charged(|| Arc::<LockedFileDescription>::try_new_uninit())
-                .map_err(|_| Error::new(ENOMEM))?;
-        let slot_mut = Arc::get_mut(&mut slot).expect("fresh Arc::try_new_uninit is unique");
-        slot_mut.write(RwLock::new(Self::new(
+        let close_slot = match scheme_ref {
+            KernelSchemeRef::User(ref weak) => match weak.upgrade() {
+                Some(user) => user.reserve_todo_slots(1, token)?,
+                None => UserTodoSlot::empty(),
+            },
+            _ => UserTodoSlot::empty(),
+        };
+        Self::try_new_locked_with_slot(
             offset,
             scheme_ref,
             number,
             flags,
             internal_flags,
-        )));
-        Ok(unsafe { slot.assume_init() })
+            close_slot,
+        )
+        .map_err(|(err, _slot)| err)
     }
 
     pub fn snapshot(&self) -> FileDescriptionSnapshot {
@@ -264,10 +317,44 @@ pub struct FileDescriptor {
     pub description: Arc<LockedFileDescription>,
 }
 
+pub fn reserve_user_close_slot(
+    scheme: &KernelSchemes,
+    token: &mut LockToken<L1>,
+) -> Result<UserTodoSlot> {
+    match scheme {
+        KernelSchemes::User(user) => user.inner.reserve_todo_slots(1, token.token()),
+        _ => Ok(UserTodoSlot::empty()),
+    }
+}
+
+pub fn reserve_user_detach_slot(
+    desc: &Arc<LockedFileDescription>,
+    token: &mut LockToken<L1>,
+) -> Result<UserTodoSlot> {
+    let scheme_ref = desc.read(token.token()).scheme_ref.clone();
+    match scheme_ref {
+        KernelSchemeRef::User(weak) => match weak.upgrade() {
+            Some(user) => user.reserve_todo_slots(1, token.token()),
+            None => Ok(UserTodoSlot::empty()),
+        },
+        _ => Ok(UserTodoSlot::empty()),
+    }
+}
+
+pub fn release_user_detach_slot(desc: &Arc<LockedFileDescription>, token: &mut LockToken<L1>) {
+    let scheme_ref = desc.read(token.token()).scheme_ref.clone();
+    if let KernelSchemeRef::User(weak) = scheme_ref
+        && let Some(user) = weak.upgrade()
+    {
+        user.release_reserved_slots(1);
+    }
+}
+
 impl FileDescription {
     /// Try closing a file, although at this point the description will be destroyed anyway, if
     /// doing so fails.
     pub fn try_close(mut self, token: &mut CleanLockToken) -> Result<()> {
+        let close_slot = core::mem::replace(&mut self.close_slot, UserTodoSlot::empty());
         let scheme = match self.scheme_ref.upgrade() {
             Ok(scheme) => scheme,
             Err(err) => {
@@ -276,9 +363,21 @@ impl FileDescription {
             }
         };
         event::unregister_file(scheme.scheme_id(), self.number, token);
-        self._live.state = CloseState::Closed;
 
-        scheme.close(self.number, token)
+        match scheme {
+            KernelSchemes::User(user) => {
+                if !user.is_daemon_alive() {
+                    self._live.state = CloseState::SchemeGone;
+                    return Ok(());
+                }
+                self._live.state = CloseState::Closed;
+                user.close_with_slot(self.number, close_slot, token)
+            }
+            _ => {
+                self._live.state = CloseState::Closed;
+                scheme.close(self.number, token)
+            }
+        }
     }
 }
 
@@ -294,12 +393,22 @@ impl FileDescriptor {
         token: &mut CleanLockToken,
     ) -> Result<Option<FileDescription>> {
         {
-            let (scheme, number, internal_flags) = {
+            let (scheme_ref, number, internal_flags) = {
                 let desc = self.description.read(token.token());
-                (desc.scheme_ref.upgrade()?, desc.number, desc.internal_flags)
+                (desc.scheme_ref.clone(), desc.number, desc.internal_flags)
             };
+            let detach_slot = match scheme_ref {
+                KernelSchemeRef::User(ref weak) => UserTodoSlot::from_committed(Weak::clone(weak)),
+                _ => UserTodoSlot::empty(),
+            };
+            let scheme = scheme_ref.upgrade()?;
             if internal_flags.contains(InternalFlags::NOTIFY_ON_NEXT_DETACH) {
-                scheme.detach(number, token)?;
+                match scheme {
+                    KernelSchemes::User(user) => {
+                        user.detach_with_slot(number, detach_slot, token)?;
+                    }
+                    _ => scheme.detach(number, token)?,
+                }
             }
         }
 
@@ -354,6 +463,7 @@ fn drain_one_close_item(item: CloseItem, token: &mut CleanLockToken) -> (Result<
                     };
                     desc
                 } else {
+                    release_user_detach_slot(&file.description, &mut token.token().downgrade());
                     let Some(desc) = file.take_last() else {
                         return;
                     };
