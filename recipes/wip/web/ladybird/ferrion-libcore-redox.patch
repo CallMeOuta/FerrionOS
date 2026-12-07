@@ -1,0 +1,134 @@
+diff --git a/Libraries/LibCore/LocalServer.cpp b/Libraries/LibCore/LocalServer.cpp
+index dfa75660..8a689aea 100644
+--- a/Libraries/LibCore/LocalServer.cpp
++++ b/Libraries/LibCore/LocalServer.cpp
+@@ -110,7 +110,7 @@ ErrorOr<NonnullOwnPtr<LocalSocket>> LocalServer::accept()
+     VERIFY(m_listening);
+     sockaddr_un un;
+     socklen_t un_size = sizeof(un);
+-#if !defined(AK_OS_MACOS) && !defined(AK_OS_IOS) && !defined(AK_OS_HAIKU)
++#if !defined(AK_OS_MACOS) && !defined(AK_OS_IOS) && !defined(AK_OS_HAIKU) && !defined(AK_OS_REDOX)
+     int accepted_fd = ::accept4(m_fd, (sockaddr*)&un, &un_size, SOCK_NONBLOCK | SOCK_CLOEXEC);
+ #else
+     int accepted_fd = ::accept(m_fd, (sockaddr*)&un, &un_size);
+@@ -123,6 +123,11 @@ ErrorOr<NonnullOwnPtr<LocalSocket>> LocalServer::accept()
+     int option = 1;
+     ioctl(m_fd, FIONBIO, &option);
+     (void)fcntl(accepted_fd, F_SETFD, FD_CLOEXEC);
++#elif defined(AK_OS_REDOX)
++    int flags = fcntl(accepted_fd, F_GETFL, 0);
++    if (flags >= 0)
++        (void)fcntl(accepted_fd, F_SETFL, flags | O_NONBLOCK);
++    (void)fcntl(accepted_fd, F_SETFD, FD_CLOEXEC);
+ #endif
+ 
+     return LocalSocket::adopt_fd(accepted_fd);
+diff --git a/Libraries/LibCore/System.cpp b/Libraries/LibCore/System.cpp
+index f85dd0cf..6e2a3b1d 100644
+--- a/Libraries/LibCore/System.cpp
++++ b/Libraries/LibCore/System.cpp
+@@ -68,9 +68,14 @@ extern "C" {
+ #    include <image.h>
+ #endif
+ 
++#if defined(AK_OS_REDOX)
++#    include <elf.h>
++#    include <sys/auxv.h>
++#endif
++
+ namespace Core::System {
+ 
+-#if !defined(AK_OS_MACOS) && !defined(AK_OS_IOS) && !defined(AK_OS_HAIKU)
++#if !defined(AK_OS_MACOS) && !defined(AK_OS_IOS) && !defined(AK_OS_HAIKU) && !defined(AK_OS_REDOX)
+ ErrorOr<int> accept4(int sockfd, sockaddr* address, socklen_t* address_length, int flags)
+ {
+     auto fd = ::accept4(sockfd, address, address_length, flags);
+@@ -91,6 +96,8 @@ ErrorOr<void> sigaction(int signal, struct sigaction const* action, struct sigac
+ ErrorOr<SIG_TYP> signal(int signal, SIG_TYP handler)
+ #elif defined(AK_OS_BSD_GENERIC)
+ ErrorOr<sig_t> signal(int signal, sig_t handler)
++#elif defined(AK_OS_REDOX)
++ErrorOr<void (*)(int)> signal(int signal, void (*handler)(int))
+ #else
+ ErrorOr<sighandler_t> signal(int signal, sighandler_t handler)
+ #endif
+@@ -267,7 +274,7 @@ ErrorOr<int> anon_create([[maybe_unused]] size_t size, [[maybe_unused]] int opti
+     fd = memfd_create("", linux_options);
+ #elif defined(SHM_ANON)
+     fd = shm_open(SHM_ANON, O_RDWR | O_CREAT | options, 0600);
+-#elif defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU)
++#elif defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU) || defined(AK_OS_REDOX)
+     // Create the shared memory object under an unpredictable, single-use name, and unlink it immediately — so only the
+     // returned fd keeps it alive. Use O_EXCL to ensure that if the name already exists, the open fails.
+     static Atomic<u32> shared_memory_id = 0;
+@@ -938,6 +945,13 @@ ErrorOr<ByteString> current_executable_path()
+     if (sizeof(info.name) > sizeof(path))
+         return Error::from_errno(ENAMETOOLONG);
+     strlcpy(path, info.name, sizeof(path) - 1);
++#elif defined(AK_OS_REDOX)
++    static_assert(sizeof(path) >= PATH_MAX);
++    auto const* execfn = reinterpret_cast<char const*>(::getauxval(AT_EXECFN));
++    if (!execfn || execfn[0] == '\0')
++        return Error::from_errno(ENOENT);
++    if (!::realpath(execfn, path))
++        return Error::from_syscall("realpath"sv, errno);
+ #else
+ #    warning "Not sure how to get current_executable_path on this platform!"
+     // GetModuleFileName on Windows, unsure about OpenBSD.
+diff --git a/Libraries/LibCore/System.h b/Libraries/LibCore/System.h
+index 158f1b39..728c4d66 100644
+--- a/Libraries/LibCore/System.h
++++ b/Libraries/LibCore/System.h
+@@ -69,7 +69,7 @@ namespace Core::System {
+ 
+ #if !defined(AK_OS_WINDOWS)
+ 
+-#    if !defined(AK_OS_MACOS) && !defined(AK_OS_HAIKU)
++#    if !defined(AK_OS_MACOS) && !defined(AK_OS_HAIKU) && !defined(AK_OS_REDOX)
+ ErrorOr<int> accept4(int sockfd, struct sockaddr*, socklen_t*, int flags);
+ #    endif
+ 
+@@ -78,6 +78,8 @@ ErrorOr<void> sigaction(int signal, struct sigaction const* action, struct sigac
+ CORE_API ErrorOr<SIG_TYP> signal(int signal, SIG_TYP handler);
+ #    elif defined(AK_OS_BSD_GENERIC)
+ CORE_API ErrorOr<sig_t> signal(int signal, sig_t handler);
++#    elif defined(AK_OS_REDOX)
++CORE_API ErrorOr<void (*)(int)> signal(int signal, void (*handler)(int));
+ #    else
+ CORE_API ErrorOr<sighandler_t> signal(int signal, sighandler_t handler);
+ #    endif
+diff --git a/Libraries/LibCore/TCPServer.cpp b/Libraries/LibCore/TCPServer.cpp
+index cfedab32..ea16823b 100644
+--- a/Libraries/LibCore/TCPServer.cpp
++++ b/Libraries/LibCore/TCPServer.cpp
+@@ -79,7 +79,7 @@ ErrorOr<NonnullOwnPtr<TCPSocket>> TCPServer::accept()
+     VERIFY(m_listening);
+     sockaddr_in in;
+     socklen_t in_size = sizeof(in);
+-#if !defined(AK_OS_MACOS) && !defined(AK_OS_IOS) && !defined(AK_OS_HAIKU)
++#if !defined(AK_OS_MACOS) && !defined(AK_OS_IOS) && !defined(AK_OS_HAIKU) && !defined(AK_OS_REDOX)
+     int accepted_fd = TRY(Core::System::accept4(m_fd, (sockaddr*)&in, &in_size, SOCK_NONBLOCK | SOCK_CLOEXEC));
+ #else
+     int accepted_fd = TRY(Core::System::accept(m_fd, (sockaddr*)&in, &in_size));
+@@ -87,7 +87,7 @@ ErrorOr<NonnullOwnPtr<TCPSocket>> TCPServer::accept()
+ 
+     auto socket = TRY(TCPSocket::adopt_fd(accepted_fd));
+ 
+-#if defined(AK_OS_MACOS) || defined(AK_OS_IOS) || defined(AK_OS_HAIKU)
++#if defined(AK_OS_MACOS) || defined(AK_OS_IOS) || defined(AK_OS_HAIKU) || defined(AK_OS_REDOX)
+     // FIXME: Ideally, we should let the caller decide whether it wants the
+     //        socket to be nonblocking or not, but there are currently places
+     //        which depend on this.
+diff --git a/Libraries/LibThreading/Thread.cpp b/Libraries/LibThreading/Thread.cpp
+index 76639f12..d2aa5308 100644
+--- a/Libraries/LibThreading/Thread.cpp
++++ b/Libraries/LibThreading/Thread.cpp
+@@ -95,7 +95,7 @@ ErrorOr<void> Thread::try_start()
+                 pthread_set_name_np(pthread_self(), thread_name.characters());
+ #elif defined(AK_OS_NETBSD)
+                 pthread_setname_np(pthread_self(), "%s", const_cast<char*>(thread_name.characters()));
+-#else
++#elif !defined(AK_OS_REDOX)
+                 pthread_setname_np(pthread_self(), thread_name.characters());
+ #endif
+             }
