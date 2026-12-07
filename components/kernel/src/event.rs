@@ -174,6 +174,7 @@ impl EventQueue {
 
                 continue;
             }
+            assert!(event.id != syscall::EVENT_TIMEOUT_ID);
             let file = {
                 let context_ref = context::current();
                 let mut context = context_ref.read(token.token());
@@ -211,7 +212,9 @@ impl EventQueue {
             let flags = match sync(RegKey { scheme, number }, token) {
                 Ok(flags) => flags,
                 Err(err) => {
-                    if !event.flags.is_empty() {
+                    if event.flags.is_empty() {
+                        self.queue.retain(|queued| queued.id != event.id, token);
+                    } else {
                         restore_registration(
                             &RegKey { scheme, number },
                             &queue_key,
@@ -224,10 +227,7 @@ impl EventQueue {
                 }
             };
             if event.flags.is_empty() || prev.is_some() {
-                self.queue.retain(
-                    |queued| queued.id == syscall::EVENT_TIMEOUT_ID || queued.id != event.id,
-                    token,
-                );
+                self.queue.retain(|queued| queued.id != event.id, token);
             }
             if !event.flags.is_empty() {
                 let always_deliver = EventFlags::EVENT_HUP | EventFlags::EVENT_ERR;
