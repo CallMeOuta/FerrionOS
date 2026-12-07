@@ -3,7 +3,7 @@
 use core::{
     cell::UnsafeCell,
     ptr,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering},
 };
 
 use alloc::collections::BTreeMap;
@@ -61,6 +61,7 @@ pub unsafe fn init() {
     unsafe {
         current_tcb.pthread.tcb_selfref.get().write(current_tcb);
     }
+    MAIN_THREAD_TCB.store(current_tcb, Ordering::Release);
 }
 
 //static NEXT_INDEX: AtomicU32 = AtomicU32::new(FIRST_THREAD_IDX + 1);
@@ -75,23 +76,35 @@ pub(crate) fn lock_for_fork() -> ForkTidGuard<'static> {
 }
 
 pub(crate) unsafe fn reset_after_fork(mut guard: ForkTidGuard<'static>) {
+    let current_tcb = unsafe { Tcb::current() }.expect("no TCB present after fork");
     let old_map = core::mem::take(&mut *guard.0);
     assert!(guard.0.is_empty());
+    let prev_main = MAIN_THREAD_TCB.swap(current_tcb, Ordering::AcqRel);
+    assert_eq!(
+        MAIN_THREAD_TCB.load(Ordering::Acquire),
+        current_tcb as *mut Tcb
+    );
     drop(guard);
 
-    let current_tcb = unsafe { Tcb::current() }.expect("no TCB present after fork");
     let current_tid = Sys::current_os_tid();
     unsafe { current_tcb.pthread.os_tid.get().write(current_tid) };
+    #[cfg(target_os = "redox")]
     assert_eq!(
-        unsafe { current_tcb.pthread.os_tid.get().read() },
-        current_tid
+        current_tid.thread_fd,
+        RtTcb::current().thread_fd().as_raw_fd()
     );
 
     #[cfg(target_os = "redox")]
-    for tcb in old_map.into_values() {
-        if !core::ptr::eq(tcb.0, current_tcb) {
-            let thr_fd = unsafe { (&*tcb.0).os_specific.thr_fd.get().replace(None) };
+    {
+        if !prev_main.is_null() && !core::ptr::eq(prev_main, current_tcb) {
+            let thr_fd = unsafe { (&*prev_main).os_specific.thr_fd.get().replace(None) };
             drop(thr_fd);
+        }
+        for tcb in old_map.into_values() {
+            if !core::ptr::eq(tcb.0, current_tcb) {
+                let thr_fd = unsafe { (&*tcb.0).os_specific.thr_fd.get().replace(None) };
+                drop(thr_fd);
+            }
         }
     }
 }
@@ -376,12 +389,21 @@ pub unsafe fn exit_current_thread(retval: Retval) -> ! {
 
 unsafe fn dealloc_thread(thread: &Pthread) {
     // TODO: How should this be handled on Linux?
-    unsafe {
-        OS_TID_TO_PTHREAD.lock().remove(&thread.os_tid.get().read());
+    let tcb = unsafe { thread.tcb_selfref.get().read() };
+    {
+        let mut map = OS_TID_TO_PTHREAD.lock();
+        unsafe {
+            map.remove(&thread.os_tid.get().read());
+        }
+        let _ = MAIN_THREAD_TCB.compare_exchange(
+            tcb,
+            ptr::null_mut(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
     #[cfg(target_os = "redox")]
     unsafe {
-        let tcb = thread.tcb_selfref.get().read();
         if !tcb.is_null() {
             let thr_fd = (&*tcb).os_specific.thr_fd.get().replace(None);
             drop(thr_fd);
@@ -508,6 +530,7 @@ pub fn get_sched_param(thread: &Pthread) -> Result<(clockid_t, sched_param), Err
 // TODO: RwLock to improve perf?
 static OS_TID_TO_PTHREAD: Mutex<BTreeMap<OsTid, ForceSendSync<*mut Tcb>>> =
     Mutex::new(BTreeMap::new());
+static MAIN_THREAD_TCB: AtomicPtr<Tcb> = AtomicPtr::new(ptr::null_mut());
 
 #[derive(Clone, Copy)]
 struct ForceSendSync<T>(T);

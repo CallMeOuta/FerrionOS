@@ -1596,6 +1596,7 @@ def test_thread_exit_handles(vm, args):
         "detached-exit",
         "fork-self-signal",
         "futex-wake-exit",
+        "fork-nonmain-handles",
     )
     ok, note = user_probe(vm, args, "thread-exit-handles-probe", passes, timeout=180)
     problems = []
@@ -1647,6 +1648,51 @@ def test_thread_exit_handles(vm, args):
         if not before_has_pw or not after_has_pw or not after_has_null:
             problems.append(
                 f"iostat missing fd across multi-fd CONSUME (before_pw={before_has_pw}, after_pw={after_has_pw}, after_null={after_has_null}); see {vm.out / 'thread-exit-handles-iostat.txt'}"
+            )
+
+    fork_since = vm.mark()
+    fork_hold_script = (
+        "rm -f /tmp/teh-fgo-main /tmp/teh-fgo-nonmain /tmp/teh-fmain.out /tmp/teh-fnonmain.out /tmp/teh-iostat-fmain.txt /tmp/teh-iostat-fnonmain.txt; "
+        "thread-exit-handles-probe --hold-fork-handles main /tmp/teh-fgo-main >/tmp/teh-fmain.out 2>&1 & p1=$!; "
+        "sudo sh -c \""
+        "for i in \\$(seq 1 100); do grep -q FORK_HOLD_READY /tmp/teh-fmain.out && break; sleep 0.1; done; "
+        "cat /scheme/sys/iostat > /tmp/teh-iostat-fmain.txt; "
+        "touch /tmp/teh-fgo-main"
+        "\"; "
+        "wait $p1; "
+        "thread-exit-handles-probe --hold-fork-handles nonmain /tmp/teh-fgo-nonmain >/tmp/teh-fnonmain.out 2>&1 & p2=$!; "
+        "sudo sh -c \""
+        "for i in \\$(seq 1 100); do grep -q FORK_HOLD_READY /tmp/teh-fnonmain.out && break; sleep 0.1; done; "
+        "cat /scheme/sys/iostat > /tmp/teh-iostat-fnonmain.txt; "
+        "touch /tmp/teh-fgo-nonmain"
+        "\"; "
+        "wait $p2; "
+        "cp1=$(sed -n \"s/.*child_pid=\\([0-9]*\\).*/\\1/p\" /tmp/teh-fmain.out | head -n 1); "
+        "cp2=$(sed -n \"s/.*child_pid=\\([0-9]*\\).*/\\1/p\" /tmp/teh-fnonmain.out | head -n 1); "
+        "echo ===FMAIN_OUT===; cat /tmp/teh-fmain.out; "
+        "echo ===FNONMAIN_OUT===; cat /tmp/teh-fnonmain.out; "
+        "echo ===FMAIN_IOSTAT===; awk -v pid=$cp1 \"/^[0-9]+: /{f=(\\$1==pid\\\":\\\")} f{print}\" /tmp/teh-iostat-fmain.txt; "
+        "echo ===FNONMAIN_IOSTAT===; awk -v pid=$cp2 \"/^[0-9]+: /{f=(\\$1==pid\\\":\\\")} f{print}\" /tmp/teh-iostat-fnonmain.txt; "
+        "echo teh-fork-iostat-end-$?"
+    )
+    vm.type(f"bash -c '{fork_hold_script}'\n")
+    if vm.wait_serial(r"\[sudo\] password|teh-fork-iostat-end-\d", 60, fork_since):
+        if not re.search(r"teh-fork-iostat-end-\d", vm.text(fork_since)):
+            vm.type("\n")
+    found_fork = vm.wait_serial(r"(?s)\n(.*?)teh-fork-iostat-end-(\d+)\s", 90, fork_since)
+    fork_iostat_out = found_fork.group(1) if found_fork else vm.text(fork_since)
+    (vm.out / "thread-exit-handles-fork-iostat.txt").write_text(fork_iostat_out)
+    m_fsec = re.search(r"(?s)===FMAIN_IOSTAT===\r?\n(.*?)===FNONMAIN_IOSTAT===\r?\n(.*)", fork_iostat_out)
+    if not m_fsec:
+        problems.append(f"fork iostat check incomplete; see {vm.out / 'thread-exit-handles-fork-iostat.txt'}")
+    else:
+        fmain_upper = re.findall(r"(?m)^U\s+\d+:\s+.*$", m_fsec.group(1))
+        fnonmain_upper = re.findall(r"(?m)^U\s+\d+:\s+.*$", m_fsec.group(2))
+        fmain_proc = [ln for ln in fmain_upper if "/scheme/proc/" in ln]
+        fnonmain_proc = [ln for ln in fnonmain_upper if "/scheme/proc/" in ln]
+        if not fmain_upper or len(fnonmain_upper) != len(fmain_upper) or len(fnonmain_proc) != len(fmain_proc):
+            problems.append(
+                f"non-main fork child upper fd mismatch in iostat (main upper={len(fmain_upper)} proc={len(fmain_proc)}, nonmain upper={len(fnonmain_upper)} proc={len(fnonmain_proc)}); see {vm.out / 'thread-exit-handles-fork-iostat.txt'}"
             )
 
     if problems:

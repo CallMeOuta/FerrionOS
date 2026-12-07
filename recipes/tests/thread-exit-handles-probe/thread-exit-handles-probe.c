@@ -1440,10 +1440,331 @@ static int run_futex_wake_exit(void)
     return 0;
 }
 
+typedef struct {
+    int ok;
+    handle_counts_t hc;
+} fork_handles_res_t;
+
+static int measure_fork_child_handles(handle_counts_t *out)
+{
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        (void)close(pfd[0]);
+        (void)close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        (void)close(pfd[0]);
+        handle_counts_t hc;
+        int rc = count_handles(&hc);
+        if (rc != 0) {
+            (void)close(pfd[1]);
+            _exit(2);
+        }
+        const uint8_t *src = (const uint8_t *)&hc;
+        size_t sent = 0;
+        for (int tries = 0; tries < 64 && sent < sizeof(hc); tries++) {
+            ssize_t w = write(pfd[1], src + sent, sizeof(hc) - sent);
+            if (w < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (w == 0) {
+                break;
+            }
+            sent += (size_t)w;
+        }
+        (void)close(pfd[1]);
+        _exit(sent == sizeof(hc) ? 0 : 3);
+    }
+    (void)close(pfd[1]);
+    uint8_t *dst = (uint8_t *)out;
+    size_t got = 0;
+    for (int tries = 0; tries < 64 && got < sizeof(*out); tries++) {
+        ssize_t r = read(pfd[0], dst + got, sizeof(*out) - got);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (r == 0) {
+            break;
+        }
+        got += (size_t)r;
+    }
+    (void)close(pfd[0]);
+    int status = 0;
+    pid_t wrc = waitpid(pid, &status, 0);
+    if (wrc != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0 || got != sizeof(*out)) {
+        return -1;
+    }
+    return 0;
+}
+
+static void *nonmain_handles_worker(void *arg)
+{
+    fork_handles_res_t *res = (fork_handles_res_t *)arg;
+    res->ok = (measure_fork_child_handles(&res->hc) == 0) ? 1 : 0;
+    return NULL;
+}
+
+static void *nested_nonmain_worker(void *arg)
+{
+    fork_handles_res_t *res = (fork_handles_res_t *)arg;
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        res->ok = 0;
+        return NULL;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        (void)close(pfd[0]);
+        (void)close(pfd[1]);
+        res->ok = 0;
+        return NULL;
+    }
+    if (pid == 0) {
+        (void)close(pfd[0]);
+        fork_handles_res_t inner;
+        memset(&inner, 0, sizeof(inner));
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, nonmain_handles_worker, &inner) != 0) {
+            (void)close(pfd[1]);
+            _exit(2);
+        }
+        if (pthread_join(tid, NULL) != 0 || !inner.ok) {
+            (void)close(pfd[1]);
+            _exit(3);
+        }
+        const uint8_t *src = (const uint8_t *)&inner.hc;
+        size_t sent = 0;
+        for (int tries = 0; tries < 64 && sent < sizeof(inner.hc); tries++) {
+            ssize_t w = write(pfd[1], src + sent, sizeof(inner.hc) - sent);
+            if (w < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (w == 0) {
+                break;
+            }
+            sent += (size_t)w;
+        }
+        (void)close(pfd[1]);
+        _exit(sent == sizeof(inner.hc) ? 0 : 4);
+    }
+    (void)close(pfd[1]);
+    uint8_t *dst = (uint8_t *)&res->hc;
+    size_t got = 0;
+    for (int tries = 0; tries < 64 && got < sizeof(res->hc); tries++) {
+        ssize_t r = read(pfd[0], dst + got, sizeof(res->hc) - got);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (r == 0) {
+            break;
+        }
+        got += (size_t)r;
+    }
+    (void)close(pfd[0]);
+    int status = 0;
+    pid_t wrc = waitpid(pid, &status, 0);
+    res->ok = (wrc == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0 && got == sizeof(res->hc)) ? 1 : 0;
+    return NULL;
+}
+
+static int run_fork_nonmain_handles(void)
+{
+    int ok = 1;
+    atomic_store_explicit(&g_fork_sib_ready, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_fork_sib_stop, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_fork_sib_exited, 0, memory_order_relaxed);
+
+    pthread_t sibs[FORK_SIBLING_COUNT];
+    int sib_created = 0;
+    for (int i = 0; i < FORK_SIBLING_COUNT; i++) {
+        if (pthread_create(&sibs[i], NULL, fork_sibling_worker, NULL) != 0) {
+            ok = 0;
+            break;
+        }
+        sib_created++;
+    }
+    int sib_ready_ok = 0;
+    for (int p = 0; p < MAX_WAIT_POLLS; p++) {
+        if (atomic_load_explicit(&g_fork_sib_ready, memory_order_acquire) == sib_created) {
+            sib_ready_ok = 1;
+            break;
+        }
+        sleep_ns(POLL_STEP_NS);
+    }
+    if (!sib_ready_ok || sib_created != FORK_SIBLING_COUNT) {
+        ok = 0;
+    }
+
+    handle_counts_t main_hc;
+    fork_handles_res_t nonmain_res;
+    fork_handles_res_t nested_res;
+    memset(&main_hc, 0, sizeof(main_hc));
+    memset(&nonmain_res, 0, sizeof(nonmain_res));
+    memset(&nested_res, 0, sizeof(nested_res));
+
+    if (ok) {
+        if (measure_fork_child_handles(&main_hc) != 0) {
+            ok = 0;
+        }
+        pthread_t w1;
+        if (pthread_create(&w1, NULL, nonmain_handles_worker, &nonmain_res) != 0) {
+            ok = 0;
+        } else {
+            (void)pthread_join(w1, NULL);
+            if (!nonmain_res.ok) {
+                ok = 0;
+            }
+        }
+        pthread_t w2;
+        if (pthread_create(&w2, NULL, nested_nonmain_worker, &nested_res) != 0) {
+            ok = 0;
+        } else {
+            (void)pthread_join(w2, NULL);
+            if (!nested_res.ok) {
+                ok = 0;
+            }
+        }
+    }
+
+    atomic_store_explicit(&g_fork_sib_stop, 1, memory_order_release);
+    for (int i = 0; i < sib_created; i++) {
+        (void)pthread_join(sibs[i], NULL);
+    }
+
+    if (ok) {
+        long d_proc = (long)nonmain_res.hc.upper_proc - (long)main_hc.upper_proc;
+        long d_kproc = (long)nonmain_res.hc.upper_kproc - (long)main_hc.upper_kproc;
+        long d_total = (long)nonmain_res.hc.upper_total - (long)main_hc.upper_total;
+        long n_proc = (long)nested_res.hc.upper_proc - (long)main_hc.upper_proc;
+        long n_total = (long)nested_res.hc.upper_total - (long)main_hc.upper_total;
+        printf("thread-exit-handles-probe: fork-nonmain-handles main(kproc=%zu proc=%zu total=%zu) nonmain(kproc=%zu proc=%zu total=%zu delta=%+ld/%+ld/%+ld) nested(proc=%zu total=%zu delta=%+ld/%+ld)\n",
+            main_hc.upper_kproc, main_hc.upper_proc, main_hc.upper_total,
+            nonmain_res.hc.upper_kproc, nonmain_res.hc.upper_proc, nonmain_res.hc.upper_total,
+            d_kproc, d_proc, d_total,
+            nested_res.hc.upper_proc, nested_res.hc.upper_total,
+            n_proc, n_total);
+        if (d_proc != 0 || d_kproc != 0 || d_total != 0 || n_proc != 0 || n_total != 0) {
+            ok = 0;
+        }
+    }
+
+    if (ok) {
+        printf("thread-exit-handles-probe: pass fork-nonmain-handles\n");
+    } else {
+        printf("thread-exit-handles-probe: FAIL fork-nonmain-handles\n");
+    }
+    return ok;
+}
+
+typedef struct {
+    const char *mode;
+    const char *go_path;
+    int rc;
+} hold_fork_ctx_t;
+
+static int do_hold_fork(const char *mode, const char *go_path)
+{
+    pid_t pid = fork();
+    if (pid < 0) {
+        return 2;
+    }
+    if (pid == 0) {
+        printf("FORK_HOLD_READY mode=%s child_pid=%ld\n", mode, (long)getpid());
+        fflush(stdout);
+        for (int i = 0; i < HOLD_WAIT_POLLS; i++) {
+            if (access(go_path, F_OK) == 0) {
+                break;
+            }
+            sleep_ns(POLL_STEP_NS);
+        }
+        _exit(0);
+    }
+    int status = 0;
+    pid_t wrc = waitpid(pid, &status, 0);
+    if (wrc != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 3;
+    }
+    return 0;
+}
+
+static void *hold_fork_worker(void *arg)
+{
+    hold_fork_ctx_t *ctx = (hold_fork_ctx_t *)arg;
+    ctx->rc = do_hold_fork(ctx->mode, ctx->go_path);
+    return NULL;
+}
+
+static int run_hold_fork_handles(const char *mode, const char *go_path)
+{
+    atomic_store_explicit(&g_fork_sib_ready, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_fork_sib_stop, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_fork_sib_exited, 0, memory_order_relaxed);
+
+    pthread_t sibs[FORK_SIBLING_COUNT];
+    int sib_created = 0;
+    for (int i = 0; i < FORK_SIBLING_COUNT; i++) {
+        if (pthread_create(&sibs[i], NULL, fork_sibling_worker, NULL) != 0) {
+            break;
+        }
+        sib_created++;
+    }
+    int sib_ready_ok = 0;
+    for (int p = 0; p < MAX_WAIT_POLLS; p++) {
+        if (atomic_load_explicit(&g_fork_sib_ready, memory_order_acquire) == sib_created) {
+            sib_ready_ok = 1;
+            break;
+        }
+        sleep_ns(POLL_STEP_NS);
+    }
+
+    int rc = 1;
+    if (sib_ready_ok && sib_created == FORK_SIBLING_COUNT) {
+        if (strcmp(mode, "main") == 0) {
+            rc = do_hold_fork(mode, go_path);
+        } else if (strcmp(mode, "nonmain") == 0) {
+            hold_fork_ctx_t ctx;
+            ctx.mode = mode;
+            ctx.go_path = go_path;
+            ctx.rc = 1;
+            pthread_t worker;
+            if (pthread_create(&worker, NULL, hold_fork_worker, &ctx) == 0) {
+                (void)pthread_join(worker, NULL);
+                rc = ctx.rc;
+            }
+        }
+    }
+
+    atomic_store_explicit(&g_fork_sib_stop, 1, memory_order_release);
+    for (int i = 0; i < sib_created; i++) {
+        (void)pthread_join(sibs[i], NULL);
+    }
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 4 && strcmp(argv[1], "--hold-consume-multi") == 0) {
         return run_hold_consume_multi(argv[2], argv[3]);
+    }
+    if (argc == 4 && strcmp(argv[1], "--hold-fork-handles") == 0) {
+        return run_hold_fork_handles(argv[2], argv[3]);
     }
 
     int all_ok = 1;
@@ -1456,6 +1777,7 @@ int main(int argc, char **argv)
     all_ok &= run_detached_exit();
     all_ok &= run_fork_self_signal();
     all_ok &= run_futex_wake_exit();
+    all_ok &= run_fork_nonmain_handles();
 
     if (all_ok) {
         printf("thread-exit-handles-probe: PASS\n");
