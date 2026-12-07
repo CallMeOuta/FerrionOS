@@ -1,0 +1,93 @@
+FerrionOS change to crates.io redox_users 0.5.3 (MIT, kept):
+- use 16 raw random salt bytes, calibrated Argon2id v19 (m=65536 KiB, t in 3..=10, p=1, 32-byte hash) and non-panicking verification.
+
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -273,18 +273,65 @@
+         }
+ 
+         #[cfg(feature = "auth")]
+-        pub(crate) fn passwd(pw: &str) -> Result<Full, Error> {
+-            Ok(if !pw.is_empty() {
+-                let mut buf = [0u8; 8];
+-                getrandom::fill(&mut buf)?;
+-                let mut salt = format!("{:X}", u64::from_ne_bytes(buf));
++        const PASSWD_SALT_BYTES: usize = 16;
++        #[cfg(feature = "auth")]
++        const PASSWD_HASH_BYTES: u32 = 32;
++        #[cfg(feature = "auth")]
++        const PASSWD_MEM_COST_KIB: u32 = 65536;
++        #[cfg(feature = "auth")]
++        const PASSWD_LANES: u32 = 1;
++        #[cfg(feature = "auth")]
++        const PASSWD_MIN_TIME_COST: u32 = 3;
++        #[cfg(feature = "auth")]
++        const PASSWD_MAX_TIME_COST: u32 = 10;
++        #[cfg(feature = "auth")]
++        const PASSWD_TARGET_MS: u128 = 500;
++
++        #[cfg(feature = "auth")]
++        fn argon2_config(time_cost: u32) -> argon2::Config<'static> {
++            argon2::Config {
++                variant: argon2::Variant::Argon2id,
++                version: argon2::Version::Version13,
++                mem_cost: Self::PASSWD_MEM_COST_KIB,
++                time_cost,
++                lanes: Self::PASSWD_LANES,
++                hash_length: Self::PASSWD_HASH_BYTES,
++                ..argon2::Config::default()
++            }
++        }
+ 
+-                let config = argon2::Config::default();
+-                let hash: String = argon2::hash_encoded(pw.as_bytes(), salt.as_bytes(), &config)?;
++        #[cfg(feature = "auth")]
++        fn calibrate_time_cost() -> Result<u32, Error> {
++            let probe_salt = [0u8; Self::PASSWD_SALT_BYTES];
++            let start = std::time::Instant::now();
++            let mut probe = argon2::hash_raw(
++                b"ferrion-argon2-calibrate",
++                &probe_salt,
++                &Self::argon2_config(1),
++            )?;
++            probe.zeroize();
++            let elapsed_ms = start.elapsed().as_millis();
++            let raw = if elapsed_ms == 0 {
++                Self::PASSWD_MAX_TIME_COST
++            } else {
++                Self::PASSWD_TARGET_MS
++                    .div_ceil(elapsed_ms)
++                    .min(Self::PASSWD_MAX_TIME_COST as u128) as u32
++            };
++            Ok(raw.clamp(Self::PASSWD_MIN_TIME_COST, Self::PASSWD_MAX_TIME_COST))
++        }
+ 
+-                buf.zeroize();
++        #[cfg(feature = "auth")]
++        pub(crate) fn passwd(pw: &str) -> Result<Full, Error> {
++            Ok(if !pw.is_empty() {
++                let time_cost = Self::calibrate_time_cost()?;
++                let mut salt = [0u8; Self::PASSWD_SALT_BYTES];
++                getrandom::fill(&mut salt)?;
++                let config = Self::argon2_config(time_cost);
++                let result = argon2::hash_encoded(pw.as_bytes(), &salt, &config);
+                 salt.zeroize();
+-                Full { hash } // note that move == shallow copy in Rust
++                let hash: String = result?;
++                Full { hash }
+             } else {
+                 Full::empty()
+             })
+@@ -294,10 +341,7 @@
+             match self.hash.as_str() {
+                 "" => pw.is_empty(),
+                 "!" => false,
+-                //TODO: When does this panic? Should this function return
+-                // Result? Or does it need to simply fail to verify if
+-                // verify_encoded() fails?
+-                hash => argon2::verify_encoded(hash, pw.as_bytes()).expect("failed to verify hash"),
++                hash => argon2::verify_encoded(hash, pw.as_bytes()).unwrap_or(false),
+             }
+         }
+     }

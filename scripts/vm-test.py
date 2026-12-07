@@ -13274,6 +13274,359 @@ TESTS["blocked-wait"] = test_blocked_wait
 TESTS["echo-fence"] = test_echo_fence
 
 
+PASSWD_HASH_MIN_MEM_KIB = 65536
+PASSWD_HASH_MAX_MEM_KIB = 262144
+PASSWD_HASH_MIN_TIME = 3
+PASSWD_HASH_MAX_TIME = 10
+PASSWD_HASH_LANES = 1
+PASSWD_HASH_SALT_BYTES = 16
+PASSWD_HASH_OUT_BYTES = 32
+PASSWD_HASH_LEGACY_PASSWORD = "ferrion-root-pw1"
+PASSWD_HASH_LEGACY_HASH = "$argon2id$v=19$m=19456,t=2,p=1$QzlFQjk4ODE3NUY3MENEOA$trY526b70lDi7GWQUeHYkWdpzNAL8WykpyRhLd0L8fI"
+PASSWD_HASH_PHC_RE = re.compile(
+    r"^\$argon2id\$v=19\$m=(\d+),t=(\d+),p=(\d+)\$([A-Za-z0-9+/]+)\$([A-Za-z0-9+/]+)$"
+)
+PASSWD_HASH_USER_PROMPT = r"(?:user:[^\r\n]*\$|bash-[0-9.]+\$|>) "
+
+
+def verify_phc_argon2id(encoded, label):
+    match = PASSWD_HASH_PHC_RE.match(encoded)
+    if not match:
+        return False, f"{label}: invalid PHC format ({encoded[:48]!r})", None
+    mem_kib = int(match.group(1))
+    time_cost = int(match.group(2))
+    lanes = int(match.group(3))
+    try:
+        salt = base64.b64decode(match.group(4) + "=" * (-len(match.group(4)) % 4), validate=True)
+        digest = base64.b64decode(match.group(5) + "=" * (-len(match.group(5)) % 4), validate=True)
+    except ValueError as err:
+        return False, f"{label}: invalid base64 ({err})", None
+    non_hex = any(not (0x30 <= b <= 0x39 or 0x41 <= b <= 0x46) for b in salt)
+    errs = []
+    if not (PASSWD_HASH_MIN_MEM_KIB <= mem_kib <= PASSWD_HASH_MAX_MEM_KIB):
+        errs.append(f"m={mem_kib} outside {PASSWD_HASH_MIN_MEM_KIB}..={PASSWD_HASH_MAX_MEM_KIB}")
+    if not (PASSWD_HASH_MIN_TIME <= time_cost <= PASSWD_HASH_MAX_TIME):
+        errs.append(f"t={time_cost} outside {PASSWD_HASH_MIN_TIME}..={PASSWD_HASH_MAX_TIME}")
+    if lanes != PASSWD_HASH_LANES:
+        errs.append(f"p={lanes} != {PASSWD_HASH_LANES}")
+    if len(salt) != PASSWD_HASH_SALT_BYTES:
+        errs.append(f"salt={len(salt)}B != {PASSWD_HASH_SALT_BYTES}B")
+    if not non_hex:
+        errs.append("salt is ASCII hex instead of raw random bytes")
+    if len(digest) != PASSWD_HASH_OUT_BYTES:
+        errs.append(f"out={len(digest)}B != {PASSWD_HASH_OUT_BYTES}B")
+    info = f"m={mem_kib},t={time_cost},p={lanes},salt={len(salt)}B(raw={non_hex}),out={len(digest)}B"
+    if errs:
+        return False, f"{label}: {', '.join(errs)} ({info})", info
+    return True, f"{label}: {info}", info
+
+
+def test_passwd_hash(vm, args):
+    """Checks Argon2id parameters, raw 128-bit salts, login/su timings, legacy verification, malformed-hash safety, and graphical login across installer, root passwd, and sudo passwd."""
+    log_lines = []
+    problems = []
+
+    def read_shadow(tag):
+        since = vm.mark()
+        vm.type(f"echo shadow-begin-{tag}-$((20+1)); cat /etc/shadow; echo shadow-end-{tag}-$((40+2))\n")
+        found = vm.wait_serial(rf"(?s)shadow-begin-{tag}-21\r?\n(.*?)\r?\nshadow-end-{tag}-42", 30, since)
+        if not found:
+            return None, None
+        raw = found.group(1)
+        lines = [line.strip() for line in raw.splitlines() if ";" in line]
+        entries = {}
+        for line in lines:
+            name, hashed = line.split(";", 1)
+            entries[name.strip()] = hashed.strip()
+        log_lines.append(f"[{tag}] /etc/shadow:\n" + "\n".join(lines))
+        return lines, entries
+
+    def write_shadow(root_hash, user_hash, tag):
+        r_line = f"root;{root_hash}"
+        u_line = f"user;{user_hash}"
+        since = vm.mark()
+        vm.type(f"printf '%s\\n%s\\n' '{r_line}' '{u_line}' > /etc/shadow; echo shadow-write-{tag}-$((40+2))\n")
+        return bool(vm.wait_serial(rf"shadow-write-{tag}-42", 20, since))
+
+    def login_root(timeout=30):
+        since = vm.mark()
+        vm.type("root\n")
+        if not vm.wait_serial(r"(?i)password: ", 20, since):
+            return None, "no password prompt for root"
+        time.sleep(0.3)
+        since = vm.mark()
+        t0 = time.monotonic()
+        vm.type("password\n")
+        if not vm.wait_serial(r"root:.*# ", timeout, since):
+            return None, "root login did not reach shell"
+        return round((time.monotonic() - t0) * 1000), None
+
+    def logout_to_login(timeout=30):
+        since = vm.mark()
+        vm.type("exit\n")
+        if not vm.wait_serial(r"login: ", timeout, since):
+            return False
+        time.sleep(1.0)
+        return True
+
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, f"no serial login prompt within {args.timeout}s"
+
+    root_login_ms, err = login_root()
+    if err:
+        return False, err
+    log_lines.append(f"root_login_ms={root_login_ms}")
+
+    _, shadow0 = read_shadow("installer")
+    if not shadow0 or "root" not in shadow0:
+        return False, "could not read /etc/shadow for root"
+    root_hash = shadow0["root"]
+    ok, msg, info_inst = verify_phc_argon2id(root_hash, "installer-root")
+    log_lines.append(msg)
+    if not ok:
+        problems.append(msg)
+
+    since = vm.mark()
+    vm.type("passwd user\n")
+    if not vm.wait_serial(r"new password: ", 20, since):
+        return False, "root passwd user did not ask for new password"
+    time.sleep(0.3)
+    since = vm.mark()
+    vm.type("ferrion-root-pw1\n")
+    if not vm.wait_serial(r"confirm password: ", 20, since):
+        return False, "root passwd user did not ask to confirm password"
+    time.sleep(0.3)
+    since = vm.mark()
+    vm.type("ferrion-root-pw1\n")
+    if not vm.wait_serial(r"root:.*# ", 60, since):
+        return False, "root passwd user did not finish within 60s"
+
+    _, shadow1 = read_shadow("root-passwd")
+    if not shadow1 or "user" not in shadow1:
+        return False, "could not read /etc/shadow after root passwd user"
+    root_passwd_hash = shadow1["user"]
+    ok, msg, info_root_pw = verify_phc_argon2id(root_passwd_hash, "root-passwd")
+    log_lines.append(msg)
+    if not ok:
+        problems.append(msg)
+
+    if not logout_to_login():
+        return False, "no login prompt after root exit"
+
+    since = vm.mark()
+    vm.type("user\n")
+    if not vm.wait_serial(r"(?i)password: ", 20, since):
+        return False, "no password prompt for user after root passwd"
+    time.sleep(0.3)
+    since = vm.mark()
+    vm.type("ferrion-root-pw1\n")
+    if not vm.wait_serial(PASSWD_HASH_USER_PROMPT, 30, since):
+        return False, "user login failed with root-set password"
+    time.sleep(0.5)
+
+    since = vm.mark()
+    vm.type("su\n")
+    if not vm.wait_serial(r"(?i)password: ", 20, since):
+        return False, "su did not ask for root password"
+    time.sleep(0.3)
+    since = vm.mark()
+    t0 = time.monotonic()
+    vm.type("password\n")
+    if not vm.wait_serial(r"root:.*# ", 30, since):
+        return False, "su to root did not reach root prompt"
+    su_login_ms = round((time.monotonic() - t0) * 1000)
+    log_lines.append(f"su_login_ms={su_login_ms}")
+    since = vm.mark()
+    vm.type("exit\n")
+    if not vm.wait_serial(PASSWD_HASH_USER_PROMPT, 30, since):
+        return False, "exit from su did not return to user shell"
+
+    since = vm.mark()
+    vm.type("passwd\n")
+    if not vm.wait_serial(r"current password: ", 20, since):
+        return False, "user passwd did not ask for current password"
+    time.sleep(0.3)
+    since = vm.mark()
+    vm.type("ferrion-root-pw1\n")
+    if not vm.wait_serial(r"new password: ", 30, since):
+        return False, "user passwd rejected current password or did not ask for new password"
+    time.sleep(0.3)
+    since = vm.mark()
+    vm.type("ferrion-user-pw2\n")
+    if not vm.wait_serial(r"confirm password: ", 20, since):
+        return False, "user passwd did not ask to confirm password"
+    time.sleep(0.3)
+    since = vm.mark()
+    vm.type("ferrion-user-pw2\n")
+    if not vm.wait_serial(PASSWD_HASH_USER_PROMPT, 60, since):
+        return False, "user passwd through sudo did not finish within 60s"
+
+    if not logout_to_login():
+        return False, "no login prompt after user passwd exit"
+
+    since = vm.mark()
+    vm.type("user\n")
+    if not vm.wait_serial(r"(?i)password: ", 20, since):
+        return False, "no password prompt for user old-password refusal check"
+    time.sleep(0.3)
+    since = vm.mark()
+    vm.type("ferrion-root-pw1\n")
+    if not vm.wait_serial(r"login: ", 30, since):
+        problems.append("old password was not refused after user passwd")
+    time.sleep(1.0)
+
+    since = vm.mark()
+    vm.type("user\n")
+    if not vm.wait_serial(r"(?i)password: ", 20, since):
+        return False, "no password prompt for user new-password check"
+    time.sleep(0.3)
+    since = vm.mark()
+    vm.type("ferrion-user-pw2\n")
+    if not vm.wait_serial(PASSWD_HASH_USER_PROMPT, 30, since):
+        return False, "user login failed with sudo-passwd password"
+    if not logout_to_login():
+        return False, "no login prompt after user new-password exit"
+
+    _, err = login_root()
+    if err:
+        return False, f"second root login failed: {err}"
+    _, shadow2 = read_shadow("sudo-passwd")
+    if not shadow2 or "user" not in shadow2:
+        return False, "could not read /etc/shadow after sudo passwd"
+    sudo_passwd_hash = shadow2["user"]
+    ok, msg, info_sudo_pw = verify_phc_argon2id(sudo_passwd_hash, "sudo-passwd")
+    log_lines.append(msg)
+    if not ok:
+        problems.append(msg)
+    if sudo_passwd_hash == root_passwd_hash:
+        problems.append("sudo passwd reused previous hash")
+
+    orb_deadline = time.monotonic() + 60
+    orb_ready = False
+    while time.monotonic() < orb_deadline:
+        if vm.screenshot().kind() == "login":
+            orb_ready = True
+            break
+        time.sleep(0.5)
+    if not orb_ready:
+        vm.screenshot().save_png(vm.out / "orblogin-missing.png")
+        problems.append("no graphical orblogin screen within 60s")
+    else:
+        before = settle(vm, 10)
+        before.save_png(vm.out / "orblogin-before.png")
+        sendkeys(vm.command, "ferrion-wrong-pw\n")
+        time.sleep(5.0)
+        rejected = vm.screenshot()
+        rejected.save_png(vm.out / "orblogin-rejected.png")
+        if rejected.kind() != "login":
+            problems.append(f"orblogin accepted wrong password (kind={rejected.kind()})")
+        else:
+            log_lines.append("orblogin_wrong=refused")
+            vm.command("sendkey ret")
+            time.sleep(0.2)
+            sendkeys(vm.command, "ferrion-user-pw2\n")
+            after = None
+            after_deadline = time.monotonic() + 30
+            while time.monotonic() < after_deadline:
+                frame = vm.screenshot()
+                if frame.kind() != "login" and frame.rgb != before.rgb:
+                    after = settle(vm, 10, still=1.5)
+                    break
+                time.sleep(0.5)
+            if after is None:
+                after = vm.screenshot()
+                after.save_png(vm.out / "orblogin-after.png")
+                problems.append("orblogin did not log in with new-format hash")
+            else:
+                after.save_png(vm.out / "orblogin-after.png")
+                log_lines.append(f"orblogin=ok (after kind={after.kind()})")
+
+    if not write_shadow(root_hash, PASSWD_HASH_LEGACY_HASH, "legacy"):
+        problems.append("could not write legacy shadow fixture")
+    elif not logout_to_login():
+        problems.append("no login prompt before legacy login")
+    else:
+        since = vm.mark()
+        vm.type("user\n")
+        if not vm.wait_serial(r"(?i)password: ", 20, since):
+            problems.append("no password prompt for legacy login")
+        else:
+            time.sleep(0.3)
+            since = vm.mark()
+            vm.type(PASSWD_HASH_LEGACY_PASSWORD + "\n")
+            if not vm.wait_serial(PASSWD_HASH_USER_PROMPT, 30, since):
+                problems.append("legacy hash login failed")
+            else:
+                log_lines.append("legacy_login=ok")
+                if not logout_to_login():
+                    problems.append("no login prompt after legacy login")
+                else:
+                    _, err = login_root()
+                    if err:
+                        problems.append(f"root login after legacy test failed: {err}")
+
+    if write_shadow(root_hash, "not-a-valid-phc-hash", "malformed"):
+        since = vm.mark()
+        vm.type("su user\n")
+        if not vm.wait_serial(PASSWD_HASH_USER_PROMPT, 20, since):
+            problems.append("su user failed before sudo malformed-hash check")
+        else:
+            since_sudo = vm.mark()
+            vm.type("printf 'anything\\n' | sudo -S true; echo sudo-malformed-rc-$?\n")
+            sudo_res = vm.wait_serial(r"sudo-malformed-rc-(\d+)", 20, since_sudo)
+            sudo_text = vm.text(since_sudo)
+            if (not sudo_res or int(sudo_res.group(1)) == 0
+                    or "panicked at" in sudo_text
+                    or "failed to verify hash" in sudo_text
+                    or "EXCEPTION RAISED" in sudo_text):
+                problems.append("malformed shadow hash panicked or passed sudo")
+            else:
+                log_lines.append(f"malformed_sudo=refused_cleanly(rc={sudo_res.group(1)})")
+            since_exit = vm.mark()
+            vm.type("exit\n")
+            if not vm.wait_serial(r"root:.*# ", 20, since_exit):
+                problems.append("exit from su user failed after malformed-hash sudo check")
+        if logout_to_login():
+            since = vm.mark()
+            vm.type("user\n")
+            if vm.wait_serial(r"(?i)password: ", 20, since):
+                time.sleep(0.3)
+                since_bad = vm.mark()
+                vm.type("anything\n")
+                returned = vm.wait_serial(r"login: ", 20, since_bad)
+                bad_text = vm.text(since_bad)
+                if not returned or "panicked at" in bad_text or "failed to verify hash" in bad_text or "EXCEPTION RAISED" in bad_text:
+                    problems.append("malformed shadow hash panicked or hung login")
+                else:
+                    log_lines.append("malformed_login=refused_cleanly")
+            _, err = login_root()
+            if err:
+                problems.append(f"root login after malformed-hash test failed: {err}")
+            elif write_shadow(root_hash, sudo_passwd_hash, "restore"):
+                since = vm.mark()
+                vm.type("su user\n")
+                if vm.wait_serial(PASSWD_HASH_USER_PROMPT, 20, since):
+                    since_ok = vm.mark()
+                    vm.type("printf 'ferrion-user-pw2\\n' | sudo -S id -u; echo sudo-alive-rc-$?\n")
+                    alive_res = vm.wait_serial(r"sudo-alive-rc-(\d+)", 20, since_ok)
+                    if not alive_res or int(alive_res.group(1)) != 0:
+                        problems.append("sudo daemon did not recover after malformed shadow hash")
+                    else:
+                        log_lines.append("sudo_daemon_alive=ok")
+
+    (vm.out / "passwd-hash.txt").write_text("\n".join(log_lines) + "\n")
+    summary = (
+        f"root_login={root_login_ms}ms su={su_login_ms}ms "
+        f"installer=({info_inst}) root_passwd=({info_root_pw}) sudo_passwd=({info_sudo_pw})"
+    )
+    if problems:
+        return False, f"{'; '.join(problems)} [{summary}]; see {vm.out / 'passwd-hash.txt'}"
+    return True, f"{summary}, orblogin+legacy+malformed ok; see {vm.out / 'passwd-hash.txt'}"
+
+
+TESTS["passwd-hash"] = test_passwd_hash
+
+
 def test_display_socket(vm, args):
     """On wm-session: verifies ferrion-run --display connects to ferrion-wm, maps a 256x256 window on screen, lists all wl_registry globals with zero forbidden restricted globals (reporting ext_idle_notifier_v1 as expected-until-O3; once O3 lands ext_idle_notifier_v1 moves into the must-be-absent list), and refuses FERRION_WM_SOCKET, a socket planted in --files, a second runtime socket, and connections without --display."""
     deadline = time.monotonic() + args.timeout

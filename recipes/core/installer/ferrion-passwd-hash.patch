@@ -1,0 +1,118 @@
+Source: https://gitlab.redox-os.org/redox-os/installer
+
+MIT License
+
+Copyright (c) 2017 Redox OS
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- a/src/config/user.rs
++++ b/src/config/user.rs
+@@ -21,20 +21,29 @@
+ impl UserConfig {
+     pub(crate) fn validate_password(&self) -> anyhow::Result<()> {
+         const MAX_ENCODED_HASH_BYTES: usize = 512;
++        const MIN_MEMORY_KIB: u32 = 65536;
+         const MAX_MEMORY_KIB: u32 = 262144;
++        const MIN_TIME_COST: u32 = 3;
+         const MAX_TIME_COST: u32 = 10;
++        const MIN_PARALLELISM: u32 = 1;
+         const MAX_PARALLELISM: u32 = 16;
++        const MIN_SALT_BYTES: usize = 16;
++        const MIN_HASH_BYTES: usize = 32;
+         if self.password.is_some() && self.password_hash.is_some() {
+             anyhow::bail!("password and password_hash are mutually exclusive");
+         }
+         if let Some(encoded) = &self.password_hash {
+-            let invalid = || anyhow::anyhow!("invalid or unsupported Argon2 password_hash");
++            let invalid = || {
++                anyhow::anyhow!(
++                    "invalid or weak Argon2id password_hash (require $argon2id$v=19$ with m>={MIN_MEMORY_KIB}, t>={MIN_TIME_COST}, p>={MIN_PARALLELISM}, salt>={MIN_SALT_BYTES}B, hash>={MIN_HASH_BYTES}B; generate one with `redox_installer --hash-password` or `python3 scripts/hw-stick.py account`)"
++                )
++            };
+             if encoded.is_empty() || encoded.len() > MAX_ENCODED_HASH_BYTES {
+                 return Err(invalid());
+             }
+             let hash = password_hash::PasswordHash::new(encoded).map_err(|_| invalid())?;
+-            if !matches!(hash.algorithm.as_str(), "argon2d" | "argon2i" | "argon2id")
+-                || !matches!(hash.version, None | Some(16) | Some(19))
++            if hash.algorithm.as_str() != "argon2id"
++                || hash.version != Some(19)
+                 || !hash.params.iter().map(|(name, _)| name.as_str()).eq(["m", "t", "p"])
+             {
+                 return Err(invalid());
+@@ -42,16 +51,18 @@
+             let memory = hash.params.get_decimal("m").ok_or_else(invalid)?;
+             let time = hash.params.get_decimal("t").ok_or_else(invalid)?;
+             let lanes = hash.params.get_decimal("p").ok_or_else(invalid)?;
+-            if !(1..=MAX_PARALLELISM).contains(&lanes)
+-                || !(8 * lanes..=MAX_MEMORY_KIB).contains(&memory)
+-                || !(1..=MAX_TIME_COST).contains(&time)
++            if !(MIN_PARALLELISM..=MAX_PARALLELISM).contains(&lanes)
++                || !(MIN_MEMORY_KIB.max(8 * lanes)..=MAX_MEMORY_KIB).contains(&memory)
++                || !(MIN_TIME_COST..=MAX_TIME_COST).contains(&time)
+             {
+                 return Err(invalid());
+             }
+             let mut salt = [0u8; 64];
+             let salt = hash.salt.ok_or_else(invalid)?
+                 .decode_b64(&mut salt).map_err(|_| invalid())?;
+-            if salt.len() < 8 || hash.hash.as_ref().is_none_or(|output| output.len() < 16) {
++            if salt.len() < MIN_SALT_BYTES
++                || hash.hash.as_ref().is_none_or(|output| output.len() < MIN_HASH_BYTES)
++            {
+                 return Err(invalid());
+             }
+         }
+--- a/src/installer.rs
++++ b/src/installer.rs
+@@ -51,11 +51,29 @@
+ /// Converts a password to a serialized argon2rs hash, understandable
+ /// by redox_users. If the password is blank, the hash is blank.
+ pub fn hash_password(password: &str) -> Result<String> {
++    const PASSWD_SALT_BYTES: usize = 16;
++    const PASSWD_HASH_BYTES: u32 = 32;
++    const PASSWD_MEM_COST_KIB: u32 = 65536;
++    const PASSWD_TIME_COST: u32 = 3;
++    const PASSWD_LANES: u32 = 1;
+     if !password.is_empty() {
+-        let salt = format!("{:X}", rand::random::<u64>());
+-        let config = argon2::Config::default();
+-        let hash = argon2::hash_encoded(password.as_bytes(), salt.as_bytes(), &config)?;
+-        Ok(hash)
++        let mut salt = [0u8; PASSWD_SALT_BYTES];
++        rand::fill(&mut salt[..]);
++        let config = argon2::Config {
++            variant: argon2::Variant::Argon2id,
++            version: argon2::Version::Version13,
++            mem_cost: PASSWD_MEM_COST_KIB,
++            time_cost: PASSWD_TIME_COST,
++            lanes: PASSWD_LANES,
++            hash_length: PASSWD_HASH_BYTES,
++            ..argon2::Config::default()
++        };
++        let result = argon2::hash_encoded(password.as_bytes(), &salt, &config);
++        for byte in &mut salt {
++            unsafe { std::ptr::write_volatile(byte, 0) };
++        }
++        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
++        Ok(result?)
+     } else {
+         Ok("".into())
+     }

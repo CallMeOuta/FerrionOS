@@ -1,0 +1,8 @@
+crate = "redox_users"
+description = "Use 16 raw random salt bytes, calibrated Argon2id v19 (m=65536 KiB, t in 3..=10, p=1, 32-byte hash) and non-panicking verification."
+
+[[variant]]
+min = "0.5.3"
+max = "0.5.3"
+patch = "argon2id-params-0.5.3.patch"
+blake3 = "10666c585f62d0e3d924c0d5cf772bba80bbeea0c996cb5c3b9c8461f2f0eb9a"

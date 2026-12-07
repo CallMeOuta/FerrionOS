@@ -8,8 +8,10 @@ patches = ["ferrion-login-name.patch", "ferrion-login-namespace.patch", "ferrion
 
 [build]
 template = "custom"
+crate_patches = ["redox_users"]
 script = """
 DYNAMIC_INIT
+cookbook_cargo_fetch_locked "${COOKBOOK_SOURCE}/Cargo.toml"
 cookbook_cargo
 cp -rv "${COOKBOOK_SOURCE}/res" "${COOKBOOK_STAGE}/etc"
 mkdir -pv "${COOKBOOK_STAGE}/usr/lib/init.d"
