@@ -6,6 +6,7 @@ tar = "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.5p1.tar.g
 blake3 = "60c9bdc9997dbd78d6011b4d52705fb9cd412104078020832c0f0154403615c1"
 patches = [
     "redox.patch",
+    "ferrion-seeded-keygen.patch",
 ]
 [build]
 template = "custom"

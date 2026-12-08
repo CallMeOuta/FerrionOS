@@ -1,0 +1,75 @@
+FerrionOS change to OpenSSH 10.5p1 (BSD license, kept), applied after redox.patch:
+- ssh-keygen refuses to generate long-term keys in keygen and -A modes unless /scheme/rand/status reports seeded: yes on its first line, failing closed before creating output or temporary key files.
+- non-keygen modes (-l, -y, -F, -R, -H, -p, -c, -e, -i, -B, -r, -Y, -Q, -s) remain unchanged.
+
+diff -ruN a/ssh-keygen.c b/ssh-keygen.c
+--- a/ssh-keygen.c
++++ b/ssh-keygen.c
+@@ -80,6 +80,49 @@
+ #define DEFAULT_BITS		3072
+ #define DEFAULT_BITS_ECDSA	256
+ 
++static void
++require_seeded_random(void)
++{
++#ifdef __redox__
++	static const char expected[] = "seeded: yes";
++	char buf[64];
++	int fd, attempts;
++	size_t total = 0, line_len = 0;
++	ssize_t n;
++
++	fd = open("/scheme/rand/status", O_RDONLY | O_CLOEXEC);
++	if (fd < 0)
++		fatal("refusing to generate long-term key: cannot open "
++		    "/scheme/rand/status (%s); attach virtio-rng or a "
++		    "hardware random source", strerror(errno));
++	for (attempts = 0; attempts < 8 && total < sizeof(buf) - 1; attempts++) {
++		n = read(fd, buf + total, sizeof(buf) - 1 - total);
++		if (n < 0) {
++			if (errno == EINTR)
++				continue;
++			close(fd);
++			fatal("refusing to generate long-term key: cannot read "
++			    "/scheme/rand/status (%s); attach virtio-rng or a "
++			    "hardware random source", strerror(errno));
++		}
++		if (n == 0)
++			break;
++		total += (size_t)n;
++		if (memchr(buf, '\n', total) != NULL)
++			break;
++	}
++	close(fd);
++	buf[total] = '\0';
++	while (line_len < total && buf[line_len] != '\n' && buf[line_len] != '\r')
++		line_len++;
++	if (line_len != sizeof(expected) - 1 ||
++	    memcmp(buf, expected, sizeof(expected) - 1) != 0)
++		fatal("refusing to generate long-term key: /scheme/rand/status "
++		    "is not seeded (expected \"seeded: yes\"; attach virtio-rng "
++		    "or a hardware random source)");
++#endif
++}
++
+ static int quiet = 0;
+ 
+ /* Flag indicating that we just want to see the key fingerprint */
+@@ -1037,6 +1080,8 @@
+ 		 * Private key doesn't exist or is invalid; proceed with
+ 		 * key generation.
+ 		 */
++		require_seeded_random();
++
+ 		xasprintf(&prv_tmp, "%s%s.XXXXXXXXXX",
+ 		    identity_file, key_types[i].path);
+ 		xasprintf(&pub_tmp, "%s%s.pub.XXXXXXXXXX",
+@@ -3797,6 +3842,8 @@
+ 	type = sshkey_type_from_shortname(key_type_name);
+ 	type_bits_valid(type, key_type_name, &bits);
+ 
++	require_seeded_random();
++
+ 	if (!quiet)
+ 		printf("Generating public/private %s key pair.\n",
+ 		    key_type_name);
