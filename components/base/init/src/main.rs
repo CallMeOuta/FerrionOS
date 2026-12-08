@@ -32,6 +32,7 @@ struct InitConfig {
     envs: BTreeMap<String, OsString>,
     cwd: OsString,
     pty_authority_fd: Option<RawFd>,
+    log_sink_authority_fd: Option<RawFd>,
 }
 
 impl InitConfig {
@@ -70,6 +71,7 @@ impl InitConfig {
             envs: BTreeMap::from([("RUST_BACKTRACE".to_owned(), "1".into())]),
             cwd: "/scheme/initfs".into(),
             pty_authority_fd,
+            log_sink_authority_fd: None,
         }
     }
 }
@@ -225,6 +227,13 @@ fn main() {
     };
 
     scheduler.step(&mut unit_store, &mut init_config);
+
+    if let Some(fd) = init_config.pty_authority_fd.take() {
+        unsafe { libc::close(fd) };
+    }
+    if let Some(fd) = init_config.log_sink_authority_fd.take() {
+        unsafe { libc::close(fd) };
+    }
 
     libredox::call::setrens(0, 0).expect("init: failed to enter null namespace");
 

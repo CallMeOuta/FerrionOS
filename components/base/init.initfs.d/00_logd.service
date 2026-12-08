@@ -5,3 +5,4 @@ default_dependencies = false
 [service]
 cmd = "logd"
 type = { scheme = "log" }
+log_sink_provider = true

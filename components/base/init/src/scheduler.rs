@@ -102,7 +102,11 @@ fn run(unit: &mut Unit, config: &mut InitConfig) {
                     service.cmd,
                 );
             }
-            service.spawn(&config.envs, &mut config.pty_authority_fd);
+            service.spawn(
+                &config.envs,
+                &mut config.pty_authority_fd,
+                &mut config.log_sink_authority_fd,
+            );
         }
         UnitKind::Target {} => {
             if config.log_debug {

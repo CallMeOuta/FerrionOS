@@ -117,6 +117,23 @@ impl SchemeDaemon {
         Ok(())
     }
 
+    pub fn ready_with_extra_fd(self, cap_fd: Fd, extra_fd: Fd) -> syscall::Result<()> {
+        let raw_fds = [cap_fd.into_raw(), extra_fd.into_raw()];
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                raw_fds.as_ptr().cast::<u8>(),
+                core::mem::size_of_val(&raw_fds),
+            )
+        };
+        libredox::call::call_wo(
+            self.write_pipe.as_raw_fd() as usize,
+            bytes,
+            syscall::CallFlags::FD,
+            &[],
+        )?;
+        Ok(())
+    }
+
     /// Notify the process that the synchronous scheme daemon is ready to accept requests.
     pub fn ready_sync_scheme<S: SchemeSync>(
         self,
@@ -126,6 +143,17 @@ impl SchemeDaemon {
         let cap_id = scheme.scheme_root()?;
         let cap_fd = socket.create_this_scheme_fd(0, cap_id, 0, 0)?;
         self.ready_with_fd(Fd::new(cap_fd))
+    }
+
+    pub fn ready_sync_scheme_with_extra_fd<S: SchemeSync>(
+        self,
+        socket: &Socket,
+        scheme: &mut S,
+        extra_fd: Fd,
+    ) -> syscall::Result<()> {
+        let cap_id = scheme.scheme_root()?;
+        let cap_fd = socket.create_this_scheme_fd(0, cap_id, 0, 0)?;
+        self.ready_with_extra_fd(Fd::new(cap_fd), extra_fd)
     }
 
     /// Notify the process that the asynchronous scheme daemon is ready to accept requests.

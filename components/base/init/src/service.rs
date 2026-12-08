@@ -14,6 +14,7 @@ use crate::script::subst_env;
 pub const MAX_READY_TIMEOUT_MS: u64 = 60_000;
 const NOTIFY_POLL_SLICE_MS: i32 = 250;
 const NOTIFY_POLL_SLACK_ITERS: usize = 16;
+const MAX_SCHEME_READY_EINTR: usize = 64;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +40,10 @@ pub struct Service {
     pub ready_timeout_ms: Option<u64>,
     #[serde(default)]
     pub pty_authority: bool,
+    #[serde(default)]
+    pub log_sink_provider: bool,
+    #[serde(default)]
+    pub log_sink_authority: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -63,6 +68,9 @@ impl Service {
                 ));
             }
         }
+        if self.log_sink_provider && !matches!(self.type_, ServiceType::Scheme(_)) {
+            return Err("log_sink_provider is only valid for scheme services".to_owned());
+        }
         Ok(())
     }
 
@@ -70,6 +78,7 @@ impl Service {
         &self,
         base_envs: &BTreeMap<String, OsString>,
         pty_authority_fd: &mut Option<RawFd>,
+        log_sink_authority_fd: &mut Option<RawFd>,
     ) {
         let mut command = Command::new(&self.cmd);
         command.args(self.args.iter().map(|arg| subst_env(arg)));
@@ -97,6 +106,16 @@ impl Service {
             None
         };
 
+        let handed_log_sink_authority = if self.log_sink_authority {
+            let taken = log_sink_authority_fd.take();
+            if let Some(fd) = taken {
+                unsafe { pass_fd(&mut command, "LOG_SINK_AUTHORITY_FD", fd) };
+            }
+            taken
+        } else {
+            None
+        };
+
         if let Some(priority) = self.priority {
             unsafe {
                 command.pre_exec(move || {
@@ -115,12 +134,18 @@ impl Service {
                 if let Some(fd) = handed_pty_authority {
                     unsafe { libc::close(fd) };
                 }
+                if let Some(fd) = handed_log_sink_authority {
+                    unsafe { libc::close(fd) };
+                }
                 eprintln!("init: failed to execute {:?}: {}", command, err);
                 return;
             }
         };
         drop(write_pipe);
         if let Some(fd) = handed_pty_authority {
+            unsafe { libc::close(fd) };
+        }
+        if let Some(fd) = handed_log_sink_authority {
             unsafe { libc::close(fd) };
         }
 
@@ -138,12 +163,13 @@ impl Service {
                 },
             },
             ServiceType::Scheme(scheme) => {
-                let mut new_fd = usize::MAX;
+                let mut new_fds = [usize::MAX; 2];
+                let mut received = 0usize;
 
-                loop {
+                for _ in 0..MAX_SCHEME_READY_EINTR {
                     match libredox::call::call_ro(
                         read_pipe.as_raw_fd() as usize,
-                        unsafe { plain::as_mut_bytes(&mut new_fd) },
+                        unsafe { plain::as_mut_bytes(&mut new_fds[..]) },
                         syscall::CallFlags::FD | syscall::CallFlags::FD_UPPER,
                         &[],
                     ) {
@@ -152,7 +178,10 @@ impl Service {
                             eprintln!("init: {command:?} exited without notifying readiness");
                             return;
                         }
-                        Ok(1) => break,
+                        Ok(n @ (1 | 2)) => {
+                            received = n;
+                            break;
+                        }
                         Ok(n) => {
                             eprintln!("init: incorrect amount of fds {n} returned");
                             return;
@@ -164,8 +193,44 @@ impl Service {
                     }
                 }
 
+                if received == 0 {
+                    eprintln!("init: {command:?} interrupted too many times waiting for readiness");
+                    return;
+                }
+
+                if received == 2 {
+                    let extra_fd = new_fds[1];
+                    if self.log_sink_provider && log_sink_authority_fd.is_none() {
+                        let lower = libredox::call::dup(extra_fd, &[]);
+                        let _ = libredox::call::close(extra_fd);
+                        match lower {
+                            Ok(fd) if fd <= RawFd::MAX as usize => {
+                                let raw = fd as RawFd;
+                                if unsafe { libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) }
+                                    == -1
+                                {
+                                    eprintln!(
+                                        "init: failed to set FD_CLOEXEC on log sink capability"
+                                    );
+                                    unsafe { libc::close(raw) };
+                                } else {
+                                    *log_sink_authority_fd = Some(raw);
+                                }
+                            }
+                            Ok(fd) => {
+                                let _ = libredox::call::close(fd);
+                            }
+                            Err(err) => {
+                                eprintln!("init: failed to duplicate log sink capability: {err}");
+                            }
+                        }
+                    } else {
+                        let _ = libredox::call::close(extra_fd);
+                    }
+                }
+
                 let current_namespace_fd = libredox::call::getns().expect("TODO");
-                libredox::call::register_scheme_to_ns(current_namespace_fd, scheme, new_fd)
+                libredox::call::register_scheme_to_ns(current_namespace_fd, scheme, new_fds[0])
                     .expect("TODO");
             }
             ServiceType::Oneshot => {

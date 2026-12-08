@@ -5,3 +5,4 @@ requires_weak = ["10_inputd.service", "20_vesad.service"]
 [service]
 cmd = "fbbootlogd"
 type = "notify"
+log_sink_authority = true

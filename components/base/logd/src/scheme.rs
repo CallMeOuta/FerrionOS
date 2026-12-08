@@ -166,7 +166,7 @@ impl ResourceSync for SchemeRoot {
 }
 
 #[derive(Debug)]
-struct AddSink;
+pub(crate) struct AddSink;
 
 impl ResourceSync for AddSink {
     type ResourceEnum = LogResource;
@@ -194,7 +194,7 @@ impl ResourceSync for AddSink {
     }
 
     fn fpath(&mut self, _scheme_data: &mut Self::SchemeData, w: &mut FpathWriter) -> Result<()> {
-        w.push_str("add_sink");
+        w.push_str("log-sink-authority");
         Ok(())
     }
 }

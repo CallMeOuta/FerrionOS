@@ -3,7 +3,7 @@ use std::rc::Rc;
 use redox_scheme::Socket;
 use scheme_utils::Blocking;
 
-use crate::scheme::{LogResource, LogScheme, LogSchemeData, SchemeRoot};
+use crate::scheme::{AddSink, LogResource, LogScheme, LogSchemeData, SchemeRoot};
 
 mod scheme;
 
@@ -15,9 +15,12 @@ fn daemon(daemon: daemon::SchemeDaemon) -> ! {
         LogSchemeData::new(socket.clone()),
         LogResource::SchemeRoot(SchemeRoot),
     );
+    let sink_cap_fd = scheme
+        .new_handle_fd(&socket, LogResource::AddSink(AddSink), 0)
+        .expect("logd: failed to create log sink capability");
     let handler = Blocking::new(&*socket, 16);
 
-    let _ = daemon.ready_sync_scheme(&socket, &mut scheme);
+    let _ = daemon.ready_sync_scheme_with_extra_fd(&socket, &mut scheme, sink_cap_fd);
 
     libredox::call::setrens(0, 0).expect("logd: failed to enter null namespace");
 
