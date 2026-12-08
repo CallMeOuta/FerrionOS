@@ -22,6 +22,23 @@
 ssize_t bw_raw_read(int fd, void *buf, size_t len, int *err_out);
 ssize_t bw_raw_pread(int fd, void *buf, size_t len, int64_t offset, int *err_out);
 pid_t bw_raw_waitpid(pid_t pid, int *status_out, int options, int *err_out);
+int bw_open_self_status(int *err_out);
+int bw_send_context_interrupt(int status_fd, int *err_out);
+int bw_raw_futex_wait(
+    int32_t *addr,
+    int32_t expected,
+    int has_deadline,
+    int64_t deadline_sec,
+    int32_t deadline_nsec,
+    int *err_out);
+int bw_raw_futex_wake(int32_t *addr, int32_t count, int *err_out);
+int bw_raw_nanosleep(
+    int64_t req_sec,
+    int32_t req_nsec,
+    int64_t *rem_sec,
+    int32_t *rem_nsec,
+    int *err_out);
+int bw_raw_event_read_timeout(int ep_fd, size_t timeout_ms, size_t *out_id, int *err_out);
 
 enum {
     RAW_SMOKE_EXIT_CODE = 42,
@@ -36,6 +53,22 @@ enum {
     CTRL_STOP_FALLBACK_MS = 500,
     CTRL_STOP_DONE_WAIT_MS = 1000,
     CTRL_STOP_WATCHDOG_S = 30,
+    CTRL_INTR_ROUNDS = 10,
+    CTRL_INTR_SEND_DELAY_MS = 30,
+    CTRL_INTR_COMPLETE_DELAY_MS = 80,
+    CTRL_INTR_TIMED_WAIT_MS = 150,
+    CTRL_INTR_ACK_WAIT_STEPS = 5000,
+    CTRL_INTR_WATCHDOG_S = 45,
+    CTRL_TIMED_STOP_ROUNDS = 5,
+    CTRL_TIMED_STOP_SHORT_WAIT_MS = 200,
+    CTRL_TIMED_STOP_SHORT_SEND_MS = 30,
+    CTRL_TIMED_STOP_SHORT_HOLD_MS = 40,
+    CTRL_TIMED_STOP_SHORT_MIN_MS = 140,
+    CTRL_TIMED_STOP_PAST_WAIT_MS = 80,
+    CTRL_TIMED_STOP_PAST_SEND_MS = 25,
+    CTRL_TIMED_STOP_PAST_HOLD_MS = 140,
+    CTRL_TIMED_STOP_MAX_MS = 5000,
+    CTRL_TIMED_STOP_WATCHDOG_S = 45,
     PARTA_ROUNDS = 50,
     PARTA_CONTROL_ROUNDS = 10,
     PARTA_EARLY_WAIT_MS = 200,
@@ -2147,6 +2180,472 @@ static int raw_ctrl_stop_entry(const char *arg) {
     return run_raw_ctrl_stop();
 }
 
+enum {
+    CTRL_INTR_PATH_PIPE = 1,
+    CTRL_INTR_PATH_WAITPID = 2,
+    CTRL_INTR_PATH_FUTEX = 3,
+    CTRL_INTR_PATH_NANOSLEEP = 4,
+    CTRL_INTR_PATH_EVENT = 5
+};
+
+typedef struct {
+    int status_fd;
+    int pipe_wfd;
+    int child_go_wfd;
+    int32_t futex_word;
+    atomic_int path_kind;
+    atomic_int round_req;
+    atomic_int round_ack;
+    atomic_int wait_done;
+    atomic_int child_released;
+    atomic_int stop;
+    atomic_int helper_err;
+} CtrlIntrState;
+
+static void *ctrl_intr_helper(void *arg) {
+    CtrlIntrState *st = (CtrlIntrState *)arg;
+    int done_id = 0;
+    for (int loop = 0; loop < MAX_HELPER_LOOPS && !atomic_load(&st->stop); loop++) {
+        int req_id = atomic_load(&st->round_req);
+        if (req_id <= done_id) {
+            sw_sleep_ms(1);
+            continue;
+        }
+        int kind = atomic_load(&st->path_kind);
+        sw_sleep_ms(CTRL_INTR_SEND_DELAY_MS);
+        int intr_err = 0;
+        if (bw_send_context_interrupt(st->status_fd, &intr_err) != 0) {
+            atomic_store(&st->helper_err, intr_err != 0 ? intr_err : EIO);
+        }
+        int64_t complete_at = monotonic_ns() + (int64_t)CTRL_INTR_COMPLETE_DELAY_MS * NS_PER_MS;
+        for (int step = 0; step < CTRL_INTR_ACK_WAIT_STEPS && !atomic_load(&st->stop); step++) {
+            if (atomic_load(&st->wait_done)) {
+                break;
+            }
+            if (monotonic_ns() >= complete_at) {
+                if (kind == CTRL_INTR_PATH_PIPE) {
+                    (void)write_one_byte(st->pipe_wfd, 1);
+                } else if (kind == CTRL_INTR_PATH_WAITPID) {
+                    if (atomic_exchange(&st->child_released, 1) == 0 && st->child_go_wfd >= 0) {
+                        (void)write_one_byte(st->child_go_wfd, 1);
+                    }
+                } else if (kind == CTRL_INTR_PATH_FUTEX) {
+                    __atomic_store_n(&st->futex_word, 1, __ATOMIC_RELEASE);
+                    int wake_err = 0;
+                    (void)bw_raw_futex_wake(&st->futex_word, 1, &wake_err);
+                }
+                break;
+            }
+            sw_sleep_ms(2);
+        }
+        done_id = req_id;
+        atomic_store(&st->round_ack, done_id);
+    }
+    return NULL;
+}
+
+static int ctrl_intr_wait_ack(CtrlIntrState *st, int expected) {
+    for (int i = 0; i < CTRL_INTR_ACK_WAIT_STEPS; i++) {
+        if (atomic_load(&st->round_ack) >= expected) {
+            return 0;
+        }
+        sw_sleep_ms(1);
+    }
+    return -1;
+}
+
+static int run_raw_ctrl_intr(void) {
+    int status_err = 0;
+    int status_fd = bw_open_self_status(&status_err);
+    if (status_fd < 0) {
+        fprintf(stderr, "BLOCKED-WAIT-ERROR ctrl_intr open self status failed errno=%d\n", status_err);
+        return 2;
+    }
+    int data_pfd[2] = {-1, -1};
+    if (pipe(data_pfd) != 0) {
+        fprintf(stderr, "BLOCKED-WAIT-ERROR ctrl_intr pipe failed errno=%d\n", errno);
+        (void)close(status_fd);
+        return 2;
+    }
+    int ep_fd = open("/scheme/event", O_RDWR | O_CLOEXEC);
+    if (ep_fd < 0) {
+        fprintf(stderr, "BLOCKED-WAIT-ERROR ctrl_intr event open failed errno=%d\n", errno);
+        (void)close(data_pfd[0]);
+        (void)close(data_pfd[1]);
+        (void)close(status_fd);
+        return 2;
+    }
+
+    CtrlIntrState st;
+    memset(&st, 0, sizeof(st));
+    st.status_fd = status_fd;
+    st.pipe_wfd = data_pfd[1];
+    st.child_go_wfd = -1;
+    atomic_init(&st.path_kind, 0);
+    atomic_init(&st.round_req, 0);
+    atomic_init(&st.round_ack, 0);
+    atomic_init(&st.wait_done, 0);
+    atomic_init(&st.child_released, 0);
+    atomic_init(&st.stop, 0);
+    atomic_init(&st.helper_err, 0);
+
+    pthread_t helper_tid;
+    if (pthread_create(&helper_tid, NULL, ctrl_intr_helper, &st) != 0) {
+        fprintf(stderr, "BLOCKED-WAIT-ERROR ctrl_intr pthread_create failed\n");
+        (void)close(ep_fd);
+        (void)close(data_pfd[0]);
+        (void)close(data_pfd[1]);
+        (void)close(status_fd);
+        return 2;
+    }
+
+    const int path_kinds[5] = {
+        CTRL_INTR_PATH_PIPE,
+        CTRL_INTR_PATH_WAITPID,
+        CTRL_INTR_PATH_FUTEX,
+        CTRL_INTR_PATH_NANOSLEEP,
+        CTRL_INTR_PATH_EVENT
+    };
+    const char *path_names[5] = {
+        "pipe",
+        "waitpid",
+        "futex",
+        "nanosleep",
+        "event"
+    };
+
+    int req_id = 0;
+    int total_other = 0;
+    int sync_err = 0;
+
+    for (int p = 0; p < 5 && !sync_err; p++) {
+        int kind = path_kinds[p];
+        int ok = 0;
+        int eintr = 0;
+        int other = 0;
+
+        for (int r = 0; r < CTRL_INTR_ROUNDS; r++) {
+            int child_go_pfd[2] = {-1, -1};
+            pid_t child = -1;
+            if (kind == CTRL_INTR_PATH_WAITPID) {
+                if (pipe(child_go_pfd) != 0) {
+                    sync_err = 1;
+                    break;
+                }
+                child = fork();
+                if (child < 0) {
+                    (void)close(child_go_pfd[0]);
+                    (void)close(child_go_pfd[1]);
+                    sync_err = 1;
+                    break;
+                }
+                if (child == 0) {
+                    (void)close(child_go_pfd[1]);
+                    char b = 0;
+                    (void)read_one_byte(child_go_pfd[0], &b);
+                    (void)close(child_go_pfd[0]);
+                    _exit(0);
+                }
+                (void)close(child_go_pfd[0]);
+                child_go_pfd[0] = -1;
+                st.child_go_wfd = child_go_pfd[1];
+                atomic_store(&st.child_released, 0);
+            } else if (kind == CTRL_INTR_PATH_FUTEX) {
+                __atomic_store_n(&st.futex_word, 0, __ATOMIC_RELEASE);
+            }
+
+            req_id++;
+            atomic_store(&st.wait_done, 0);
+            atomic_store(&st.path_kind, kind);
+            atomic_store(&st.round_req, req_id);
+
+            int saved_errno = 0;
+            if (kind == CTRL_INTR_PATH_PIPE) {
+                char b = 0;
+                ssize_t n = bw_raw_read(data_pfd[0], &b, 1, &saved_errno);
+                atomic_store(&st.wait_done, 1);
+                if (n == -1 && saved_errno == EINTR) {
+                    eintr++;
+                } else if (n == 1) {
+                    ok++;
+                } else {
+                    other++;
+                }
+            } else if (kind == CTRL_INTR_PATH_WAITPID) {
+                int wst = 0;
+                pid_t got = bw_raw_waitpid(child, &wst, 0, &saved_errno);
+                atomic_store(&st.wait_done, 1);
+                if (got == -1 && saved_errno == EINTR) {
+                    eintr++;
+                } else if (got == child && WIFEXITED(wst) && WEXITSTATUS(wst) == 0) {
+                    ok++;
+                } else {
+                    other++;
+                }
+            } else if (kind == CTRL_INTR_PATH_FUTEX) {
+                int rc = bw_raw_futex_wait(&st.futex_word, 0, 0, 0, 0, &saved_errno);
+                atomic_store(&st.wait_done, 1);
+                if (rc == -1 && saved_errno == EINTR) {
+                    eintr++;
+                } else if (rc == 0) {
+                    ok++;
+                } else {
+                    other++;
+                }
+            } else if (kind == CTRL_INTR_PATH_NANOSLEEP) {
+                int64_t rem_s = 0;
+                int32_t rem_ns = 0;
+                int rc = bw_raw_nanosleep(
+                    0,
+                    (int32_t)(CTRL_INTR_TIMED_WAIT_MS * NS_PER_MS),
+                    &rem_s,
+                    &rem_ns,
+                    &saved_errno);
+                atomic_store(&st.wait_done, 1);
+                if (rc == -1 && saved_errno == EINTR) {
+                    eintr++;
+                } else if (rc == 0) {
+                    ok++;
+                } else {
+                    other++;
+                }
+            } else {
+                size_t out_id = 0;
+                int rc = bw_raw_event_read_timeout(
+                    ep_fd,
+                    (size_t)CTRL_INTR_TIMED_WAIT_MS,
+                    &out_id,
+                    &saved_errno);
+                atomic_store(&st.wait_done, 1);
+                if (rc == -1 && saved_errno == EINTR) {
+                    eintr++;
+                } else if (rc == 0) {
+                    ok++;
+                } else {
+                    other++;
+                }
+            }
+
+            if (ctrl_intr_wait_ack(&st, req_id) != 0) {
+                sync_err = 1;
+            }
+            if (kind == CTRL_INTR_PATH_PIPE) {
+                drain_pipe_nonblock(data_pfd[0]);
+            } else if (kind == CTRL_INTR_PATH_WAITPID) {
+                if (atomic_exchange(&st.child_released, 1) == 0 && child_go_pfd[1] >= 0) {
+                    (void)write_one_byte(child_go_pfd[1], 1);
+                }
+                if (child_go_pfd[1] >= 0) {
+                    (void)close(child_go_pfd[1]);
+                }
+                st.child_go_wfd = -1;
+                if (child > 0) {
+                    (void)sw_reap_child(child);
+                }
+            }
+            if (sync_err) {
+                break;
+            }
+        }
+
+        total_other += other;
+        printf("BLOCKED-WAIT-CTRL-INTR path=%s rounds=%d ok=%d eintr=%d other=%d\n",
+               path_names[p], CTRL_INTR_ROUNDS, ok, eintr, other);
+        fflush(stdout);
+    }
+
+    atomic_store(&st.stop, 1);
+    (void)pthread_join(helper_tid, NULL);
+    (void)close(ep_fd);
+    (void)close(data_pfd[0]);
+    (void)close(data_pfd[1]);
+    (void)close(status_fd);
+    int helper_err = atomic_load(&st.helper_err);
+    return (!sync_err && helper_err == 0 && total_other == 0) ? 0 : 1;
+}
+
+static int raw_ctrl_intr_entry(const char *arg) {
+    (void)arg;
+    return run_raw_ctrl_intr();
+}
+
+enum {
+    CTRL_TIMED_PATH_NANOSLEEP = 1,
+    CTRL_TIMED_PATH_FUTEX = 2,
+    CTRL_TIMED_PATH_EVENT = 3
+};
+
+static int run_raw_ctrl_timed_stop(void) {
+    int sync_pfd[2] = {-1, -1};
+    int done_pfd[2] = {-1, -1};
+    int ack_pfd[2] = {-1, -1};
+    if (pipe(sync_pfd) != 0 || pipe(done_pfd) != 0 || pipe(ack_pfd) != 0) {
+        fprintf(stderr, "BLOCKED-WAIT-ERROR ctrl_timed_stop pipe failed errno=%d\n", errno);
+        return 2;
+    }
+    int ep_fd = open("/scheme/event", O_RDWR | O_CLOEXEC);
+    if (ep_fd < 0) {
+        fprintf(stderr, "BLOCKED-WAIT-ERROR ctrl_timed_stop event open failed errno=%d\n", errno);
+        (void)close(sync_pfd[0]);
+        (void)close(sync_pfd[1]);
+        (void)close(done_pfd[0]);
+        (void)close(done_pfd[1]);
+        (void)close(ack_pfd[0]);
+        (void)close(ack_pfd[1]);
+        return 2;
+    }
+
+    pid_t parent = getpid();
+    pid_t ctrl = fork();
+    if (ctrl < 0) {
+        fprintf(stderr, "BLOCKED-WAIT-ERROR ctrl_timed_stop fork failed errno=%d\n", errno);
+        (void)close(ep_fd);
+        return 2;
+    }
+    if (ctrl == 0) {
+        (void)close(ep_fd);
+        (void)close(sync_pfd[1]);
+        (void)close(done_pfd[1]);
+        (void)close(ack_pfd[0]);
+        int total = CTRL_TIMED_STOP_ROUNDS * 6;
+        for (int r = 0; r < total; r++) {
+            char mode = 0;
+            if (read_one_byte(sync_pfd[0], &mode) != 0) {
+                _exit(1);
+            }
+            int send_ms = (mode == 'S') ? CTRL_TIMED_STOP_SHORT_SEND_MS : CTRL_TIMED_STOP_PAST_SEND_MS;
+            int hold_ms = (mode == 'S') ? CTRL_TIMED_STOP_SHORT_HOLD_MS : CTRL_TIMED_STOP_PAST_HOLD_MS;
+            sw_sleep_ms(send_ms);
+            if (kill(parent, SIGSTOP) != 0) {
+                _exit(1);
+            }
+            sw_sleep_ms(hold_ms);
+            if (kill(parent, SIGCONT) != 0) {
+                _exit(1);
+            }
+            char tok = 0;
+            if (read_one_byte(done_pfd[0], &tok) != 0) {
+                _exit(1);
+            }
+            if (write_one_byte(ack_pfd[1], 'A') != 0) {
+                _exit(1);
+            }
+        }
+        (void)close(sync_pfd[0]);
+        (void)close(done_pfd[0]);
+        (void)close(ack_pfd[1]);
+        _exit(0);
+    }
+
+    (void)close(sync_pfd[0]);
+    (void)close(done_pfd[0]);
+    (void)close(ack_pfd[1]);
+
+    const char *mode_names[2] = {"short", "past"};
+    const char mode_bytes[2] = {'S', 'P'};
+    const int wait_ms_by_mode[2] = {CTRL_TIMED_STOP_SHORT_WAIT_MS, CTRL_TIMED_STOP_PAST_WAIT_MS};
+    const int path_kinds[3] = {
+        CTRL_TIMED_PATH_NANOSLEEP,
+        CTRL_TIMED_PATH_FUTEX,
+        CTRL_TIMED_PATH_EVENT
+    };
+    const char *path_names[3] = {"nanosleep", "futex", "event"};
+
+    int32_t futex_word = 0;
+    int sync_err = 0;
+    int total_other = 0;
+
+    for (int m = 0; m < 2 && !sync_err; m++) {
+        int is_short = (m == 0);
+        int wait_ms = wait_ms_by_mode[m];
+        for (int p = 0; p < 3 && !sync_err; p++) {
+            int kind = path_kinds[p];
+            int ok = 0;
+            int eintr = 0;
+            int early = 0;
+            int other = 0;
+
+            for (int r = 0; r < CTRL_TIMED_STOP_ROUNDS; r++) {
+                if (write_one_byte(sync_pfd[1], mode_bytes[m]) != 0) {
+                    sync_err = 1;
+                    break;
+                }
+                int64_t t0 = monotonic_ns();
+                int saved_errno = 0;
+                int rc = -1;
+                int is_timeout = 0;
+                if (kind == CTRL_TIMED_PATH_NANOSLEEP) {
+                    int64_t rem_s = 0;
+                    int32_t rem_ns = 0;
+                    rc = bw_raw_nanosleep(
+                        0,
+                        (int32_t)(wait_ms * NS_PER_MS),
+                        &rem_s,
+                        &rem_ns,
+                        &saved_errno);
+                    is_timeout = (rc == 0);
+                } else if (kind == CTRL_TIMED_PATH_FUTEX) {
+                    struct timespec abstime = ns_to_timespec(t0 + (int64_t)wait_ms * NS_PER_MS);
+                    rc = bw_raw_futex_wait(
+                        &futex_word,
+                        0,
+                        1,
+                        (int64_t)abstime.tv_sec,
+                        (int32_t)abstime.tv_nsec,
+                        &saved_errno);
+                    is_timeout = (rc == -1 && saved_errno == ETIMEDOUT);
+                } else {
+                    size_t out_id = 0;
+                    rc = bw_raw_event_read_timeout(ep_fd, (size_t)wait_ms, &out_id, &saved_errno);
+                    is_timeout = (rc == 0);
+                }
+                int64_t elapsed_ms = (monotonic_ns() - t0) / NS_PER_MS;
+
+                if (write_one_byte(done_pfd[1], '1') != 0) {
+                    sync_err = 1;
+                    break;
+                }
+                char ack = 0;
+                if (read_one_byte(ack_pfd[0], &ack) != 0) {
+                    sync_err = 1;
+                    break;
+                }
+
+                if (rc == -1 && saved_errno == EINTR) {
+                    eintr++;
+                } else if (is_timeout) {
+                    if (elapsed_ms > CTRL_TIMED_STOP_MAX_MS) {
+                        other++;
+                    } else if (is_short && elapsed_ms < CTRL_TIMED_STOP_SHORT_MIN_MS) {
+                        early++;
+                    } else {
+                        ok++;
+                    }
+                } else {
+                    other++;
+                }
+            }
+
+            total_other += other;
+            printf("BLOCKED-WAIT-CTRL-TIMED-STOP mode=%s path=%s rounds=%d ok=%d eintr=%d early=%d other=%d\n",
+                   mode_names[m], path_names[p], CTRL_TIMED_STOP_ROUNDS, ok, eintr, early, other);
+            fflush(stdout);
+        }
+    }
+
+    (void)close(ep_fd);
+    (void)close(sync_pfd[1]);
+    (void)close(done_pfd[1]);
+    (void)close(ack_pfd[0]);
+    int ctrl_rc = sw_reap_child(ctrl);
+    return (!sync_err && ctrl_rc == 0 && total_other == 0) ? 0 : 1;
+}
+
+static int raw_ctrl_timed_stop_entry(const char *arg) {
+    (void)arg;
+    return run_raw_ctrl_timed_stop();
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "BLOCKED-WAIT-ERROR usage: blocked-wait-probe [--zero-dev|--zero-read|--rand-read|--uds-ping|--disk-read <path>|--stop-cont <pid>|--signal-wait|<disk-path>]\n");
@@ -2201,6 +2700,9 @@ int main(int argc, char **argv) {
 
     int rc_ctrl_sig = run_in_child("CTRLSIG", CTRL_SIG_WATCHDOG_S, raw_ctrl_sig_entry, NULL);
     int rc_ctrl_stop = run_in_child("CTRLSTOP", CTRL_STOP_WATCHDOG_S, raw_ctrl_stop_entry, NULL);
+    int rc_ctrl_intr = run_in_child("CTRLINTR", CTRL_INTR_WATCHDOG_S, raw_ctrl_intr_entry, NULL);
+    int rc_ctrl_timed_stop = run_in_child(
+        "CTRLTIMEDSTOP", CTRL_TIMED_STOP_WATCHDOG_S, raw_ctrl_timed_stop_entry, NULL);
     int rc_a = run_in_child("A", PARTA_WATCHDOG_S, part_a_entry, NULL);
     int rc_a2 = run_in_child("A2", PARTA2_WATCHDOG_S, part_a2_entry, NULL);
     int rc_c1 = run_in_child("C1", PART_WATCHDOG_S, part_c1_entry, NULL);
@@ -2210,10 +2712,11 @@ int main(int argc, char **argv) {
     int rc_bidle = run_in_child("BIDLE", PART_WATCHDOG_S, part_bidle_entry, NULL);
     int rc_bpump = run_in_child("BPUMP", PART_WATCHDOG_S, part_bpump_entry, NULL);
 
-    printf("BLOCKED-WAIT-DONE rc_smoke=%d rc_ctrl_sig=%d rc_ctrl_stop=%d rc_a=%d rc_a2=%d rc_c1=%d rc_c2=%d rc_bctrl=%d rc_b=%d rc_bidle=%d rc_bpump=%d\n",
-           rc_smoke, rc_ctrl_sig, rc_ctrl_stop, rc_a, rc_a2, rc_c1, rc_c2, rc_bctrl, rc_b, rc_bidle, rc_bpump);
+    printf("BLOCKED-WAIT-DONE rc_smoke=%d rc_ctrl_sig=%d rc_ctrl_stop=%d rc_ctrl_intr=%d rc_ctrl_timed_stop=%d rc_a=%d rc_a2=%d rc_c1=%d rc_c2=%d rc_bctrl=%d rc_b=%d rc_bidle=%d rc_bpump=%d\n",
+           rc_smoke, rc_ctrl_sig, rc_ctrl_stop, rc_ctrl_intr, rc_ctrl_timed_stop, rc_a, rc_a2, rc_c1, rc_c2, rc_bctrl, rc_b, rc_bidle, rc_bpump);
     fflush(stdout);
     return (rc_smoke == 0 && rc_ctrl_sig == 0 && rc_ctrl_stop == 0
+            && rc_ctrl_intr == 0 && rc_ctrl_timed_stop == 0
             && rc_a == 0 && rc_a2 == 0 && rc_c1 == 0 && rc_c2 == 0
             && rc_bctrl == 0 && rc_b == 0 && rc_bidle == 0 && rc_bpump == 0) ? 0 : 1;
 }

@@ -2661,6 +2661,34 @@ def test_blocked_wait(vm, args):
         else None
     )
 
+    ctrl_intr = {}
+    for match in re.finditer(
+        r"(?m)^BLOCKED-WAIT-CTRL-INTR path=(\S+) rounds=(\d+) ok=(\d+) eintr=(\d+) other=(\d+)$",
+        probe_text,
+    ):
+        ctrl_intr[match.group(1)] = {
+            "rounds": int(match.group(2)),
+            "ok": int(match.group(3)),
+            "eintr": int(match.group(4)),
+            "other": int(match.group(5)),
+        }
+
+    ctrl_timed_stop = {}
+    for match in re.finditer(
+        r"(?m)^BLOCKED-WAIT-CTRL-TIMED-STOP mode=(\S+) path=(\S+) rounds=(\d+) "
+        r"ok=(\d+) eintr=(\d+) early=(\d+) other=(\d+)$",
+        probe_text,
+    ):
+        ctrl_timed_stop[f"{match.group(1)}_{match.group(2)}"] = {
+            "mode": match.group(1),
+            "path": match.group(2),
+            "rounds": int(match.group(3)),
+            "ok": int(match.group(4)),
+            "eintr": int(match.group(5)),
+            "early": int(match.group(6)),
+            "other": int(match.group(7)),
+        }
+
     part_a_match = re.search(
         r"(?m)^BLOCKED-WAIT-PARTA early_rounds=(\d+) early_ok=(\d+) early_eintr=(\d+) "
         r"early_data=(\d+) early_other=(\d+) early_min_ms=(-?\d+) early_max_ms=(-?\d+) "
@@ -2892,6 +2920,8 @@ def test_blocked_wait(vm, args):
         "raw_smoke": raw_smoke,
         "ctrl_sig": ctrl_sig,
         "ctrl_stop": ctrl_stop,
+        "ctrl_intr": ctrl_intr,
+        "ctrl_timed_stop": ctrl_timed_stop,
         "part_a": part_a,
         "part_a2": part_a2,
         "part_c1": part_c1,
@@ -2913,9 +2943,27 @@ def test_blocked_wait(vm, args):
             f"bctrl={part_bctrl} b={part_b} bidle={part_bidle} bpump={part_bpump} "
             f"warnings={warnings} exit={probe_exit} post_spawn_ok={post_spawn_ok}; see {vm.out}"
         )
+    ctrl_intr_summary = ",".join(
+        f"{p}:{ctrl_intr[p]['eintr']}/{ctrl_intr[p]['rounds']}"
+        for p in ("pipe", "waitpid", "futex", "nanosleep", "event")
+        if p in ctrl_intr
+    )
+    ctrl_timed_stop_summary = ",".join(
+        f"{k}:{ctrl_timed_stop[k]['eintr']}/{ctrl_timed_stop[k]['rounds']}"
+        for k in (
+            "short_nanosleep",
+            "short_futex",
+            "short_event",
+            "past_nanosleep",
+            "past_futex",
+            "past_event",
+        )
+        if k in ctrl_timed_stop
+    )
     return True, (
         f"raw_smoke=ok ctrl_sig={ctrl_sig['raw_eintr']}/{ctrl_sig['rounds']} "
-        f"ctrl_stop=raw:{ctrl_stop['raw_eintr']}/{ctrl_stop['rounds']},libc:{ctrl_stop['libc_eintr']}/{ctrl_stop['rounds']}; "
+        f"ctrl_stop=raw:{ctrl_stop['raw_eintr']}/{ctrl_stop['rounds']},libc:{ctrl_stop['libc_eintr']}/{ctrl_stop['rounds']} "
+        f"ctrl_intr_eintr=[{ctrl_intr_summary}] ctrl_timed_stop_eintr=[{ctrl_timed_stop_summary}]; "
         f"part_a early_eintr=0/50 early_data=50/50 ctrl_eintr=0/10; "
         f"part_a2 bcast_eintr=0/50 bcast_data=50/50 ctrl_eintr=0/10; bctrl=0/200; 0 deaths, 0 spurious EINTR "
         f"(c1={part_c1['armed_ok']}/{part_c1['rounds']} eintr=0 fb={part_c1['fb_eintr']} stale={part_c1['stale_eintr']}; "
@@ -2923,7 +2971,7 @@ def test_blocked_wait(vm, args):
         f"b={part_b['armed_ok']}/{part_b['rounds']} eintr=0 fb={part_b['fb_eintr']} stale={part_b['stale_eintr']}; "
         f"bidle={part_bidle['armed_ok']}/{part_bidle['rounds']} eintr=0 fb={part_bidle['fb_eintr']} stale={part_bidle['stale_eintr']}; "
         f"bpump={part_bpump['armed_ok']}/{part_bpump['rounds']} eintr=0 fb={part_bpump['fb_eintr']} stale={part_bpump['stale_eintr']}); "
-        f"stale_eintr tracks kernel issue 40 (reported, not failing); "
+        f"stale_eintr, ctrl_intr and ctrl_timed_stop track kernel issues 31 and 40 (informational, not failing); "
         f"warnings={warnings}; {elapsed_s}s; see {vm.out}"
     )
 
