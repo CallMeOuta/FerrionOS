@@ -14463,6 +14463,52 @@ def test_log_sink(vm, args):
     return True, summary
 
 
+def test_stack_info(vm, args):
+    """Logs in as `user` and runs static and dynamic stack-info probes, checking that pthread_getattr_np [base, base+size) (size <= 64 MiB) contains main/frame locals and worker local, that top - sizeof(uintptr_t) is readable on both threads, and that dynamic DSO constructor getauxval(AT_PAGESZ, AT_SECURE) succeeds (use --config desktop)."""
+    if not user_bash(vm, args.timeout):
+        return False, "no user Bash prompt after login"
+    cmd = (
+        "rc=0; "
+        "/usr/bin/stack-info-probe-static || rc=1; "
+        "/usr/bin/stack-info-probe-dynamic || rc=1; "
+        "(exit $rc)"
+    )
+    status, out = fenced_run(vm, cmd, 60, tag="stack-info", shell="bash")
+    (vm.out / "stack-info.txt").write_text(out)
+    if status is None:
+        return False, f"stack-info check did not complete within 60s; see {vm.out / 'stack-info.txt'}"
+    lines = [line.strip() for line in out.splitlines() if line.strip().startswith("STACK_INFO ")]
+    expected = [
+        ("static", "main", "local"),
+        ("static", "main", "frame"),
+        ("static", "main", "top"),
+        ("static", "worker", "local"),
+        ("static", "worker", "top"),
+        ("dynamic", "main", "local"),
+        ("dynamic", "main", "frame"),
+        ("dynamic", "main", "top"),
+        ("dynamic", "worker", "local"),
+        ("dynamic", "worker", "top"),
+        ("dynamic", "ctor", "getauxval"),
+    ]
+    row_status = {}
+    ctor_line = None
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 5 and parts[4] in ("PASS", "FAIL"):
+            row_status[(parts[1], parts[2], parts[3])] = (parts[4], line)
+            if parts[2] == "ctor" and parts[3] == "getauxval":
+                ctor_line = line
+    missing = [k for k in expected if k not in row_status]
+    failed = [k for k in expected if k in row_status and row_status[k][0] != "PASS"]
+    ctor_note = f"; {ctor_line}" if ctor_line else "; ctor getauxval line missing"
+    if status == 0 and not missing and not failed:
+        return True, f"11/11 stack-info rows passed (static+dynamic main local/frame/top, worker local/top, dynamic ctor getauxval){ctor_note}; see {vm.out / 'stack-info.txt'}"
+    bad_variants = sorted({k[0] for k in failed + missing})
+    bad_items = [f"{v}:{t}:{a}({row_status[(v, t, a)][0] if (v, t, a) in row_status else 'MISSING'})" for v, t, a in failed + missing]
+    return False, f"failing variant(s)={','.join(bad_variants)} ({', '.join(bad_items)}, exit {status}){ctor_note}; see {vm.out / 'stack-info.txt'}"
+
+
 TESTS = {"boot": test_boot, "shells": test_shells, "logout": test_logout, "ls-loop": test_ls_loop,
          "signal-handle": test_signal_handle, "tiocsctty": test_tiocsctty, "sigwinch": test_sigwinch,
          "exec-sig": test_exec_sig, "log-sink": test_log_sink,
@@ -14508,6 +14554,7 @@ TESTS["fdtable-race"] = test_fdtable_race
 TESTS["fork-filetable"] = test_fork_filetable
 TESTS["exec-handles"] = test_exec_handles
 TESTS["thread-exit-handles"] = test_thread_exit_handles
+TESTS["stack-info"] = test_stack_info
 TESTS["dlopen-tls-threads"] = test_dlopen_tls_threads
 TESTS["forcekill-wakeup"] = test_forcekill_wakeup
 TESTS["sigkill-exit"] = test_sigkill_exit

@@ -1,0 +1,30 @@
+[package]
+description = "Verifies pthread_getattr_np main and worker thread stack bounds for static and dynamic builds"
+
+[build]
+template = "custom"
+dependencies = [
+    "relibc",
+]
+script = """
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin" "${COOKBOOK_STAGE}/usr/lib"
+${CC} ${CFLAGS} -std=gnu17 -O2 -Wall -Wextra -Werror -pthread -static \
+    -DSTACK_INFO_VARIANT=\\"static\\" \
+    -isystem "${COOKBOOK_SYSROOT}/usr/include" \
+    -o "${COOKBOOK_STAGE}/usr/bin/stack-info-probe-static" \
+    "${COOKBOOK_RECIPE}/stack-info-probe.c" -L"${COOKBOOK_SYSROOT}/lib" ${LDFLAGS}
+DYNAMIC_INIT
+${CC} ${CFLAGS} -std=gnu17 -O2 -Wall -Wextra -Werror -fPIC -shared \
+    -Wl,-soname,libstack_info_ctor.so \
+    -isystem "${COOKBOOK_SYSROOT}/usr/include" \
+    -o "${COOKBOOK_STAGE}/usr/lib/libstack_info_ctor.so" \
+    "${COOKBOOK_RECIPE}/stack-info-ctor.c" ${LDFLAGS}
+${CC} ${CFLAGS} -std=gnu17 -O2 -Wall -Wextra -Werror -pthread \
+    -DSTACK_INFO_VARIANT=\\"dynamic\\" \
+    -DSTACK_INFO_HAS_CTOR=1 \
+    -isystem "${COOKBOOK_SYSROOT}/usr/include" \
+    -o "${COOKBOOK_STAGE}/usr/bin/stack-info-probe-dynamic" \
+    "${COOKBOOK_RECIPE}/stack-info-probe.c" \
+    -L"${COOKBOOK_STAGE}/usr/lib" -Wl,-rpath-link,"${COOKBOOK_STAGE}/usr/lib" \
+    -lstack_info_ctor ${LDFLAGS}
+"""

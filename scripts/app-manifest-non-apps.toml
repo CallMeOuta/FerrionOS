@@ -258,6 +258,9 @@ reason = "In-OS test probe for process-handle signal checks."
 [non_app.spawn-failure-probe]
 reason = "In-OS test probe for posix_spawn failure cleanup checks."
 
+[non_app.stack-info-probe]
+reason = "In-OS test probe for pthread stack bounds checks."
+
 [non_app.thread-exit-handles-probe]
 reason = "In-OS test probe for thread-exit and CONSUME handle cleanup checks."
 
