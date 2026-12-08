@@ -1,0 +1,22 @@
+[package]
+name = "disk-cipher-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Host benchmark of FerrionOS disk cipher crates at 4 KiB blocks"
+
+[dependencies]
+aes = "=0.8.4"
+aes-gcm = "=0.10.3"
+chacha20poly1305 = "=0.10.1"
+xts-mode = "=0.5.1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(aes_force_soft)",
+    "cfg(polyval_force_soft)",
+    "cfg(chacha20_force_soft)",
+] }
+
+[workspace]

@@ -15,3 +15,5 @@
 {"rule": "rust-crypto-token", "subject": "components/redoxfs/src/key.rs", "detail": "token Aes128", "count": 8}
 {"rule": "rust-crypto-token", "subject": "components/redoxfs/src/key.rs", "detail": "token Xts128", "count": 3}
 {"rule": "rust-crypto-token", "subject": "components/relibc/Cargo.toml", "detail": "crate md-5", "count": 1}
+{"rule": "rust-crypto-token", "subject": "scripts/disk-cipher-bench/src/main.rs", "detail": "token Aes128", "count": 7}
+{"rule": "rust-crypto-token", "subject": "scripts/disk-cipher-bench/src/main.rs", "detail": "token Xts128", "count": 5}

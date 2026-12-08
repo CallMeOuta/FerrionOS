@@ -124,7 +124,7 @@ FORBIDDEN_RUST_CRATES = frozenset({
     "md-5",
 })
 
-RUST_SCAN_ROOTS = ("src", "components", "recipes", "sim")
+RUST_SCAN_ROOTS = ("src", "components", "recipes", "sim", "scripts")
 
 SHIPPED_CONFIG_SUFFIXES = frozenset({
     ".cnf",
