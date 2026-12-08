@@ -29,6 +29,14 @@ FRAME_POLL_INTERVAL_S = 0.5
 MAX_JSON_SCAN_MATCHES = 128
 DIFF_MIN_POINTS = 32
 BACK_TO_BACK_SIZE = (1600, 900)
+BACK_TO_BACK_STEPS = (
+    (0.0, (1440, 900)),
+    (0.002, (1680, 1050)),
+    (0.005, (1280, 720)),
+    (0.010, BACK_TO_BACK_SIZE),
+)
+B2B_SERIAL_TIMEOUT_S = 10
+B2B_OUTPUT_POLL_LIMIT = 12
 
 
 def summary(samples):
@@ -218,9 +226,9 @@ def run_wm_display_heads(args, out, vm_cls, root_shell, run_status):
                 _, raw = guest_run("ferrion-wm msg --json workspaces")
                 return parse_json_list(raw)
 
-            def poll_outputs(pred):
+            def poll_outputs(pred, limit=OUTPUT_POLL_LIMIT):
                 last = {}
-                for _ in range(OUTPUT_POLL_LIMIT):
+                for _ in range(limit):
                     last = query_outputs()
                     if pred(last):
                         return last, True
@@ -371,39 +379,76 @@ def run_wm_display_heads(args, out, vm_cls, root_shell, run_status):
                         break
                     time.sleep(WINDOW_POLL_INTERVAL_S)
 
-            since_b2b = vm.mark()
-            for gap_s in (0.0, 0.002, 0.005, 0.010):
-                send_head_sizes_back_to_back(sockets[1], ((0, 0), BACK_TO_BACK_SIZE), gap_s=gap_s)
-            b2b_logged = vm.wait_serial(
-                rf"virtio-gpu: display 1 \({BACK_TO_BACK_SIZE[0]}x{BACK_TO_BACK_SIZE[1]}px\)",
-                30,
-                since_b2b,
-            )
-            b2b_outputs, b2b_ipc_ok = poll_outputs(
-                lambda o: output_current_size(o.get("Virtual-1", {})) == HEAD_SIZES[0]
-                and output_current_size(o.get("Virtual-2", {})) == BACK_TO_BACK_SIZE
-            )
-            record["phases"]["back_to_back_outputs"] = {
-                k: output_current_size(v) for k, v in sorted(b2b_outputs.items())
-            }
+            b2b_steps = []
+            b2b_passed = 0
+            b2b_last_outputs = {}
+            for gap_s, target_size in BACK_TO_BACK_STEPS:
+                since_step = vm.mark()
+                send_head_sizes_back_to_back(
+                    sockets[1], ((0, 0), target_size), gap_s=gap_s
+                )
+                step_logged = bool(
+                    vm.wait_serial(
+                        rf"virtio-gpu: display 1 \({target_size[0]}x{target_size[1]}px\)",
+                        B2B_SERIAL_TIMEOUT_S,
+                        since_step,
+                    )
+                )
+                step_outputs, step_ipc_ok = poll_outputs(
+                    lambda o, target=target_size: output_current_size(
+                        o.get("Virtual-1", {})
+                    )
+                    == HEAD_SIZES[0]
+                    and output_current_size(o.get("Virtual-2", {})) == target,
+                    limit=B2B_OUTPUT_POLL_LIMIT if step_logged else 2,
+                )
+                b2b_last_outputs = {
+                    k: output_current_size(v) for k, v in sorted(step_outputs.items())
+                }
+                step_ok = step_logged and step_ipc_ok
+                if step_ok:
+                    b2b_passed += 1
+                b2b_steps.append(
+                    {
+                        "gap_s": gap_s,
+                        "target": list(target_size),
+                        "logged": step_logged,
+                        "ipc_ok": step_ipc_ok,
+                        "outputs": b2b_last_outputs,
+                    }
+                )
+                if not step_logged:
+                    problems.append(
+                        f"b2b gap={gap_s}s: guest did not log display 1 {target_size[0]}x{target_size[1]}px"
+                    )
+                if not step_ipc_ok:
+                    problems.append(
+                        f"b2b gap={gap_s}s: Virtual-2 mismatch (expected {target_size}): {b2b_last_outputs}"
+                    )
+                if not step_ok and gap_s != BACK_TO_BACK_STEPS[-1][0]:
+                    since_recover = vm.mark()
+                    set_head_size(sockets[1], *HOTPLUG_SIZE)
+                    vm.wait_serial(
+                        rf"virtio-gpu: display 1 \({HOTPLUG_SIZE[0]}x{HOTPLUG_SIZE[1]}px\)",
+                        B2B_SERIAL_TIMEOUT_S,
+                        since_recover,
+                    )
+                    poll_outputs(
+                        lambda o: output_current_size(o.get("Virtual-2", {}))
+                        == HOTPLUG_SIZE,
+                        limit=B2B_OUTPUT_POLL_LIMIT,
+                    )
+            record["phases"]["back_to_back_steps"] = b2b_steps
+            record["phases"]["back_to_back_outputs"] = b2b_last_outputs
             b2b_h1, b2b_h1_ok = wait_size_and_pred(vm, 1, BACK_TO_BACK_SIZE, desktop_drawn)
             b2b_h1.save_png(out / "b2b-head1.png")
-            if not b2b_logged:
-                problems.append(
-                    f"guest did not log display 1 {BACK_TO_BACK_SIZE[0]}x{BACK_TO_BACK_SIZE[1]}px after back-to-back hotplug"
-                )
-            if not b2b_ipc_ok:
-                problems.append(
-                    f"Virtual-2 mismatch after back-to-back off+on (expected {BACK_TO_BACK_SIZE}): "
-                    f"{record['phases']['back_to_back_outputs']}"
-                )
             if not b2b_h1_ok:
                 problems.append(
                     f"head 1 not drawn at {BACK_TO_BACK_SIZE} after back-to-back off+on "
                     f"(got {b2b_h1.width}x{b2b_h1.height})"
                 )
             notes.append(
-                f"b2b: logged={bool(b2b_logged)} ipc={b2b_ipc_ok} "
+                f"b2b: steps={b2b_passed}/{len(BACK_TO_BACK_STEPS)} "
                 f"Virtual-2={b2b_h1.width}x{b2b_h1.height} ok={b2b_h1_ok}"
             )
 
