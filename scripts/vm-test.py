@@ -6632,6 +6632,272 @@ def test_rand_seed(vm, args):
     return True, "; ".join(notes)
 
 
+SEEDED_KEYS_TEST_PUBKEY = (
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBSLEaOAtn986kfOtEBtGiPEqLNPabrGKtiyZB+4/cR5 ferrion-test-pubkey"
+)
+
+
+def test_seeded_keys(vm, args):
+    """Refuses long-term key generation in ssh-keygen and OpenSSL key-making apps while unseeded, keeps libcrypto RNG usable, and succeeds when seeded (x86_64 KVM)."""
+    log_lines = []
+    report = {"jitter": {}, "seeded": {}}
+
+    def login_root(target_vm, label):
+        if not target_vm.wait_serial(r"login: ", args.timeout):
+            return f"{label}: no serial login"
+        target_vm.type("root\n")
+        if not target_vm.wait_serial(r"(?i)password: ", 20):
+            return f"{label}: no password prompt"
+        target_vm.type("password\n")
+        if not target_vm.wait_serial(r"root:.*# ", 20):
+            return f"{label}: root shell did not start"
+        return None
+
+    def run_ion_script(target_vm, label, lines, timeout=120):
+        script_lines = list(lines) + ["echo SK-DONE-42"]
+        since = target_vm.mark()
+        target_vm.type(f"head -n {len(script_lines)} > /tmp/sk.ion\n")
+        if not target_vm.wait_serial(rf"head -n {len(script_lines)} > /tmp/sk\.ion", 15, since):
+            return None, f"{label}: head upload prompt did not echo"
+        time.sleep(0.2)
+        since_up = target_vm.mark()
+        for line in script_lines:
+            target_vm.type(line + "\n")
+            time.sleep(0.02)
+        if not target_vm.wait_serial(r"root:.*# ", 30, since_up):
+            return None, f"{label}: script upload did not return to prompt"
+        since_run = target_vm.mark()
+        target_vm.type("ion /tmp/sk.ion\n")
+        found = target_vm.wait_serial(r"(?s)ion /tmp/sk\.ion\r?\n(.*?)\r?\nSK-DONE-42", timeout, since_run)
+        if not found:
+            return None, f"{label}: ion script did not reach SK-DONE-42 within {timeout}s"
+        out = found.group(1).replace("\r", "")
+        log_lines.append(f"=== {label} ===\n{out}")
+        return out, None
+
+    def parse_sections(out):
+        sections = {}
+        pattern = re.compile(r"(?ms)^SKB (\S+)\n(.*?)SKE \1 (\d+)$")
+        for match in pattern.finditer(out):
+            sections[match.group(1)] = (int(match.group(3)), match.group(2))
+        return sections
+
+    def has_refusal_text(text):
+        low = text.lower()
+        return "/scheme/rand/status" in low and ("virtio-rng" in low or "hardware" in low)
+
+    key_cases = [
+        ("ssh-keygen", "ssh-keygen-ed25519", 'ssh-keygen -t ed25519 -N "" -f /tmp/t_ssh',
+         ["/tmp/t_ssh", "/tmp/t_ssh.pub"], "ssh-keygen -l -f /tmp/t_ssh.pub"),
+        ("ssh-keygen", "ssh-keygen-A", "mkdir -p /tmp/hostroot/etc/ssh; ssh-keygen -A -f /tmp/hostroot",
+         [], None),
+        ("openssl", "openssl-genpkey", "openssl genpkey -algorithm ed25519 -out /tmp/t_pkey.pem",
+         ["/tmp/t_pkey.pem"], "openssl pkey -in /tmp/t_pkey.pem -noout"),
+        ("openssl", "openssl-genrsa", "openssl genrsa -out /tmp/t_rsa.pem 2048",
+         ["/tmp/t_rsa.pem"], "openssl pkey -in /tmp/t_rsa.pem -noout"),
+        ("openssl", "openssl-gendsa", "openssl gendsa -out /tmp/t_gendsa.pem /tmp/dsa.param",
+         ["/tmp/t_gendsa.pem"], "openssl pkey -in /tmp/t_gendsa.pem -noout"),
+        ("openssl", "openssl-ecparam-genkey",
+         "openssl ecparam -name prime256v1 -genkey -noout -out /tmp/t_ec.pem",
+         ["/tmp/t_ec.pem"], "openssl pkey -in /tmp/t_ec.pem -noout"),
+        ("openssl", "openssl-dsaparam-genkey",
+         "openssl dsaparam -in /tmp/dsa.param -genkey -noout -out /tmp/t_dsa.pem",
+         ["/tmp/t_dsa.pem"], "openssl pkey -in /tmp/t_dsa.pem -noout"),
+        ("openssl", "openssl-req-newkey",
+         "openssl req -newkey ed25519 -nodes -batch -subj /CN=t -keyout /tmp/t_req.key -out /tmp/t_req.csr",
+         ["/tmp/t_req.key", "/tmp/t_req.csr"], "openssl pkey -in /tmp/t_req.key -noout"),
+        ("openssl", "openssl-rand", "openssl rand -out /tmp/t_rand.bin 32",
+         ["/tmp/t_rand.bin"], "test -s /tmp/t_rand.bin"),
+    ]
+
+    def add_step(lines, tag, cmd):
+        lines.append(f"echo SKB {tag}")
+        lines.append(cmd)
+        lines.append(f"echo SKE {tag} $?")
+
+    problems = []
+
+    err = login_root(vm, "jitter")
+    if err:
+        return False, err
+
+    jitter_lines = []
+    add_step(jitter_lines, "status", "cat /scheme/rand/status")
+    add_step(jitter_lines, "dsaparam-only", "openssl dsaparam -out /tmp/dsa.param 1024")
+    for _, cid, cmd, out_paths, _ in key_cases:
+        add_step(jitter_lines, cid, cmd)
+        for idx, path in enumerate(out_paths):
+            add_step(jitter_lines, f"{cid}-e{idx}", f"test -e {path}")
+        if cid == "ssh-keygen-A":
+            add_step(jitter_lines, "hostdir", "ls -A /tmp/hostroot/etc/ssh")
+    add_step(jitter_lines, "enc",
+             "openssl enc -aes-256-cbc -pbkdf2 -pass pass:x -in /etc/os-release -out /tmp/x.enc")
+    add_step(jitter_lines, "enc-s", "test -s /tmp/x.enc")
+    add_step(jitter_lines, "dgst", "openssl dgst -sha256 /etc/os-release")
+    add_step(jitter_lines, "curves", "openssl ecparam -list_curves")
+    add_step(jitter_lines, "ssh-l",
+             f"printf '%s\\n' '{SEEDED_KEYS_TEST_PUBKEY}' > /tmp/fixed.pub; ssh-keygen -l -f /tmp/fixed.pub")
+
+    jitter_out, err = run_ion_script(vm, "jitter", jitter_lines, timeout=180)
+    vm.kill()
+    if err:
+        (vm.out / "seeded-keys.txt").write_text("\n\n".join(log_lines) + "\n")
+        return False, err
+
+    jsec = parse_sections(jitter_out)
+    status_rc, status_txt = jsec.get("status", (None, ""))
+    first = status_txt.splitlines()[0].strip() if status_txt.splitlines() else ""
+    report["jitter"]["status"] = first
+    if status_rc != 0 or first != "seeded: no":
+        return False, f"jitter boot: expected seeded: no, got {first!r} (rc={status_rc})"
+    sources = re.search(r"(?m)^sources: (.*)$", status_txt)
+    source_names = sources.group(1).split() if sources else []
+    if any(name in source_names for name in ("rdseed", "rdrand", "firmware")):
+        return False, f"jitter boot: unexpected hardware/firmware source in {source_names}"
+
+    rc_dp = jsec.get("dsaparam-only", (None, ""))[0]
+    report["jitter"]["dsaparam_only_rc"] = rc_dp
+    if rc_dp != 0:
+        problems.append(f"jitter: ungated dsaparam param-only failed rc={rc_dp}")
+
+    jitter_tool_counts = {"ssh-keygen": [0, 0], "openssl": [0, 0]}
+    jitter_results = {}
+    for tool, cid, _, out_paths, _ in key_cases:
+        jitter_tool_counts[tool][1] += 1
+        rc, out = jsec.get(cid, (None, ""))
+        leaked = [path for idx, path in enumerate(out_paths) if jsec.get(f"{cid}-e{idx}", (None, ""))[0] == 0]
+        hostdir_entries = []
+        if cid == "ssh-keygen-A":
+            _, ls_out = jsec.get("hostdir", (None, ""))
+            hostdir_entries = [line.strip() for line in ls_out.splitlines() if line.strip()]
+        msg_ok = has_refusal_text(out)
+        case_ok = (rc is not None and rc != 0 and msg_ok and not leaked and not hostdir_entries)
+        jitter_results[cid] = {
+            "rc": rc, "refusal_msg": msg_ok, "leaked_files": leaked,
+            "hostdir_entries": hostdir_entries, "ok": case_ok,
+        }
+        if case_ok:
+            jitter_tool_counts[tool][0] += 1
+        else:
+            problems.append(
+                f"jitter {cid}: rc={rc} msg_ok={msg_ok} leaked={leaked} hostdir={hostdir_entries}"
+            )
+    report["jitter"]["cases"] = jitter_results
+
+    rc_enc = jsec.get("enc", (None, ""))[0]
+    rc_enc_s = jsec.get("enc-s", (None, ""))[0]
+    rc_dgst = jsec.get("dgst", (None, ""))[0]
+    rc_curves = jsec.get("curves", (None, ""))[0]
+    rc_pub = jsec.get("ssh-l", (None, ""))[0]
+    report["jitter"]["non_keygen"] = {
+        "enc_rc": rc_enc, "enc_nonempty_rc": rc_enc_s,
+        "dgst_rc": rc_dgst, "curves_rc": rc_curves, "ssh_l_rc": rc_pub,
+    }
+    if rc_enc != 0 or rc_enc_s != 0:
+        problems.append(f"jitter: libcrypto RNG proof openssl enc failed rc={rc_enc} nonempty_rc={rc_enc_s}")
+    if rc_dgst != 0:
+        problems.append(f"jitter: openssl dgst failed rc={rc_dgst}")
+    if rc_curves != 0:
+        problems.append(f"jitter: openssl ecparam -list_curves failed rc={rc_curves}")
+    if rc_pub != 0:
+        problems.append(f"jitter: ssh-keygen -l failed rc={rc_pub}")
+
+    seeded_out_dir = vm.out / "seeded"
+    seeded_out_dir.mkdir(parents=True, exist_ok=True)
+    seeded_vm = VM(args, seeded_out_dir, qemu_flags=RAND_FIRMWARE)
+    seeded_tool_counts = {"ssh-keygen": [0, 0], "openssl": [0, 0]}
+    seeded_results = {}
+    try:
+        err = login_root(seeded_vm, "seeded")
+        if err:
+            problems.append(err)
+        else:
+            seeded_lines = []
+            add_step(seeded_lines, "status", "cat /scheme/rand/status")
+            add_step(seeded_lines, "dsaparam-only", "openssl dsaparam -out /tmp/dsa.param 1024")
+            for _, cid, cmd, out_paths, verify_cmd in key_cases:
+                add_step(seeded_lines, cid, cmd)
+                for idx, path in enumerate(out_paths):
+                    add_step(seeded_lines, f"{cid}-s{idx}", f"test -s {path}")
+                if verify_cmd is not None:
+                    add_step(seeded_lines, f"{cid}-v", verify_cmd)
+                if cid == "ssh-keygen-A":
+                    add_step(seeded_lines, "host-sha1", "sha256sum /tmp/hostroot/etc/ssh/*")
+                    add_step(seeded_lines, "host-a2", "ssh-keygen -A -f /tmp/hostroot")
+                    add_step(seeded_lines, "host-sha2", "sha256sum /tmp/hostroot/etc/ssh/*")
+            seeded_txt, err = run_ion_script(seeded_vm, "seeded", seeded_lines, timeout=180)
+            seeded_vm.kill()
+            if err:
+                problems.append(err)
+            else:
+                ssec = parse_sections(seeded_txt)
+                s_rc, status2 = ssec.get("status", (None, ""))
+                first2 = status2.splitlines()[0].strip() if status2.splitlines() else ""
+                report["seeded"]["status"] = first2
+                if s_rc != 0 or first2 != "seeded: yes":
+                    problems.append(f"seeded boot: expected seeded: yes, got {first2!r} (rc={s_rc})")
+                sources2 = re.search(r"(?m)^sources: (.*)$", status2)
+                source_names2 = sources2.group(1).split() if sources2 else []
+                if "firmware" not in source_names2:
+                    problems.append(f"seeded boot: firmware source missing in {source_names2}")
+
+                rc_dp2 = ssec.get("dsaparam-only", (None, ""))[0]
+                report["seeded"]["dsaparam_only_rc"] = rc_dp2
+                if rc_dp2 != 0:
+                    problems.append(f"seeded: dsaparam param-only failed rc={rc_dp2}")
+
+                for tool, cid, _, out_paths, verify_cmd in key_cases:
+                    seeded_tool_counts[tool][1] += 1
+                    rc, _ = ssec.get(cid, (None, ""))
+                    missing = [
+                        path for idx, path in enumerate(out_paths)
+                        if ssec.get(f"{cid}-s{idx}", (None, ""))[0] != 0
+                    ]
+                    verify_rc = 0 if verify_cmd is None else ssec.get(f"{cid}-v", (None, ""))[0]
+                    noop_ok = True
+                    if cid == "ssh-keygen-A" and rc == 0:
+                        rc_h1, h1 = ssec.get("host-sha1", (None, ""))
+                        rc_a2, _ = ssec.get("host-a2", (None, ""))
+                        rc_h2, h2 = ssec.get("host-sha2", (None, ""))
+                        h1_lines = [line.strip() for line in h1.splitlines() if line.strip()]
+                        h2_lines = [line.strip() for line in h2.splitlines() if line.strip()]
+                        noop_ok = (
+                            rc_h1 == 0 and rc_a2 == 0 and rc_h2 == 0
+                            and bool(h1_lines) and h1_lines == h2_lines
+                        )
+                        report["seeded"]["ssh_keygen_A_noop"] = {
+                            "rc_second": rc_a2, "files": len(h1_lines), "unchanged": h1_lines == h2_lines,
+                        }
+                    case_ok = (rc == 0 and not missing and verify_rc == 0 and noop_ok)
+                    seeded_results[cid] = {
+                        "rc": rc, "missing": missing, "verify_rc": verify_rc, "noop_ok": noop_ok, "ok": case_ok,
+                    }
+                    if case_ok:
+                        seeded_tool_counts[tool][0] += 1
+                    else:
+                        problems.append(
+                            f"seeded {cid}: rc={rc} missing={missing} verify_rc={verify_rc} noop_ok={noop_ok}"
+                        )
+                report["seeded"]["cases"] = seeded_results
+    finally:
+        seeded_vm.close()
+
+    (vm.out / "seeded-keys.txt").write_text("\n\n".join(log_lines) + "\n")
+    (vm.out / "seeded-keys.json").write_text(json.dumps(report, indent=2) + "\n")
+
+    summary = (
+        f"jitter(seeded: no) ssh-keygen {jitter_tool_counts['ssh-keygen'][0]}/{jitter_tool_counts['ssh-keygen'][1]} "
+        f"openssl {jitter_tool_counts['openssl'][0]}/{jitter_tool_counts['openssl'][1]} "
+        f"(enc rc={rc_enc}); "
+        f"seeded(seeded: yes) ssh-keygen {seeded_tool_counts['ssh-keygen'][0]}/{seeded_tool_counts['ssh-keygen'][1]} "
+        f"openssl {seeded_tool_counts['openssl'][0]}/{seeded_tool_counts['openssl'][1]}; "
+        f"see {vm.out / 'seeded-keys.txt'}"
+    )
+    if problems:
+        return False, f"{summary} | FAILURES: {'; '.join(problems)}"
+    return True, summary
+
+
 def test_ferrion_cli(vm, args):
     """Root runs ferrion status and shell list; search refuses with no package source (exit 6); with a source on the host naming one package of this build's repo/, signed by the build's key, search, install and remove work and the installed program runs (x86_64 desktop)."""
     scratch = Path(tempfile.mkdtemp(prefix="ferrion-vm-test-repo-"))
@@ -13550,6 +13816,7 @@ TESTS = {"boot": test_boot, "shells": test_shells, "logout": test_logout, "ls-lo
          "login-file-scope": test_login_file_scope, "screenshots": test_screenshots,
          "tpm": test_tpm, "lockdown": test_lockdown, "login-namespace": test_login_namespace,
          "dev-parity": test_dev_parity, "firefox-headless": test_firefox_headless, "rand-seed": test_rand_seed,
+         "seeded-keys": test_seeded_keys,
          "firefox-cjk": test_firefox_cjk,
          "ferrion-run": test_ferrion_run,
          "app-undeclared": test_app_undeclared,
@@ -15732,7 +15999,9 @@ def main():
                     ok, note = OWN_IMAGE[name](args, out)
                 else:
                     vm = VM(run_args, out, tpm=name == "tpm", make=make,
-                            qemu_flags=RAND_FIRMWARE if name == "rand-seed" else "")
+                            qemu_flags=(RAND_FIRMWARE if name == "rand-seed"
+                                        else RAND_NO_CPU if name == "seeded-keys"
+                                        else ""))
                     ok, note = TESTS[name](vm, run_args)
                 verdict = "PASS" if ok else "FAIL"
             except Blocked as error:

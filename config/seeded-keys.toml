@@ -1,0 +1,8 @@
+include = ["minimal.toml"]
+
+[general]
+filesystem_size = 256
+
+[packages]
+openssh = "source"
+openssl3 = "source"

@@ -26,6 +26,7 @@ COOKBOOK_CONFIGURE_FLAGS+=(
     --disable-utmpx
 )
 export CFLAGS+=" -DSYSTEMD_NOTIFY=1"
+export LIBS+=" -lcrypto"
 cookbook_configure
 mv "${COOKBOOK_STAGE}"/usr/sbin/sshd "${COOKBOOK_STAGE}"/usr/bin/sshd
 rmdir "${COOKBOOK_STAGE}"/usr/sbin
