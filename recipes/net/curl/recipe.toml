@@ -13,6 +13,7 @@ dependencies = [
     "nghttp2",
     "openssl3",
     "zlib",
+    "zstd",
 ]
 cmakeflags = [
     "-DCURL_DISABLE_FTP=On",
@@ -23,6 +24,8 @@ cmakeflags = [
     "-DUSE_NGHTTP2=On",
     "-DCURL_USE_OPENSSL=On",
     "-DCURL_USE_LIBPSL=Off",
+    "-DCURL_ZSTD=On",
+    "-DCURL_BROTLI=Off",
 ]
 
 [package]
