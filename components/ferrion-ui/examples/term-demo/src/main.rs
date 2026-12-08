@@ -15,6 +15,9 @@ use serde_json::{Value, json};
 
 const MAX_PTY_WAIT_POLLS: usize = 500;
 const PTY_POLL_SLICE: Duration = Duration::from_millis(10);
+const SIGWINCH_TRAP_WAIT: Duration = Duration::from_secs(4);
+const SIGWINCH_DELIVERY_WAIT: Duration = Duration::from_secs(4);
+const MAX_SIGWINCH_ATTEMPTS: usize = 8;
 const SIGINT_MARKER_WAIT: Duration = Duration::from_secs(4);
 const SIGINT_PGRP_WAIT: Duration = Duration::from_secs(4);
 const SIGINT_RELEASE_WAIT: Duration = Duration::from_secs(4);
@@ -228,26 +231,99 @@ fn run_pty_signals_check(shell: &str, out_path: &str) -> i32 {
         );
     }
 
-    if let Err(e) = pty.write_all(b"trap 'printf \"\\n%s%s\\n\" RUNE_TERM_ WINCH_OK' WINCH\n") {
+    if let Err(e) = pty.write_all(
+        b"trap 'printf \"\\n%s%s\\n\" RUNE_TERM_ WINCH_OK' WINCH; printf '%s%s\\n' RUNE_TERM_ TRAP_SET\n",
+    ) {
         record("sigwinch", false, e.to_string());
     } else {
-        std::thread::sleep(Duration::from_millis(150));
-        match pty.resize(60, 18) {
-            Ok(()) => {
-                term.resize(60, 18);
-                std::thread::sleep(Duration::from_millis(150));
-                let _ = pty
-                    .write_all(b"printf '%s%s\\n' RUNE_TERM_ POST_WINCH\n")
-                    .ok();
-                let winch_found = drain_pty_until(
-                    &pty,
-                    &mut term,
-                    "RUNE_TERM_WINCH_OK",
-                    Duration::from_secs(4),
-                );
-                record("sigwinch", winch_found, format!("found={winch_found}"));
+        let trap_start = rune::time::now();
+        let trap_set = drain_pty_until(&pty, &mut term, "RUNE_TERM_TRAP_SET", SIGWINCH_TRAP_WAIT);
+        let trap_ms = trap_start.elapsed().as_millis();
+        if !trap_set {
+            record(
+                "sigwinch",
+                false,
+                format!(
+                    "trap marker timeout: found=false eof={} elapsed_ms={trap_ms}",
+                    pty.is_eof()
+                ),
+            );
+        } else {
+            match pty.resize(60, 18) {
+                Ok(()) => {
+                    term.resize(60, 18);
+                    let winch_start = rune::time::now();
+                    let mut winch_found = false;
+                    let mut attempts: usize = 0;
+                    let mut last_marker = String::from("none");
+                    let mut write_err: Option<String> = None;
+                    for attempt in 1..=MAX_SIGWINCH_ATTEMPTS {
+                        if winch_start.elapsed() >= SIGWINCH_DELIVERY_WAIT || pty.is_eof() {
+                            break;
+                        }
+                        attempts = attempt;
+                        let post_marker = format!("RUNE_TERM_POST_WINCH_{attempt}");
+                        let post_cmd =
+                            format!("printf '%s%s_%d\\n' RUNE_TERM_ POST_WINCH {attempt}\n");
+                        if let Err(e) = pty.write_all(post_cmd.as_bytes()) {
+                            write_err = Some(e.to_string());
+                            break;
+                        }
+                        let mut got_post_marker = false;
+                        for _ in 0..MAX_PTY_WAIT_POLLS {
+                            for chunk in pty.try_read_chunks(64) {
+                                term.feed(&chunk);
+                            }
+                            let lines = term.screen().text_lines();
+                            if lines.iter().any(|l| l.contains("RUNE_TERM_WINCH_OK")) {
+                                winch_found = true;
+                                last_marker = "RUNE_TERM_WINCH_OK".to_owned();
+                                break;
+                            }
+                            if lines.iter().any(|l| l.contains(&post_marker)) {
+                                got_post_marker = true;
+                                last_marker = post_marker.clone();
+                                break;
+                            }
+                            if pty.is_eof() || winch_start.elapsed() >= SIGWINCH_DELIVERY_WAIT {
+                                break;
+                            }
+                            std::thread::sleep(PTY_POLL_SLICE);
+                        }
+                        if winch_found || !got_post_marker {
+                            break;
+                        }
+                    }
+                    let winch_ms = winch_start.elapsed().as_millis();
+                    if let Some(e) = write_err {
+                        record(
+                            "sigwinch",
+                            false,
+                            format!(
+                                "post-winch write: {e} trap_ms={trap_ms} attempts={attempts} last_marker={last_marker} elapsed_ms={winch_ms}"
+                            ),
+                        );
+                    } else if winch_found {
+                        record(
+                            "sigwinch",
+                            true,
+                            format!(
+                                "found=true trap_ms={trap_ms} winch_ms={winch_ms} attempts={attempts}"
+                            ),
+                        );
+                    } else {
+                        record(
+                            "sigwinch",
+                            false,
+                            format!(
+                                "found=false trap_ms={trap_ms} attempts={attempts} last_marker={last_marker} eof={} elapsed_ms={winch_ms}",
+                                pty.is_eof()
+                            ),
+                        );
+                    }
+                }
+                Err(e) => record("sigwinch", false, format!("resize failed: {e}")),
             }
-            Err(e) => record("sigwinch", false, format!("resize failed: {e}")),
         }
     }
 
