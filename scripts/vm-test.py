@@ -14341,9 +14341,131 @@ def test_exec_sig(vm, args):
     return False, f"exit {status}, passed {len(passed)}/{len(expected)}: {detail}; see {vm.out / 'exec-sig.txt'}"
 
 
+LOGD_FLOOD_LINES = 1000
+LOGD_MEM_GROWTH_LIMIT_BYTES = 2 * 1024 * 1024
+
+
+def _parse_sys_mem_bytes(line):
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(GB|MB|KB|B)\b", line)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2)
+    scale = {"B": 1, "KB": 1024, "MB": 1024 * 1024, "GB": 1024 * 1024 * 1024}[unit]
+    return int(val * scale)
+
+
+def test_log_sink(vm, args):
+    """Log sinks are attached only by the console and log writer; each line carries the sender's identity."""
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, f"no serial login prompt within {args.timeout}s"
+    vm.type("user\n")
+    if not vm.wait_serial(r"(?:user:[^\r\n]*\$|bash-[0-9.]+\$|>) ", 30):
+        return False, "no user shell prompt"
+
+    u_cmd = (
+        'if (exec 3>/scheme/log/add_sink) 2>/dev/null; then echo USER_ADD_SINK=OPEN; else echo USER_ADD_SINK=REFUSED; fi; '
+        'echo "LOG-SINK-USER-NAMED-$$" > /scheme/log/init; '
+        'echo "LOG-SINK-USER-PLAIN-$$" > /scheme/log; '
+        'echo "USER_PID=$$"; '
+        'echo "USER_STAT=$(stat -c %s /scheme/log 2>/dev/null || echo ERR)"'
+    )
+    u_st, u_out = fenced_run(vm, u_cmd, 30, tag="log-sink-user", shell="bash_shlex")
+    if u_st != 0:
+        return False, f"user phase failed (exit {u_st}): {u_out.strip()[-240:]}"
+
+    since = vm.mark()
+    vm.type("exit\n")
+    if not vm.wait_serial(r"login: ", 30, since):
+        return False, "no second login prompt for root"
+    since = vm.mark()
+    vm.type("root\n")
+    if not vm.wait_serial(r"[Pp]assword:", 20, since):
+        return False, "no root password prompt"
+    since = vm.mark()
+    vm.type("password\n")
+    if not vm.wait_serial(r"(?:root:[^\r\n]*#|bash-[0-9.]+#|#) ", 30, since):
+        return False, "no root shell prompt"
+
+    r_cmd = (
+        'if (exec 3>/scheme/log/add_sink) 2>/dev/null; then echo ROOT_ADD_SINK=OPEN; else echo ROOT_ADD_SINK=REFUSED; fi; '
+        'echo "LOG-SINK-ROOT-NAMED-$$" > /scheme/log/init; '
+        'echo "ROOT_PID=$$"; '
+        'echo "ROOT_STAT=$(stat -c %s /scheme/log 2>/dev/null || echo ERR)"; '
+        'echo "LOG_CAP_COUNT=$(grep -c log-sink-authority /scheme/sys/iostat || true)"; '
+        'echo "PTY_CAP_COUNT=$(grep -c pty-authority /scheme/sys/iostat || true)"; '
+        'echo "MEM_BEFORE=$(grep -w logd /scheme/sys/context | head -n 1)"; '
+        f'exec 3>/scheme/log; for ((i=0;i<{LOGD_FLOOD_LINES};i++)); do printf "LOG-FLOOD-%04d\\n" "$i" >&3; done; exec 3>&-; '
+        'echo "MEM_AFTER=$(grep -w logd /scheme/sys/context | head -n 1)"'
+    )
+    r_st, r_out = fenced_run(vm, r_cmd, 60, tag="log-sink-root", shell="bash_shlex")
+    serial = vm.text(0)
+    (vm.out / "log-sink.txt").write_text(f"=== USER ===\n{u_out}\n=== ROOT ===\n{r_out}\n")
+    if r_st != 0:
+        return False, f"root phase failed (exit {r_st}): {r_out.strip()[-240:]}"
+
+    u_pid_m = re.search(r"USER_PID=(\d+)", u_out)
+    r_pid_m = re.search(r"ROOT_PID=(\d+)", r_out)
+    if not u_pid_m or not r_pid_m:
+        return False, f"missing pid markers; see {vm.out / 'log-sink.txt'}"
+    u_pid = u_pid_m.group(1)
+    r_pid = r_pid_m.group(1)
+
+    u_sink = "USER_ADD_SINK=REFUSED" in u_out
+    r_sink = "ROOT_ADD_SINK=REFUSED" in r_out
+    u_stat = re.search(r"USER_STAT=(\S+)", u_out)
+    r_stat = re.search(r"ROOT_STAT=(\S+)", r_out)
+    log_cap = re.search(r"LOG_CAP_COUNT=(\d+)", r_out)
+    pty_cap = re.search(r"PTY_CAP_COUNT=(\d+)", r_out)
+    mem_b_m = re.search(r"MEM_BEFORE=(.*)", r_out)
+    mem_a_m = re.search(r"MEM_AFTER=(.*)", r_out)
+    mem_b = _parse_sys_mem_bytes(mem_b_m.group(1)) if mem_b_m else None
+    mem_a = _parse_sys_mem_bytes(mem_a_m.group(1)) if mem_a_m else None
+    mem_delta = (mem_a - mem_b) if (mem_a is not None and mem_b is not None) else None
+
+    u_named_ok = f"pid={u_pid} uid=1000 [init]: LOG-SINK-USER-NAMED-{u_pid}" in serial
+    u_plain_ok = f"pid={u_pid} uid=1000: LOG-SINK-USER-PLAIN-{u_pid}" in serial
+    r_named_ok = f"pid={r_pid} uid=0 [init]: LOG-SINK-ROOT-NAMED-{r_pid}" in serial
+    fb_ok = ("fbbootlogd: mapped display" in serial) or ("fbbootlogd: No display present yet" in serial)
+
+    failures = []
+    if not u_sink:
+        failures.append("user add_sink not refused")
+    if not r_sink:
+        failures.append("root add_sink not refused")
+    if not u_stat or u_stat.group(1) != "0":
+        failures.append(f"user stat={u_stat.group(1) if u_stat else None}")
+    if not r_stat or r_stat.group(1) != "1":
+        failures.append(f"root stat={r_stat.group(1) if r_stat else None}")
+    if not log_cap or log_cap.group(1) != "0":
+        failures.append(f"log_cap_count={log_cap.group(1) if log_cap else None}")
+    if not pty_cap or pty_cap.group(1) != "1":
+        failures.append(f"pty_cap_count={pty_cap.group(1) if pty_cap else None}")
+    if not u_named_ok:
+        failures.append("user named line not stamped")
+    if not u_plain_ok:
+        failures.append("user plain line not stamped")
+    if not r_named_ok:
+        failures.append("root named line not stamped")
+    if not fb_ok:
+        failures.append("fbbootlogd boot log missing")
+    if mem_delta is None or mem_delta >= LOGD_MEM_GROWTH_LIMIT_BYTES:
+        failures.append(f"logd mem delta={mem_delta} (before={mem_b} after={mem_a})")
+
+    summary = (
+        f"add_sink refused(u={u_sink},r={r_sink}), stat(u={u_stat.group(1) if u_stat else None},"
+        f"r={r_stat.group(1) if r_stat else None}), caps(log={log_cap.group(1) if log_cap else None},"
+        f"pty={pty_cap.group(1) if pty_cap else None}), stamped(u_named={u_named_ok},u_plain={u_plain_ok},"
+        f"r_named={r_named_ok}), fbbootlogd={fb_ok}, mem_delta={mem_delta}B; see {vm.out / 'log-sink.txt'}"
+    )
+    if failures:
+        return False, f"{', '.join(failures)} ({summary})"
+    return True, summary
+
+
 TESTS = {"boot": test_boot, "shells": test_shells, "logout": test_logout, "ls-loop": test_ls_loop,
          "signal-handle": test_signal_handle, "tiocsctty": test_tiocsctty, "sigwinch": test_sigwinch,
-         "exec-sig": test_exec_sig,
+         "exec-sig": test_exec_sig, "log-sink": test_log_sink,
          "login-file-scope": test_login_file_scope, "screenshots": test_screenshots,
          "tpm": test_tpm, "lockdown": test_lockdown, "login-namespace": test_login_namespace,
          "dev-parity": test_dev_parity, "firefox-headless": test_firefox_headless, "rand-seed": test_rand_seed,
