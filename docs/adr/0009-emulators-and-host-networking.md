@@ -18,6 +18,7 @@ Status: accepted
 - Venus and vhost-user devices need the guest's RAM shared with the host renderer or `virtiofsd`, and the NUMA memory device must be exactly as large as `-m`; one memory backend serves every share.
 - `net=redir` forwards host port 8022 to the guest's ssh on 22, 8080 to 8083 to web servers, and 64126 to FerrionOS's own gdbserver.
 - `disk=ata` on aarch64 and x86_64 attaches the disks to an AHCI controller, which FerrionOS drives with `ahcid`.
+- `rng` defaults to `yes`, attaching `-device virtio-rng-pci` last after the disk devices so existing PCI slots stay unchanged (set `rng=no` for an unseeded guest; `BOARD=raspi3bp` forces `rng:=no` because `raspi3b` has no PCI bus). On x86_64, guests started through `make qemu`, with and without KVM, are seeded from the host through `virtio-rng` and the firmware; seeding on aarch64 and riscv64gc is not shown.
 
 ### Cloud Hypervisor
 
@@ -41,7 +42,7 @@ Status: accepted
 
 ## Where
 
-- `mk/qemu.mk`: `QEMU_BASE_DIR`, `uefi`, `kvm`, `QEMU_ON_WINDOWS`, `redoxer`, the `share`/Venus memory backend, `net=redir`, `disk=ata`
+- `mk/qemu.mk`: `QEMU_BASE_DIR`, `uefi`, `kvm`, `QEMU_ON_WINDOWS`, `redoxer`, the `share`/Venus memory backend, `net=redir`, `disk=ata`, `rng`
 - `mk/ch.mk`: `CH_VERSION`, `CH_FIRMWARE_VERSION`, `ch_download`, `ch-check`, `ch`, `ch-shutdown`, `CH_TAP`, `CH_PASST_SOCK`
 - `mk/virtiofs.mk`: `VIRTIOFSD`, `VIRTIOFS_RUN`
 - `scripts/virtiofs-run.sh`, `scripts/passt-run.sh`, `scripts/ch-tap-setup.sh`, `scripts/network-boot.sh`

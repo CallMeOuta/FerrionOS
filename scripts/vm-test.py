@@ -6542,23 +6542,22 @@ def test_firefox_window(vm, args):
 
 # `make qemu` appends -cpu host after QEMUFLAGS, so a -cpu option there is overridden.
 RAND_NO_CPU = "-global host-x86_64-cpu.rdrand=off -global host-x86_64-cpu.rdseed=off"
-RAND_FIRMWARE = RAND_NO_CPU + " -device virtio-rng-pci"
 
 
 def test_rand_seed(vm, args):
     """Two boots differ with firmware RNG only, jitter only, and the host CPU RNG; status distinguishes seeded from jitter-only output (x86_64 KVM)."""
     # OVMF supplies EFI_RNG_PROTOCOL with RDRAND or virtio-rng, but not with neither.
     # Compare before checking status so an older image fails on repeated output, not a missing file.
-    cases = [("firmware", RAND_FIRMWARE, True), ("jitter", RAND_NO_CPU, False), ("cpu", "", True)]
+    cases = [("firmware", RAND_NO_CPU, (), True), ("jitter", RAND_NO_CPU, ("rng=no",), False), ("cpu", "", (), True)]
     notes = []
-    for case, flags, seeded in cases:
+    for case, flags, case_make, seeded in cases:
         samples, statuses, logs = [], [], []
         for boot in range(2):
             current = vm
             if case != "firmware" or boot != 0:
                 out = vm.out / f"{case}-{boot + 1}"
                 out.mkdir(parents=True, exist_ok=True)
-                current = VM(args, out, qemu_flags=flags)
+                current = VM(args, out, qemu_flags=flags, make=case_make)
             try:
                 if not current.wait_serial(r"login: ", args.timeout):
                     return False, f"{case} boot {boot + 1}: no serial login"
@@ -6804,7 +6803,7 @@ def test_seeded_keys(vm, args):
 
     seeded_out_dir = vm.out / "seeded"
     seeded_out_dir.mkdir(parents=True, exist_ok=True)
-    seeded_vm = VM(args, seeded_out_dir, qemu_flags=RAND_FIRMWARE)
+    seeded_vm = VM(args, seeded_out_dir, qemu_flags=RAND_NO_CPU)
     seeded_tool_counts = {"ssh-keygen": [0, 0], "openssl": [0, 0]}
     seeded_results = {}
     try:
@@ -6892,6 +6891,97 @@ def test_seeded_keys(vm, args):
         f"seeded(seeded: yes) ssh-keygen {seeded_tool_counts['ssh-keygen'][0]}/{seeded_tool_counts['ssh-keygen'][1]} "
         f"openssl {seeded_tool_counts['openssl'][0]}/{seeded_tool_counts['openssl'][1]}; "
         f"see {vm.out / 'seeded-keys.txt'}"
+    )
+    if problems:
+        return False, f"{summary} | FAILURES: {'; '.join(problems)}"
+    return True, summary
+
+
+def test_tcg_seed(vm, args):
+    """Checks that an x86_64 TCG boot (kvm=no, default core2duo CPU) boots seeded from firmware via virtio-rng without RDRAND/RDSEED, and that ssh-keygen and openssl genpkey succeed."""
+    tcg_timeout = max(args.timeout, 120)
+    t0 = time.monotonic()
+    if not vm.wait_serial(r"login: ", tcg_timeout):
+        return False, f"tcg: no serial login within {tcg_timeout}s"
+    boot_s = round(time.monotonic() - t0, 1)
+    vm.type("root\n")
+    if not vm.wait_serial(r"(?i)password: ", 30):
+        return False, f"tcg: no password prompt (boot {boot_s}s)"
+    vm.type("password\n")
+    if not vm.wait_serial(r"root:.*# ", 30):
+        return False, f"tcg: root shell did not start (boot {boot_s}s)"
+
+    lines = [
+        "echo TGB status",
+        "cat /scheme/rand/status",
+        "echo TGE status $?",
+        "echo TGB ssh",
+        'ssh-keygen -t ed25519 -N "" -f /tmp/t_ssh',
+        "echo TGE ssh $?",
+        "echo TGB ssh-v",
+        "ssh-keygen -l -f /tmp/t_ssh.pub",
+        "echo TGE ssh-v $?",
+        "echo TGB ossl",
+        "openssl genpkey -algorithm ed25519 -out /tmp/t_pkey.pem",
+        "echo TGE ossl $?",
+        "echo TGB ossl-v",
+        "openssl pkey -in /tmp/t_pkey.pem -noout",
+        "echo TGE ossl-v $?",
+        "echo TG-DONE-42",
+    ]
+    since = vm.mark()
+    vm.type(f"head -n {len(lines)} > /tmp/tcg.ion\n")
+    if not vm.wait_serial(rf"head -n {len(lines)} > /tmp/tcg\.ion", 30, since):
+        return False, f"tcg: head upload prompt did not echo (boot {boot_s}s)"
+    time.sleep(0.3)
+    since_up = vm.mark()
+    for line in lines:
+        vm.type(line + "\n")
+        time.sleep(0.03)
+    if not vm.wait_serial(r"root:.*# ", 45, since_up):
+        return False, f"tcg: script upload did not return to prompt (boot {boot_s}s)"
+    since_run = vm.mark()
+    vm.type("ion /tmp/tcg.ion\n")
+    found = vm.wait_serial(r"(?s)ion /tmp/tcg\.ion\r?\n(.*?)\r?\nTG-DONE-42", 180, since_run)
+    if not found:
+        return False, f"tcg: ion script did not finish within 180s (boot {boot_s}s)"
+    out = found.group(1).replace("\r", "")
+    (vm.out / "tcg-seed.txt").write_text(out + "\n")
+
+    sections = {}
+    for match in re.finditer(r"(?ms)^TGB (\S+)\n(.*?)TGE \1 (\d+)$", out):
+        sections[match.group(1)] = (int(match.group(3)), match.group(2))
+
+    status_rc, status_txt = sections.get("status", (None, ""))
+    first = status_txt.splitlines()[0].strip() if status_txt.splitlines() else ""
+    sources_m = re.search(r"(?m)^sources: (.*)$", status_txt)
+    sources = sources_m.group(1).split() if sources_m else []
+    ssh_rc, _ = sections.get("ssh", (None, ""))
+    ssh_v_rc, _ = sections.get("ssh-v", (None, ""))
+    ossl_rc, _ = sections.get("ossl", (None, ""))
+    ossl_v_rc, _ = sections.get("ossl-v", (None, ""))
+
+    report = {
+        "boot_s": boot_s, "status_rc": status_rc, "seeded_line": first, "sources": sources,
+        "ssh_rc": ssh_rc, "ssh_verify_rc": ssh_v_rc, "openssl_rc": ossl_rc, "openssl_verify_rc": ossl_v_rc,
+    }
+    (vm.out / "tcg-seed.json").write_text(json.dumps(report, indent=2) + "\n")
+
+    problems = []
+    if status_rc != 0 or first != "seeded: yes":
+        problems.append(f"expected seeded: yes, got {first!r} (rc={status_rc})")
+    if "firmware" not in sources:
+        problems.append(f"firmware missing from sources {sources}")
+    if any(name in sources for name in ("rdrand", "rdseed")):
+        problems.append(f"unexpected CPU RNG in TCG sources {sources}")
+    if ssh_rc != 0 or ssh_v_rc != 0:
+        problems.append(f"ssh-keygen failed (rc={ssh_rc}, verify_rc={ssh_v_rc})")
+    if ossl_rc != 0 or ossl_v_rc != 0:
+        problems.append(f"openssl genpkey failed (rc={ossl_rc}, verify_rc={ossl_v_rc})")
+
+    summary = (
+        f"tcg(kvm=no, boot {boot_s}s): {first}, sources={' '.join(sources)}, "
+        f"ssh-keygen rc={ssh_rc}, openssl genpkey rc={ossl_rc}; see {vm.out / 'tcg-seed.txt'}"
     )
     if problems:
         return False, f"{summary} | FAILURES: {'; '.join(problems)}"
@@ -13857,7 +13947,7 @@ TESTS = {"boot": test_boot, "shells": test_shells, "logout": test_logout, "ls-lo
          "login-file-scope": test_login_file_scope, "screenshots": test_screenshots,
          "tpm": test_tpm, "lockdown": test_lockdown, "login-namespace": test_login_namespace,
          "dev-parity": test_dev_parity, "firefox-headless": test_firefox_headless, "rand-seed": test_rand_seed,
-         "seeded-keys": test_seeded_keys,
+         "seeded-keys": test_seeded_keys, "tcg-seed": test_tcg_seed,
          "firefox-cjk": test_firefox_cjk,
          "ferrion-run": test_ferrion_run,
          "app-undeclared": test_app_undeclared,
@@ -16020,6 +16110,12 @@ def main():
                 if not any(assignment.startswith("iommu=") for assignment in args.make):
                     make = ("iommu=yes",) if name == "iommu" else ("iommu=test",)
                 run_args = argparse.Namespace(**{**vars(args), "trace": [*args.trace, *IOMMU_TRACE]})
+            elif name == "seeded-keys":
+                if not any(assignment.startswith("rng=") for assignment in args.make):
+                    make = ("rng=no",)
+            elif name == "tcg-seed":
+                if not any(assignment.startswith("kvm=") for assignment in args.make):
+                    make = ("kvm=no",)
             elif name == "gl-exact" and args.venus:
                 if not any(assignment.startswith("gpu=") for assignment in args.make):
                     make = ("gpu=venus",)
@@ -16040,9 +16136,7 @@ def main():
                     ok, note = OWN_IMAGE[name](args, out)
                 else:
                     vm = VM(run_args, out, tpm=name == "tpm", make=make,
-                            qemu_flags=(RAND_FIRMWARE if name == "rand-seed"
-                                        else RAND_NO_CPU if name == "seeded-keys"
-                                        else ""))
+                            qemu_flags=(RAND_NO_CPU if name in ("rand-seed", "seeded-keys") else ""))
                     ok, note = TESTS[name](vm, run_args)
                 verdict = "PASS" if ok else "FAIL"
             except Blocked as error:

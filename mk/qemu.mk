@@ -12,6 +12,8 @@ QEMU_RENDER_NODE?=
 QEMU_GPU_OPTS?=
 ## Vulkan ICD selection for Venus; empty derives the single ICD matching QEMU_RENDER_NODE, a path list overrides it, and "all" exposes every host GPU (GP13).
 QEMU_VK_DRIVER_FILES?=$(VK_DRIVER_FILES)
+## Attach a virtio-rng-pci device backed by QEMU's default host RNG (set rng=no for an unseeded guest).
+rng?=yes
 netboot?=no
 redoxer?=no
 VGA_SUPPORTED=no
@@ -61,6 +63,7 @@ else ifeq ($(ARCH),aarch64)
 		QEMU_MEM:=1024
 		net:=usb-net
 		audio:=no
+		rng:=no
 		ifneq ($(usb),no)
 			QEMUFLAGS+=-usb -device usb-kbd -device usb-tablet
 		endif
@@ -309,6 +312,10 @@ else ifeq ($(disk),sdcard)
 	QEMUFLAGS+=-drive file=$(DISK),if=sd,format=raw
 else ifeq ($(disk),windows)
 	QEMUFLAGS+=-drive file="$(shell wslpath -w $(WINDOWS_DISK))",format=raw,if=virtio
+endif
+
+ifneq ($(rng),no)
+	QEMUFLAGS+=-device virtio-rng-pci
 endif
 
 ifeq ($(gdb),yes)
