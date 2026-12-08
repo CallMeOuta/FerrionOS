@@ -555,7 +555,7 @@ fn sigaction_inner(
     let sig_idx = (signal - 1) % 32;
 
     let (mask, flags, handler) = match (usize::from(signal), new.kind) {
-        (_, SigactionKind::Ignore) | (SIGURG | SIGWINCH, SigactionKind::Default) => {
+        (_, SigactionKind::Ignore) | (SIGCONT | SIGURG | SIGWINCH, SigactionKind::Default) => {
             // TODO: relibc and procmgr have access to all threads, redox_rt doesn't currently.
             // Do this for all threads!
             ctl.word[usize::from(sig_group)].fetch_and(!(1 << sig_idx), Ordering::Relaxed);
@@ -779,7 +779,7 @@ pub fn setup_sighandler(tcb: &RtTcb, first_thread: bool) {
             let sig = sig_idx + 1;
             let bits = if matches!(sig, SIGTSTP | SIGTTIN | SIGTTOU) {
                 SigactionFlags::SIG_SPECIFIC
-            } else if matches!(sig, SIGCHLD | SIGURG | SIGWINCH) {
+            } else if matches!(sig, SIGCHLD | SIGCONT | SIGURG | SIGWINCH) {
                 SigactionFlags::IGNORED
             } else {
                 SigactionFlags::empty()

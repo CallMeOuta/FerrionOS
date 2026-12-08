@@ -3086,7 +3086,7 @@ def test_daemon_continue(vm, args):
                 io_errors += 1
                 io_error_details.append(f"{name}:serve")
             served = serve_rc == 0 and bool(re.search(spec["serve_re"], serve_out))
-        passed = sig_rc == 0 and watch_ok and alive and warnings >= 1 and served and not serve_io_error
+        passed = sig_rc == 0 and watch_ok and alive and served and not serve_io_error
         per_daemon[name] = {
             "pid": pid,
             "sig_rc": sig_rc,
