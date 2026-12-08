@@ -290,23 +290,6 @@ impl UserInner {
             }
 
             {
-                let mut eintr_if_sigkill =
-                    |callee_responsible: &mut PageSpan, token: &mut LockToken<L1>| {
-                        // If SIGKILL was found without waiting for scheme, EINTR directly. In that
-                        // case, data loss doesn't matter.
-                        if context::current().read(token.token()).being_sigkilled {
-                            // Callee must deallocate memory, rather than the caller. This is less optimal
-                            // for TLB, but we don't really have any other choice. The scheme must be able
-                            // to access the borrowed memory until it has responded to the request.
-                            *callee_responsible =
-                                mem::replace(caller_responsible, PageSpan::empty());
-
-                            Err(Error::new(EINTR))
-                        } else {
-                            Ok(())
-                        }
-                    };
-
                 let states = self.states.lock(token.token());
                 let (mut states, mut token) = states.into_split();
                 match states.get_mut(sqe.tag as usize) {
@@ -348,30 +331,49 @@ impl UserInner {
                             // wakeup.
                             drop(states);
                         }
-                        // spurious wakeup
                         State::Waiting {
                             canceling: false,
                             fds,
                             context,
                             mut callee_responsible,
                         } => {
-                            let maybe_eintr = eintr_if_sigkill(&mut callee_responsible, &mut token);
                             let current_context = context::current();
+                            let mut context_guard = current_context.write(token.token());
+                            let is_killed = context_guard.being_sigkilled;
+                            let has_signal = is_killed
+                                || context_guard
+                                    .sigcontrol()
+                                    .is_some_and(|(control, pctl, _)| {
+                                        control.currently_pending_unblocked(pctl) != 0
+                                    });
+                            if !has_signal {
+                                context_guard.block("UserInner::call");
+                                drop(context_guard);
+                                *o = State::Waiting {
+                                    canceling: false,
+                                    fds,
+                                    context,
+                                    callee_responsible,
+                                };
+                                drop(states);
+                                continue;
+                            }
+                            if is_killed {
+                                callee_responsible =
+                                    mem::replace(caller_responsible, PageSpan::empty());
+                            }
+                            drop(context_guard);
 
                             *o = State::Waiting {
-                                // Currently we treat all spurious wakeups to have the same behavior
-                                // as signals (i.e., we send a cancellation request). It is not something
-                                // that should happen, but it certainly can happen, for example if a context
-                                // is awoken through its thread handle without setting any sig bits, or if the
-                                // caller clears its own sig bits. If it actually is a signal, then it is the
-                                // intended behavior.
                                 canceling: true,
                                 fds,
                                 context,
                                 callee_responsible,
                             };
 
-                            maybe_eintr?;
+                            if is_killed {
+                                return Err(Error::new(EINTR));
+                            }
 
                             // We do not want to preempt between sending the
                             // cancellation and blocking again where we might

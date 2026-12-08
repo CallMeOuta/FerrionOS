@@ -357,30 +357,70 @@ pub fn futex(
                 }
             }
 
-            context::switch(token);
+            loop {
+                context::switch(token);
+                let now = if timeout_opt.is_some() {
+                    Some(crate::time::monotonic(token))
+                } else {
+                    None
+                };
 
-            // The scheduler clears `wake` on timeout. Hence if a timeout was
-            // set and `wake` is now `None`, we timed out.
-            let pending_wake = context::current().write(token.token()).wake.take();
-            let timed_out = timeout_opt.is_some() && pending_wake.is_none();
+                let current_lock = context::current();
+                let current_ptr = Arc::as_ptr(&*current_lock);
 
-            // TODO: this doing a second search is not efficient. It probably best to have another
-            // hashtable mapping context and whether it was woken up AND where to remove index from FUTEXES
-            let mut futexes_lock = FUTEXES.lock(token.token());
-            let (futexes_map, _) = futexes_lock.token_split();
+                let mut futexes_lock = FUTEXES.lock(token.token());
+                let (futexes_map, mut sub_token) = futexes_lock.token_split();
 
-            let Entry::Occupied(futexes) = futexes_map.entry(key) else {
-                return Ok(0);
-            };
-            if remove_futex_entry(futexes).is_none() {
-                return Ok(0);
+                let Entry::Occupied(mut futexes_entry) = futexes_map.entry(key) else {
+                    drop(futexes_lock);
+                    current_lock.write(token.token()).wake = None;
+                    return Ok(0);
+                };
+
+                let Some(idx) = futexes_entry
+                    .get()
+                    .iter()
+                    .position(|entry| Weak::as_ptr(&entry.context_lock) == current_ptr)
+                else {
+                    drop(futexes_lock);
+                    current_lock.write(token.token()).wake = None;
+                    return Ok(0);
+                };
+
+                let mut context = current_lock.write(sub_token.token());
+                let has_signal = context.being_sigkilled
+                    || context
+                        .sigcontrol()
+                        .is_some_and(|(tctl, pctl, _)| tctl.currently_pending_unblocked(pctl) != 0);
+                if has_signal {
+                    context.wake = None;
+                    drop(context);
+                    let futexes = futexes_entry.get_mut();
+                    futexes.swap_remove(idx);
+                    if futexes.is_empty() {
+                        futexes_entry.remove();
+                    }
+                    return Err(Error::new(EINTR));
+                }
+
+                let timed_out = timeout_opt.is_some()
+                    && match context.wake {
+                        None => true,
+                        Some(deadline) => now.is_some_and(|t| t >= deadline),
+                    };
+                if timed_out {
+                    context.wake = None;
+                    drop(context);
+                    let futexes = futexes_entry.get_mut();
+                    futexes.swap_remove(idx);
+                    if futexes.is_empty() {
+                        futexes_entry.remove();
+                    }
+                    return Err(Error::new(ETIMEDOUT));
+                }
+
+                context.block("futex");
             }
-
-            if timed_out {
-                return Err(Error::new(ETIMEDOUT));
-            }
-
-            Err(Error::new(EINTR))
         }
         FUTEX_WAKE => {
             drop(addr_space_guard);

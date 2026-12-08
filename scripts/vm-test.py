@@ -2578,7 +2578,7 @@ BLOCKED_WAIT_MIN_ARMED_SHARE_IDLE = 0.25
 
 
 def test_blocked_wait(vm, args):
-    """Logs in as root, identifies the unmounted second NVMe disk, runs blocked-wait-probe to verify that a blocked wait returns only when its condition is signalled or a signal is pending, except that a stop and continue may return EINTR with none pending (kernel issue 31), and so may a wait reached by a coalesced signal's late wake-up (kernel issue 40; reported in stale_eintr without failing), and that system daemons stay alive, then runs `ls /` afterwards (use --config firefox)."""
+    """Logs in as root, identifies the unmounted second NVMe disk, runs blocked-wait-probe to verify that a blocked wait returns only when its condition is signalled or a signal is pending (gating CTRL-STOP, CTRL-INTR and CTRL-TIMED-STOP at no EINTR, and stale_eintr at 0) and that system daemons stay alive, then runs `ls /` afterwards (use --config firefox)."""
     if not vm.wait_serial(r"login: ", args.timeout):
         return False, "no serial login"
     login_mark = vm.mark()
@@ -2865,9 +2865,38 @@ def test_blocked_wait(vm, args):
     ctrl_stop_ok = (
         ctrl_stop is not None
         and ctrl_stop["rounds"] == 10
-        and ctrl_stop["raw_eintr"] > 0
+        and ctrl_stop["raw_eintr"] == 0
+        and ctrl_stop["raw_data"] == 10
         and ctrl_stop["raw_other"] == 0
+        and ctrl_stop["libc_eintr"] == 0
+        and ctrl_stop["libc_data"] == 10
         and ctrl_stop["libc_other"] == 0
+    )
+    ctrl_intr_paths = ("pipe", "waitpid", "futex", "nanosleep", "event")
+    ctrl_intr_ok = all(
+        path in ctrl_intr
+        and ctrl_intr[path]["rounds"] == 10
+        and ctrl_intr[path]["ok"] == 10
+        and ctrl_intr[path]["eintr"] == 0
+        and ctrl_intr[path]["other"] == 0
+        for path in ctrl_intr_paths
+    )
+    ctrl_timed_stop_keys = (
+        "short_nanosleep",
+        "short_futex",
+        "short_event",
+        "past_nanosleep",
+        "past_futex",
+        "past_event",
+    )
+    ctrl_timed_stop_ok = all(
+        key in ctrl_timed_stop
+        and ctrl_timed_stop[key]["rounds"] == 5
+        and ctrl_timed_stop[key]["ok"] == 5
+        and ctrl_timed_stop[key]["eintr"] == 0
+        and ctrl_timed_stop[key]["early"] == 0
+        and ctrl_timed_stop[key]["other"] == 0
+        for key in ctrl_timed_stop_keys
     )
     part_a_ok = (
         part_a is not None
@@ -2898,23 +2927,30 @@ def test_blocked_wait(vm, args):
         and part_bctrl["ok"] == 200
         and armed_enough(part_b, BLOCKED_WAIT_MIN_ARMED_SHARE)
         and part_b["eintr"] == 0
+        and part_b["stale_eintr"] == 0
         and armed_enough(part_bidle, BLOCKED_WAIT_MIN_ARMED_SHARE_IDLE)
         and part_bidle["eintr"] == 0
+        and part_bidle["stale_eintr"] == 0
         and armed_enough(part_bpump, BLOCKED_WAIT_MIN_ARMED_SHARE)
         and part_bpump["eintr"] == 0
+        and part_bpump["stale_eintr"] == 0
     )
     part_c_ok = (
         armed_enough(part_c1, BLOCKED_WAIT_MIN_ARMED_SHARE)
         and part_c1["eintr"] == 0
+        and part_c1["stale_eintr"] == 0
         and part_c2 is not None
         and part_c2["rounds"] > 0
         and part_c2["eintr"] == 0
+        and part_c2["stale_eintr"] == 0
     )
     ok = (
         not any_death
         and raw_smoke_ok
         and ctrl_sig_ok
         and ctrl_stop_ok
+        and ctrl_intr_ok
+        and ctrl_timed_stop_ok
         and part_a_ok
         and part_a2_ok
         and part_b_ok
@@ -2953,25 +2989,19 @@ def test_blocked_wait(vm, args):
     if not ok:
         return False, (
             f"deaths={deaths} raw_smoke={raw_smoke} ctrl_sig={ctrl_sig} ctrl_stop={ctrl_stop} "
+            f"ctrl_intr={ctrl_intr} ctrl_timed_stop={ctrl_timed_stop} "
             f"part_a={part_a} part_a2={part_a2} c1={part_c1} c2={part_c2} "
             f"bctrl={part_bctrl} b={part_b} bidle={part_bidle} bpump={part_bpump} "
             f"warnings={warnings} exit={probe_exit} post_spawn_ok={post_spawn_ok}; see {vm.out}"
         )
     ctrl_intr_summary = ",".join(
         f"{p}:{ctrl_intr[p]['eintr']}/{ctrl_intr[p]['rounds']}"
-        for p in ("pipe", "waitpid", "futex", "nanosleep", "event")
+        for p in ctrl_intr_paths
         if p in ctrl_intr
     )
     ctrl_timed_stop_summary = ",".join(
         f"{k}:{ctrl_timed_stop[k]['eintr']}/{ctrl_timed_stop[k]['rounds']}"
-        for k in (
-            "short_nanosleep",
-            "short_futex",
-            "short_event",
-            "past_nanosleep",
-            "past_futex",
-            "past_event",
-        )
+        for k in ctrl_timed_stop_keys
         if k in ctrl_timed_stop
     )
     return True, (
@@ -2985,7 +3015,6 @@ def test_blocked_wait(vm, args):
         f"b={part_b['armed_ok']}/{part_b['rounds']} eintr=0 fb={part_b['fb_eintr']} stale={part_b['stale_eintr']}; "
         f"bidle={part_bidle['armed_ok']}/{part_bidle['rounds']} eintr=0 fb={part_bidle['fb_eintr']} stale={part_bidle['stale_eintr']}; "
         f"bpump={part_bpump['armed_ok']}/{part_bpump['rounds']} eintr=0 fb={part_bpump['fb_eintr']} stale={part_bpump['stale_eintr']}); "
-        f"stale_eintr, ctrl_intr and ctrl_timed_stop track kernel issues 31 and 40 (informational, not failing); "
         f"warnings={warnings}; {elapsed_s}s; see {vm.out}"
     )
 
@@ -3148,7 +3177,14 @@ def test_daemon_continue(vm, args):
                 io_errors += 1
                 io_error_details.append(f"{name}:serve")
             served = serve_rc == 0 and bool(re.search(spec["serve_re"], serve_out))
-        passed = sig_rc == 0 and watch_ok and alive and served and not serve_io_error
+        passed = (
+            sig_rc == 0
+            and watch_ok
+            and alive
+            and served
+            and not serve_io_error
+            and warnings == 0
+        )
         per_daemon[name] = {
             "pid": pid,
             "sig_rc": sig_rc,
@@ -3339,6 +3375,13 @@ SIGCONT_DELIVERY_GATED_CASES = (
     "exec_readback",
     "exec_readback_dynamic",
     "stress_sigcont",
+    "recv_stop_cont",
+    "pipe_read_stop_cont",
+    "poll_stop_cont",
+    "epoll_wait_stop_cont",
+    "nanosleep_stop_cont",
+    "pause_stop_cont_then_usr1",
+    "sigsuspend_stop_cont_then_usr1",
 )
 
 SIGCONT_DELIVERY_INFO_CASES = (
@@ -3355,18 +3398,11 @@ SIGCONT_DELIVERY_INFO_CASES = (
     "threethread_abc_sigchld",
     "stress_sigchld",
     "stray_interrupt_after_sigwait",
-    "recv_stop_cont",
-    "pipe_read_stop_cont",
-    "poll_stop_cont",
-    "epoll_wait_stop_cont",
-    "nanosleep_stop_cont",
-    "pause_stop_cont_then_usr1",
-    "sigsuspend_stop_cont_then_usr1",
 )
 
 
 def test_sigcont_delivery(vm, args):
-    """Checks that SIG_DFL SIGCONT does not interrupt blocking syscalls or net-probe, preserves handled SIGCONT, WCONTINUED, sigaction discard, exec readback, and signal controls, and records informational sigwait/sigpending and stop-continue rows."""
+    """Checks that SIG_DFL SIGCONT and stop-continue do not interrupt blocking syscalls or net-probe, preserves handled SIGCONT, WCONTINUED, sigaction discard, exec readback, and signal controls, and records informational sigwait/sigpending rows."""
     if not vm.wait_serial(r"login: ", args.timeout):
         return False, "no serial login"
     login_mark = vm.mark()

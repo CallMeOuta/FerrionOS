@@ -2172,7 +2172,9 @@ static int run_raw_ctrl_stop(void) {
     printf("BLOCKED-WAIT-CTRL-STOP rounds=%d raw_eintr=%d raw_data=%d raw_other=%d libc_eintr=%d libc_data=%d libc_other=%d\n",
            CTRL_STOP_ROUNDS, raw_eintr, raw_data, raw_other, libc_eintr, libc_data, libc_other);
     fflush(stdout);
-    return (!sync_err && ctrl_rc == 0 && raw_eintr > 0 && raw_other == 0 && libc_other == 0) ? 0 : 1;
+    return (!sync_err && ctrl_rc == 0 && raw_eintr == 0 && raw_data == CTRL_STOP_ROUNDS
+            && raw_other == 0 && libc_eintr == 0 && libc_data == CTRL_STOP_ROUNDS
+            && libc_other == 0) ? 0 : 1;
 }
 
 static int raw_ctrl_stop_entry(const char *arg) {
@@ -2315,7 +2317,7 @@ static int run_raw_ctrl_intr(void) {
     };
 
     int req_id = 0;
-    int total_other = 0;
+    int all_paths_ok = 1;
     int sync_err = 0;
 
     for (int p = 0; p < 5 && !sync_err; p++) {
@@ -2448,7 +2450,9 @@ static int run_raw_ctrl_intr(void) {
             }
         }
 
-        total_other += other;
+        if (ok != CTRL_INTR_ROUNDS || eintr != 0 || other != 0) {
+            all_paths_ok = 0;
+        }
         printf("BLOCKED-WAIT-CTRL-INTR path=%s rounds=%d ok=%d eintr=%d other=%d\n",
                path_names[p], CTRL_INTR_ROUNDS, ok, eintr, other);
         fflush(stdout);
@@ -2461,7 +2465,7 @@ static int run_raw_ctrl_intr(void) {
     (void)close(data_pfd[1]);
     (void)close(status_fd);
     int helper_err = atomic_load(&st.helper_err);
-    return (!sync_err && helper_err == 0 && total_other == 0) ? 0 : 1;
+    return (!sync_err && helper_err == 0 && all_paths_ok) ? 0 : 1;
 }
 
 static int raw_ctrl_intr_entry(const char *arg) {
@@ -2553,7 +2557,7 @@ static int run_raw_ctrl_timed_stop(void) {
 
     int32_t futex_word = 0;
     int sync_err = 0;
-    int total_other = 0;
+    int all_cases_ok = 1;
 
     for (int m = 0; m < 2 && !sync_err; m++) {
         int is_short = (m == 0);
@@ -2626,7 +2630,9 @@ static int run_raw_ctrl_timed_stop(void) {
                 }
             }
 
-            total_other += other;
+            if (ok != CTRL_TIMED_STOP_ROUNDS || eintr != 0 || early != 0 || other != 0) {
+                all_cases_ok = 0;
+            }
             printf("BLOCKED-WAIT-CTRL-TIMED-STOP mode=%s path=%s rounds=%d ok=%d eintr=%d early=%d other=%d\n",
                    mode_names[m], path_names[p], CTRL_TIMED_STOP_ROUNDS, ok, eintr, early, other);
             fflush(stdout);
@@ -2638,7 +2644,7 @@ static int run_raw_ctrl_timed_stop(void) {
     (void)close(done_pfd[1]);
     (void)close(ack_pfd[0]);
     int ctrl_rc = sw_reap_child(ctrl);
-    return (!sync_err && ctrl_rc == 0 && total_other == 0) ? 0 : 1;
+    return (!sync_err && ctrl_rc == 0 && all_cases_ok) ? 0 : 1;
 }
 
 static int raw_ctrl_timed_stop_entry(const char *arg) {

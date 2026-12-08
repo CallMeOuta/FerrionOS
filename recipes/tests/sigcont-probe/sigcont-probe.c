@@ -1513,13 +1513,13 @@ int main(int argc, char **argv) {
     (void)run_stress_case("stress_sigchld", SIGCHLD, 0);
     run_stray_interrupt_case();
 
-    (void)run_repeated("recv_stop_cont", 0, 2, op_recv, DEFAULT_TIMEOUT_MS, SIGCONT, 0, SEND_STOP_CONT, 0, chk_recv_timeout);
-    (void)run_repeated("pipe_read_stop_cont", 0, 2, op_pipe_read, DEFAULT_TIMEOUT_MS, SIGCONT, 0, SEND_STOP_CONT, 0, chk_pipe_eof);
-    (void)run_repeated("poll_stop_cont", 0, 2, op_poll, DEFAULT_TIMEOUT_MS, SIGCONT, 0, SEND_STOP_CONT, 0, chk_poll_timeout);
-    (void)run_repeated("epoll_wait_stop_cont", 0, 2, op_epoll_wait, DEFAULT_TIMEOUT_MS, SIGCONT, 0, SEND_STOP_CONT, 0, chk_poll_timeout);
-    (void)run_repeated("nanosleep_stop_cont", 0, 2, op_nanosleep, DEFAULT_TIMEOUT_MS, SIGCONT, 0, SEND_STOP_CONT, 0, chk_nanosleep_ok);
-    (void)run_repeated("pause_stop_cont_then_usr1", 0, 2, op_pause, DEFAULT_TIMEOUT_MS, SIGCONT, 0, SEND_STOP_CONT_THEN_USR1, 0, chk_pause_usr1);
-    (void)run_repeated("sigsuspend_stop_cont_then_usr1", 0, 2, op_sigsuspend, DEFAULT_TIMEOUT_MS, SIGCONT, 0, SEND_STOP_CONT_THEN_USR1, 0, chk_pause_usr1);
+    all_ok &= run_repeated("recv_stop_cont", 1, 2, op_recv, DEFAULT_TIMEOUT_MS, SIGCONT, 0, SEND_STOP_CONT, 0, chk_recv_timeout);
+    all_ok &= run_repeated("pipe_read_stop_cont", 1, 2, op_pipe_read, DEFAULT_TIMEOUT_MS, SIGCONT, 0, SEND_STOP_CONT, 0, chk_pipe_eof);
+    all_ok &= run_repeated("poll_stop_cont", 1, 2, op_poll, DEFAULT_TIMEOUT_MS, SIGCONT, 0, SEND_STOP_CONT, 0, chk_poll_timeout);
+    all_ok &= run_repeated("epoll_wait_stop_cont", 1, 2, op_epoll_wait, DEFAULT_TIMEOUT_MS, SIGCONT, 0, SEND_STOP_CONT, 0, chk_poll_timeout);
+    all_ok &= run_repeated("nanosleep_stop_cont", 1, 2, op_nanosleep, DEFAULT_TIMEOUT_MS, SIGCONT, 0, SEND_STOP_CONT, 0, chk_nanosleep_ok);
+    all_ok &= run_repeated("pause_stop_cont_then_usr1", 1, 2, op_pause, DEFAULT_TIMEOUT_MS, SIGCONT, 0, SEND_STOP_CONT_THEN_USR1, 0, chk_pause_usr1);
+    all_ok &= run_repeated("sigsuspend_stop_cont_then_usr1", 1, 2, op_sigsuspend, DEFAULT_TIMEOUT_MS, SIGCONT, 0, SEND_STOP_CONT_THEN_USR1, 0, chk_pause_usr1);
 
     printf("SIGCONT-PROBE-DONE gated_ok=%d\n", all_ok);
     fflush(stdout);

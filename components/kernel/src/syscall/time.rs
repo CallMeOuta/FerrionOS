@@ -52,15 +52,25 @@ pub fn nanosleep(
         context.block("nanosleep");
     }
 
-    // TODO: The previous wakeup reason was most likely signals, but is there any other possible
-    // reason?
-    context::switch(token);
-
-    let was_interrupted = context::current()
-        .write(token.token())
-        .wake
-        .take()
-        .is_some();
+    let was_interrupted = loop {
+        context::switch(token);
+        let current = time::monotonic(token);
+        let context_lock = context::current();
+        let mut context = context_lock.write(token.token());
+        if context.wake.is_none() || current >= end {
+            context.wake = None;
+            break false;
+        }
+        let has_signal = context.being_sigkilled
+            || context
+                .sigcontrol()
+                .is_some_and(|(tctl, pctl, _)| tctl.currently_pending_unblocked(pctl) != 0);
+        if has_signal {
+            context.wake = None;
+            break true;
+        }
+        context.block("nanosleep");
+    };
 
     if let Some(rem_buf) = rem_buf_opt {
         let current = time::monotonic(token);
