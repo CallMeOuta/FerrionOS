@@ -992,10 +992,10 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         self.fs.tx(|tx| file.fchmod(mode, tx))
     }
 
-    fn fchown(&mut self, id: usize, new_uid: u32, new_gid: u32, _ctx: &CallerCtx) -> Result<()> {
+    fn fchown(&mut self, id: usize, new_uid: u32, new_gid: u32, ctx: &CallerCtx) -> Result<()> {
         self.writable()?;
         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
-        self.fs.tx(|tx| file.fchown(new_uid, new_gid, tx))
+        self.fs.tx(|tx| file.fchown(new_uid, new_gid, ctx.uid, tx))
     }
 
     fn fcntl(&mut self, id: usize, cmd: usize, arg: usize, _ctx: &CallerCtx) -> Result<usize> {
@@ -1349,12 +1349,19 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
     ) -> Result<usize> {
         match kind {
             StdFsCallKind::Fchown => {
-                let (new_uid, new_gid) = (metadata.arg1 as u32, metadata.arg2 >> 32 as u32);
+                let new_uid = metadata.arg1 as u32;
+                let new_gid = (metadata.arg1 >> 32) as u32;
                 let (_pid, uid, gid) = get_uid_gid_from_pid(&self.proc_creds_capability, ctx.pid)?;
-                if uid != 0 && (uid != ctx.uid || gid != ctx.gid) {
+                if uid != 0
+                    && ((new_uid != u32::MAX && new_uid != uid)
+                        || (new_gid != u32::MAX && new_gid != gid))
+                {
                     return Err(Error::new(EPERM));
                 }
-                self.fchown(id, new_uid, new_gid as u32, ctx).map(|_| 0)
+                self.writable()?;
+                let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
+                self.fs.tx(|tx| file.fchown(new_uid, new_gid, uid, tx))?;
+                Ok(0)
             }
             _ => Err(Error::new(EOPNOTSUPP)),
         }

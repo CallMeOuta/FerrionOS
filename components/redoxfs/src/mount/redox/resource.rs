@@ -132,7 +132,13 @@ pub trait Resource<D: Disk> {
         }
     }
 
-    fn fchown(&mut self, uid: u32, gid: u32, tx: &mut Transaction<D>) -> Result<()> {
+    fn fchown(
+        &mut self,
+        uid: u32,
+        gid: u32,
+        caller_uid: u32,
+        tx: &mut Transaction<D>,
+    ) -> Result<()> {
         let mut node = tx.read_tree(self.node_ptr())?;
 
         let old_uid = node.data().uid();
@@ -155,6 +161,10 @@ pub trait Resource<D: Disk> {
             }
 
             if node_changed {
+                if caller_uid != 0 && !node.data().is_dir() {
+                    let mode = node.data().mode();
+                    node.data_mut().set_mode(mode & !0o6000);
+                }
                 tx.sync_tree(node)?;
             }
 
