@@ -47,6 +47,7 @@ args = ["--config", "/etc/ferrion-wm/session.kdl"]
 
 [env]
 LIBGL_ALWAYS_SOFTWARE = "1"
+VK_DRIVER_FILES = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
 RUST_LOG = "ferrion_wm=info,niri=info,smithay=warn"
 """
 

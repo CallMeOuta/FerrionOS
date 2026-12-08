@@ -34,7 +34,24 @@ export XDG_RUNTIME_DIR=/tmp/ferrion-wm
 export HOME="${HOME:-/root}"
 export RUST_LOG=ferrion_wm=info,niri=info,smithay=warn
 printf '%s\\n' "$$" > /tmp/ferrion-wm.pid
-[ "${FERRION_WM_GPU:-0}" = 1 ] || export LIBGL_ALWAYS_SOFTWARE=1
+if [ "${FERRION_WM_GPU:-0}" = 1 ]; then
+    unset VK_DRIVER_FILES
+else
+    export LIBGL_ALWAYS_SOFTWARE=1
+    lvp_icd=""
+    for f in /usr/share/vulkan/icd.d/lvp_icd.*.json; do
+        if [ -f "$f" ]; then
+            lvp_icd="$f"
+            break
+        fi
+    done
+    if [ -z "$lvp_icd" ]; then
+        echo "FERRION_SESSION_ERROR no lavapipe ICD" >> /tmp/ferrion-wm.log
+        echo "FERRION_SESSION_ERROR no lavapipe ICD" >&2
+        exit 1
+    fi
+    export VK_DRIVER_FILES="$lvp_icd"
+fi
 exec ferrion-wm --config /etc/ferrion-wm/config.kdl -- /bin/bash /usr/lib/ferrion-wm-test-ready > /tmp/ferrion-wm.log 2>&1
 """
 
@@ -44,6 +61,11 @@ data = """
 printf 'export XDG_RUNTIME_DIR=%q\\nexport WAYLAND_DISPLAY=%q\\nexport FERRION_WM_SOCKET=%q\\n' "$XDG_RUNTIME_DIR" "$WAYLAND_DISPLAY" "$FERRION_WM_SOCKET" > /tmp/ferrion-wm-session
 if [ -n "${MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE:-}" ]; then
     printf 'export MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=%q\\n' "$MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE" >> /tmp/ferrion-wm-session
+fi
+if [ -n "${VK_DRIVER_FILES:-}" ]; then
+    printf 'export VK_DRIVER_FILES=%q\\n' "$VK_DRIVER_FILES" >> /tmp/ferrion-wm-session
+else
+    printf 'unset VK_DRIVER_FILES\\n' >> /tmp/ferrion-wm-session
 fi
 printf 'DD2_SESSION_READY\\n'
 """
