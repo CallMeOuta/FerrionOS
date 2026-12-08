@@ -160,6 +160,10 @@ impl Pty {
         self.child.id()
     }
 
+    pub fn foreground_pgrp(&self) -> io::Result<i32> {
+        get_foreground_pgrp(self.master.as_raw_fd())
+    }
+
     pub fn is_eof(&self) -> bool {
         self.eof.load(Ordering::Acquire)
     }
@@ -546,6 +550,16 @@ fn kill_pid(pid: libc::pid_t, sig: i32) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[allow(unsafe_code, clippy::undocumented_unsafe_blocks)]
+fn get_foreground_pgrp(fd: RawFd) -> io::Result<i32> {
+    assert!(fd >= 0);
+    let pgrp = unsafe { libc::tcgetpgrp(fd) };
+    if pgrp < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(pgrp)
 }
 
 #[allow(dead_code)]

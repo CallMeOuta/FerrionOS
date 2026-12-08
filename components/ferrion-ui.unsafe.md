@@ -45,3 +45,4 @@ crates/rune-term/src/pty.rs | poll_two_fds | asserts both `pollfd` descriptors (
 crates/rune-term/src/pty.rs | read_fd | asserts `fd >= 0` and `!buf.is_empty()` before calling `libc::read` into `buf` for up to `buf.len()` bytes.
 crates/rune-term/src/pty.rs | write_fd | asserts `fd >= 0` and `!buf.is_empty()` before calling `libc::write` from `buf` for up to `buf.len()` bytes.
 crates/rune-term/src/pty.rs | kill_pid | asserts `pid != 0` so `libc::kill` targets only the child process or its process group and never the caller's own group.
+crates/rune-term/src/pty.rs | get_foreground_pgrp | asserts `fd >= 0` (the PTY master owned by this `Pty`) before calling `libc::tcgetpgrp` and checks the result `< 0`.

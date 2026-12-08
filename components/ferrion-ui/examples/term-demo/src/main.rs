@@ -15,6 +15,9 @@ use serde_json::{Value, json};
 
 const MAX_PTY_WAIT_POLLS: usize = 500;
 const PTY_POLL_SLICE: Duration = Duration::from_millis(10);
+const SIGINT_MARKER_WAIT: Duration = Duration::from_secs(4);
+const SIGINT_PGRP_WAIT: Duration = Duration::from_secs(4);
+const SIGINT_RELEASE_WAIT: Duration = Duration::from_secs(4);
 const MAX_CONTROL_COMMANDS: usize = 64;
 const MAX_CONTROL_POLLS: usize = 1200;
 const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -248,28 +251,133 @@ fn run_pty_signals_check(shell: &str, out_path: &str) -> i32 {
         }
     }
 
-    if let Err(e) = pty.write_all(b"sleep 30\n") {
+    if let Err(e) = pty.write_all(
+        b"sh -c 'printf \"%s%s%d %s%s\\n\" RUNE_TERM_ SLEEPING_ $$ RUNE_TERM_ READY; read _'\n",
+    ) {
         record("sigint", false, e.to_string());
     } else {
-        std::thread::sleep(Duration::from_millis(250));
-        for chunk in pty.try_read_chunks(64) {
-            term.feed(&chunk);
-        }
-        if let Err(e) = pty.write_all(&[0x03]) {
-            record("sigint", false, format!("ctrl-c write: {e}"));
+        let marker_found = drain_pty_until(&pty, &mut term, "RUNE_TERM_READY", SIGINT_MARKER_WAIT);
+        let job_pid = if marker_found {
+            term.screen().text_lines().iter().rev().find_map(|line| {
+                let rest = line.split("RUNE_TERM_SLEEPING_").nth(1)?;
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                digits.parse::<i32>().ok().filter(|&p| p > 0)
+            })
         } else {
-            std::thread::sleep(Duration::from_millis(200));
-            if let Err(e) = pty.write_all(b"printf '%s%s\\n' RUNE_TERM_ AFTER_SIGINT\n") {
-                record("sigint", false, format!("post-sigint write: {e}"));
-            } else {
-                let found = drain_pty_until(
-                    &pty,
-                    &mut term,
-                    "RUNE_TERM_AFTER_SIGINT",
-                    Duration::from_secs(4),
-                );
-                record("sigint", found, format!("found={found}"));
+            None
+        };
+        if let Some(target_pid) = job_pid {
+            let pgrp_start = rune::time::now();
+            let mut pgrp_matched = false;
+            let mut pgrp_err: Option<std::io::Error> = None;
+            let mut last_pgrp: i32 = -1;
+            for _ in 0..MAX_PTY_WAIT_POLLS {
+                match pty.foreground_pgrp() {
+                    Ok(pgid) => {
+                        last_pgrp = pgid;
+                        if pgid == target_pid {
+                            pgrp_matched = true;
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        pgrp_err = Some(e);
+                        break;
+                    }
+                }
+                if pty.is_eof() || pgrp_start.elapsed() >= SIGINT_PGRP_WAIT {
+                    break;
+                }
+                std::thread::sleep(PTY_POLL_SLICE);
             }
+            if let Some(e) = pgrp_err {
+                record(
+                    "sigint",
+                    false,
+                    format!(
+                        "tcgetpgrp failed: errno={:?} err={e} target_pid={target_pid}",
+                        e.raw_os_error()
+                    ),
+                );
+            } else if !pgrp_matched {
+                record(
+                    "sigint",
+                    false,
+                    format!("foreground pgrp timeout: expected={target_pid} last={last_pgrp}"),
+                );
+            } else if let Err(e) = pty.write_all(&[0x03]) {
+                record("sigint", false, format!("ctrl-c write: {e}"));
+            } else {
+                let release_start = rune::time::now();
+                let mut released = false;
+                let mut release_err: Option<std::io::Error> = None;
+                let mut release_pgrp: i32 = last_pgrp;
+                for _ in 0..MAX_PTY_WAIT_POLLS {
+                    for chunk in pty.try_read_chunks(64) {
+                        term.feed(&chunk);
+                    }
+                    match pty.foreground_pgrp() {
+                        Ok(pgid) => {
+                            release_pgrp = pgid;
+                            if pgid != target_pid {
+                                released = true;
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            release_err = Some(e);
+                            break;
+                        }
+                    }
+                    if pty.is_eof() || release_start.elapsed() >= SIGINT_RELEASE_WAIT {
+                        break;
+                    }
+                    std::thread::sleep(PTY_POLL_SLICE);
+                }
+                let release_ms = release_start.elapsed().as_millis();
+                if let Some(e) = release_err {
+                    record(
+                        "sigint",
+                        false,
+                        format!(
+                            "tcgetpgrp failed after ctrl-c: errno={:?} err={e} target_pid={target_pid} elapsed_ms={release_ms}",
+                            e.raw_os_error()
+                        ),
+                    );
+                } else if !released {
+                    record(
+                        "sigint",
+                        false,
+                        format!(
+                            "foreground pgrp release timeout: target_pid={target_pid} last_pgrp={release_pgrp} elapsed_ms={release_ms}"
+                        ),
+                    );
+                } else if let Err(e) =
+                    pty.write_all(b"printf '%s%s_%d\\n' RUNE_TERM_ AFTER_SIGINT $?\n")
+                {
+                    record("sigint", false, format!("post-sigint write: {e}"));
+                } else {
+                    let found = drain_pty_until(
+                        &pty,
+                        &mut term,
+                        "RUNE_TERM_AFTER_SIGINT_130",
+                        Duration::from_secs(4),
+                    );
+                    record(
+                        "sigint",
+                        found,
+                        format!(
+                            "found={found} job_pid={target_pid} pgrp={last_pgrp} release_pgrp={release_pgrp} release_ms={release_ms} expect_status=130"
+                        ),
+                    );
+                }
+            }
+        } else {
+            record(
+                "sigint",
+                false,
+                format!("marker timeout: found={marker_found}"),
+            );
         }
     }
 
