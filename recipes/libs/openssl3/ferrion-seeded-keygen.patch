@@ -1,0 +1,186 @@
+FerrionOS change to OpenSSL 3.5.9 (Apache-2.0 license, kept), applied after redox.patch (which also touches apps/lib/apps.c):
+- apps/lib/apps.c adds app_require_seeded_random() (guarded by __RELIBC__, returning success on non-relibc host builds), reading /scheme/rand/status with a 64-byte bound and at most 8 read attempts and requiring an exact first line of "seeded: yes".
+- key- and secret-making CLI apps (genpkey without -genparam, genrsa, gendsa, ecparam -genkey, dsaparam -genkey, req when generating a key, skeyutl -genkey, rand) fail closed before opening any output file when unseeded.
+- libcrypto and per-message randomness (enc, cms, smime, dgst, TLS) remain untouched.
+
+diff -ruN a/apps/include/apps.h b/apps/include/apps.h
+--- a/apps/include/apps.h
++++ b/apps/include/apps.h
+@@ -350,6 +350,7 @@
+ int app_provider_load(OSSL_LIB_CTX *libctx, const char *provider_name);
+ void app_providers_cleanup(void);
+ 
++int app_require_seeded_random(const char *prog);
+ EVP_PKEY *app_keygen(EVP_PKEY_CTX *ctx, const char *alg, int bits, int verbose);
+ EVP_PKEY *app_paramgen(EVP_PKEY_CTX *ctx, const char *alg);
+ 
+diff -ruN a/apps/lib/apps.c b/apps/lib/apps.c
+--- a/apps/lib/apps.c
++++ b/apps/lib/apps.c
+@@ -3472,6 +3472,63 @@
+     }
+ }
+ 
++int app_require_seeded_random(const char *prog)
++{
++#ifdef __RELIBC__
++    static const char expected[] = "seeded: yes";
++    char buf[64];
++    int fd, attempts;
++    size_t total = 0, line_len = 0;
++    ssize_t n;
++    const char *name = prog != NULL ? prog : opt_getprog();
++
++    fd = open("/scheme/rand/status", O_RDONLY | O_CLOEXEC);
++    if (fd < 0) {
++        BIO_printf(bio_err,
++            "%s: refusing to generate long-term key: cannot open "
++            "/scheme/rand/status (%s); attach virtio-rng or a hardware "
++            "random source\n",
++            name, strerror(errno));
++        return 0;
++    }
++    for (attempts = 0; attempts < 8 && total < sizeof(buf) - 1; attempts++) {
++        n = read(fd, buf + total, sizeof(buf) - 1 - total);
++        if (n < 0) {
++            if (errno == EINTR)
++                continue;
++            close(fd);
++            BIO_printf(bio_err,
++                "%s: refusing to generate long-term key: cannot read "
++                "/scheme/rand/status (%s); attach virtio-rng or a hardware "
++                "random source\n",
++                name, strerror(errno));
++            return 0;
++        }
++        if (n == 0)
++            break;
++        total += (size_t)n;
++        if (memchr(buf, '\n', total) != NULL)
++            break;
++    }
++    close(fd);
++    buf[total] = '\0';
++    while (line_len < total && buf[line_len] != '\n' && buf[line_len] != '\r')
++        line_len++;
++    if (line_len == sizeof(expected) - 1
++        && memcmp(buf, expected, sizeof(expected) - 1) == 0)
++        return 1;
++    BIO_printf(bio_err,
++        "%s: refusing to generate long-term key: /scheme/rand/status is not "
++        "seeded (expected \"seeded: yes\"; attach virtio-rng or a hardware "
++        "random source)\n",
++        name);
++    return 0;
++#else
++    (void)prog;
++    return 1;
++#endif
++}
++
+ EVP_PKEY *app_keygen(EVP_PKEY_CTX *ctx, const char *alg, int bits, int verbose)
+ {
+     EVP_PKEY *res = NULL;
+diff -ruN a/apps/dsaparam.c b/apps/dsaparam.c
+--- a/apps/dsaparam.c
++++ b/apps/dsaparam.c
+@@ -155,6 +155,9 @@
+     if (!app_RAND_load())
+         goto end;
+ 
++    if (genkey && !app_require_seeded_random(prog))
++        goto end;
++
+     /* generate a key */
+     numbits = num;
+     private = genkey ? 1 : 0;
+diff -ruN a/apps/ecparam.c b/apps/ecparam.c
+--- a/apps/ecparam.c
++++ b/apps/ecparam.c
+@@ -211,6 +211,9 @@
+         goto end;
+     }
+ 
++    if (genkey && !app_require_seeded_random(prog))
++        goto end;
++
+     private = genkey ? 1 : 0;
+ 
+     if (curve_name != NULL) {
+diff -ruN a/apps/gendsa.c b/apps/gendsa.c
+--- a/apps/gendsa.c
++++ b/apps/gendsa.c
+@@ -120,6 +120,9 @@
+     if (!app_RAND_load())
+         goto end;
+ 
++    if (!app_require_seeded_random(prog))
++        goto end;
++
+     if (!opt_cipher(ciphername, &enc))
+         goto end;
+     private = 1;
+diff -ruN a/apps/genpkey.c b/apps/genpkey.c
+--- a/apps/genpkey.c
++++ b/apps/genpkey.c
+@@ -221,6 +221,9 @@
+     if (!app_RAND_load())
+         goto end;
+ 
++    if (!do_param && !app_require_seeded_random(prog))
++        goto end;
++
+     /* Fetch cipher, etc. */
+     if (paramfile != NULL) {
+         if (!init_keygen_file(&ctx, paramfile, e, libctx, app_get0_propq()))
+diff -ruN a/apps/genrsa.c b/apps/genrsa.c
+--- a/apps/genrsa.c
++++ b/apps/genrsa.c
+@@ -175,6 +175,9 @@
+     if (!app_RAND_load())
+         goto end;
+ 
++    if (!app_require_seeded_random(prog))
++        goto end;
++
+     private = 1;
+     if (!opt_cipher(ciphername, &enc))
+         goto end;
+diff -ruN a/apps/rand.c b/apps/rand.c
+--- a/apps/rand.c
++++ b/apps/rand.c
+@@ -187,6 +187,9 @@
+     if (!app_RAND_load())
+         goto end;
+ 
++    if (!app_require_seeded_random(prog))
++        goto end;
++
+     out = bio_open_default(outfile, 'w', format);
+     if (out == NULL)
+         goto end;
+diff -ruN a/apps/req.c b/apps/req.c
+--- a/apps/req.c
++++ b/apps/req.c
+@@ -673,6 +673,8 @@
+     }
+     if (newreq && pkey == NULL) {
+         app_RAND_load_conf(req_conf, section);
++        if (!app_require_seeded_random(prog))
++            goto end;
+ 
+         if (!app_conf_try_number(req_conf, section, BITS, &newkey_len))
+             newkey_len = DEFAULT_KEY_LENGTH;
+diff -ruN a/apps/skeyutl.c b/apps/skeyutl.c
+--- a/apps/skeyutl.c
++++ b/apps/skeyutl.c
+@@ -95,6 +95,9 @@
+     if (genkey) {
+         OSSL_PARAM *params = NULL;
+ 
++        if (!app_require_seeded_random(prog))
++            goto end;
++
+         mgmt = EVP_SKEYMGMT_fetch(app_get0_libctx(),
+             skeymgmt ? skeymgmt : EVP_CIPHER_name(cipher),
+             app_get0_propq());
