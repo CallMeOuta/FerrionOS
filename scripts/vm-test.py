@@ -16317,7 +16317,164 @@ def test_net_lease(args, out):
     )
 
 
+def test_disk_identity(args, out):
+    """driver-block 02: verify read-only <nsid>.identity across NVMe, virtio-blk, and AHCI, root listing unchanged, write refused, and root-only access."""
+    expected_keys = ("bus", "model", "serial", "firmware", "namespace", "wwn", "eui64", "nguid")
+    scratch = Path(tempfile.mkdtemp(prefix="ferrion-vm-test-disk-id-"))
+    vb_a = scratch / "vb_a.img"
+    vb_b = scratch / "vb_b.img"
+    vb_noser = scratch / "vb_noser.img"
+    ahci_a = scratch / "ahci_a.img"
+    try:
+        for path in (vb_a, vb_b, vb_noser, ahci_a):
+            path.write_bytes(b"")
+            os.truncate(path, 1 << 20)
+        qemu_flags = " ".join([
+            f"-drive file={vb_a},format=raw,if=none,id=vba",
+            "-device virtio-blk-pci,drive=vba,serial=FERRION_VBLK_A",
+            f"-drive file={vb_b},format=raw,if=none,id=vbb",
+            "-device virtio-blk-pci,drive=vbb,serial=FERRION_VBLK_B",
+            f"-drive file={vb_noser},format=raw,if=none,id=vbno",
+            "-device virtio-blk-pci,drive=vbno",
+            "-device ahci,id=testahci",
+            f"-drive file={ahci_a},format=raw,if=none,id=ahcia",
+            "-device ide-hd,bus=testahci.0,drive=ahcia,serial=FERRION_AHCI_01",
+        ])
+        vm = VM(args, out, qemu_flags=qemu_flags)
+        try:
+            if not root_shell(vm, args.timeout * 2):
+                return False, f"no root shell; see {vm.out}"
+
+            list_cmd = (
+                "bash -c 'for s in $(ls /scheme | grep ^disk | sort); do "
+                "echo \"SCHEME:$s\"; ls /scheme/$s | sort; done'"
+            )
+            ans = run_status(vm, list_cmd, timeout=60)
+            if isinstance(ans, NoAnswer) or ans.status != 0:
+                return False, f"failed to list /scheme/disk*: {ans!r}; see {vm.out}"
+
+            listings = {}
+            current = None
+            for line in ans.out.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith("SCHEME:"):
+                    current = line.split(":", 1)[1]
+                    listings[current] = []
+                elif current is not None:
+                    listings[current].append(line)
+
+            (out / "root-listings.txt").write_text(
+                "\n".join(f"{s}: {','.join(entries)}" for s, entries in sorted(listings.items())) + "\n"
+            )
+            if not listings:
+                return False, f"no /scheme/disk* schemes found; see {vm.out}"
+
+            bare_disks = []
+            for scheme, entries in sorted(listings.items()):
+                for entry in entries:
+                    if not re.fullmatch(r"\d+(?:p\d+)?", entry):
+                        return False, f"unexpected root listing entry in {scheme}: {entry!r}; see {vm.out}"
+                    if entry.isdigit():
+                        bare_disks.append((scheme, entry))
+
+            records = {}
+            for scheme, nsid in bare_disks:
+                path = f"/scheme/{scheme}/{nsid}.identity"
+                ans = run_status(vm, f"cat {path}", timeout=30)
+                if isinstance(ans, NoAnswer):
+                    return False, f"no answer reading {path}; see {vm.out}"
+                if ans.status != 0:
+                    return False, f"reading {path} failed (status={ans.status}): {ans.out!r}; see {vm.out}"
+                raw = ans.out
+                raw_bytes = raw.encode("utf-8")
+                if len(raw_bytes) > 256:
+                    return False, f"{path} exceeded 256 bytes ({len(raw_bytes)}); see {vm.out}"
+                lines = [ln for ln in raw.splitlines() if ln != ""]
+                if len(lines) != len(expected_keys):
+                    return False, f"{path} expected {len(expected_keys)} lines, got {len(lines)}: {lines!r}; see {vm.out}"
+                parsed = {}
+                for line, key in zip(lines, expected_keys):
+                    if not line.startswith(f"{key}="):
+                        return False, f"{path} expected key {key}=, got {line!r}; see {vm.out}"
+                    val = line[len(key) + 1:]
+                    if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in val):
+                        return False, f"{path} non-printable value for {key}: {val!r}; see {vm.out}"
+                    parsed[key] = val
+                records[(scheme, nsid)] = parsed
+
+            (out / "identities.json").write_text(
+                json.dumps({f"{s}/{n}": rec for (s, n), rec in sorted(records.items())}, indent=2) + "\n"
+            )
+
+            nvme_recs = [((s, n), r) for (s, n), r in records.items() if r["bus"] == "nvme"]
+            vblk_recs = [((s, n), r) for (s, n), r in records.items() if r["bus"] == "virtio-blk"]
+            ahci_recs = [((s, n), r) for (s, n), r in records.items() if r["bus"] == "ahci"]
+
+            nvme_serials = {r["serial"]: r for _, r in nvme_recs}
+            if "NVME_SERIAL" not in nvme_serials or "NVME_EXTRA" not in nvme_serials:
+                return False, f"missing expected NVMe serials, got {nvme_serials!r}; see {vm.out}"
+            for ser in ("NVME_SERIAL", "NVME_EXTRA"):
+                rec = nvme_serials[ser]
+                if not rec["namespace"] or rec["model"] != "QEMU NVMe Ctrl" or not re.fullmatch(r"\d+\.\d+(?:\.\d+)*", rec["firmware"]):
+                    return False, f"unexpected NVMe identity for {ser}: {rec!r}; see {vm.out}"
+
+            vblk_by_serial = {}
+            empty_vblk = 0
+            for (s, n), rec in vblk_recs:
+                if rec["serial"] == "":
+                    empty_vblk += 1
+                else:
+                    vblk_by_serial[rec["serial"]] = (s, n)
+            if "FERRION_VBLK_A" not in vblk_by_serial or "FERRION_VBLK_B" not in vblk_by_serial:
+                return False, f"missing expected virtio-blk serials, got {vblk_recs!r}; see {vm.out}"
+            if vblk_by_serial["FERRION_VBLK_A"] == vblk_by_serial["FERRION_VBLK_B"]:
+                return False, f"identical blank virtio-blk disks mapped to same scheme/nsid; see {vm.out}"
+            if empty_vblk < 1:
+                return False, f"no-serial virtio-blk disk did not report empty serial=: {vblk_recs!r}; see {vm.out}"
+
+            ahci_matches = [r for _, r in ahci_recs if r["serial"] == "FERRION_AHCI_01"]
+            if not ahci_matches or not ahci_matches[0]["model"] or not ahci_matches[0]["firmware"]:
+                return False, f"missing or incomplete AHCI identity, got {ahci_recs!r}; see {vm.out}"
+
+            probe_targets = [nvme_recs[0][0], vblk_recs[0][0]]
+            for probe_scheme, probe_nsid in probe_targets:
+                probe_path = f"/scheme/{probe_scheme}/{probe_nsid}.identity"
+                wr_ans = run_status(vm, f"bash -c 'echo x > {probe_path} 2>&1'", timeout=30)
+                if isinstance(wr_ans, NoAnswer) or wr_ans.status == 0:
+                    return False, f"write open on {probe_path} unexpectedly succeeded: {wr_ans!r}; see {vm.out}"
+                for bad_path in (f"/scheme/{probe_scheme}/999.identity", f"/scheme/{probe_scheme}/{probe_nsid}p0.identity"):
+                    bad_ans = run_status(vm, f"bash -c 'cat {bad_path} 2>&1'", timeout=30)
+                    if isinstance(bad_ans, NoAnswer) or bad_ans.status == 0:
+                        return False, f"unexpected success opening {bad_path}: {bad_ans!r}; see {vm.out}"
+
+            mark = vm.mark()
+            vm.type("exit\n")
+            ok_user, err_user = login(vm, "user", None, None, since=mark, timeout=60)
+            if not ok_user:
+                return False, f"could not log in as user for EACCES check: {err_user}; see {vm.out}"
+            time.sleep(3)
+            for idx, (probe_scheme, probe_nsid) in enumerate(probe_targets):
+                probe_path = f"/scheme/{probe_scheme}/{probe_nsid}.identity"
+                u_mark = vm.mark()
+                vm.type(f"bash -c 'cat {probe_path} 2>&1; echo disk-id-user-{idx}-exit-$?'\n")
+                u_found = vm.wait_serial(rf"(?s)\n(.*?)disk-id-user-{idx}-exit-(\d+)\s", 30, u_mark)
+                if not u_found or int(u_found.group(2)) == 0:
+                    return False, f"non-root read of {probe_path} unexpectedly succeeded: {u_found.group(0) if u_found else 'timeout'!r}; see {vm.out}"
+
+            return True, (
+                f"{len(records)} disks verified (nvme={len(nvme_recs)}, virtio-blk={len(vblk_recs)}, "
+                f"ahci={len(ahci_recs)}), root listing clean, write and non-root reads refused"
+            )
+        finally:
+            vm.close()
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 # These start their own boots of the shared image, with a peer on QEMU's network hub.
+OWN_IMAGE["disk-identity"] = test_disk_identity
 OWN_IMAGE["net-hardening"] = test_net_hardening
 OWN_IMAGE["net-calls"] = test_net_calls
 OWN_IMAGE["net-basics"] = test_net_basics
