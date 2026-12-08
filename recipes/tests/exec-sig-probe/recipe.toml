@@ -1,0 +1,15 @@
+[package]
+description = "Verifies inherited signal dispositions, masks, altstack reset, constructor state, and posix_spawn sigmask across dynamic and static exec"
+
+[build]
+template = "custom"
+script = """
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -O2 -Wall -Wextra -Werror -pthread -static \
+    -o "${COOKBOOK_STAGE}/usr/bin/exec-sig-probe-static" \
+    "${COOKBOOK_RECIPE}/exec-sig-probe.c" ${LDFLAGS}
+DYNAMIC_INIT
+${CC} ${CFLAGS} -O2 -Wall -Wextra -Werror -pthread \
+    -o "${COOKBOOK_STAGE}/usr/bin/exec-sig-probe" \
+    "${COOKBOOK_RECIPE}/exec-sig-probe.c" ${LDFLAGS}
+"""

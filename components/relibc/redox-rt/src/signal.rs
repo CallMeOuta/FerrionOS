@@ -772,24 +772,11 @@ const fn sig_bit(sig: u32) -> u64 {
     1 << (sig - 1)
 }
 
-pub fn setup_sighandler(tcb: &RtTcb, first_thread: bool) {
-    if first_thread {
-        let _guard = SIGACTIONS_LOCK.lock();
-        for (sig_idx, action) in PROC_CONTROL_STRUCT.actions.iter().enumerate() {
-            let sig = sig_idx + 1;
-            let bits = if matches!(sig, SIGTSTP | SIGTTIN | SIGTTOU) {
-                SigactionFlags::SIG_SPECIFIC
-            } else if matches!(sig, SIGCHLD | SIGCONT | SIGURG | SIGWINCH) {
-                SigactionFlags::IGNORED
-            } else {
-                SigactionFlags::empty()
-            };
-            action.first.store(
-                (u64::from(bits.bits()) << 32) | default_handler as *const () as u64,
-                Ordering::Relaxed,
-            );
-        }
-    }
+pub fn setup_sighandler_thread(tcb: &RtTcb) {
+    assert!(core::ptr::eq(
+        &unsafe { Tcb::current() }.unwrap().os_specific,
+        tcb
+    ));
     let arch = unsafe { &mut *tcb.arch.get() };
     {
         // The asm decides whether to use the altstack, based on whether the saved stack pointer
@@ -825,8 +812,28 @@ pub fn setup_sighandler(tcb: &RtTcb, first_thread: bool) {
     fd.write(&data).expect("failed to write to sighandler fd");
     this_thread_call(CallFlags::empty(), &[ThreadCall::SyncSigTctl as u64])
         .expect("failed to sync signal tctl");
+}
 
-    // TODO: Inherited set of ignored signals
+pub fn setup_sighandler(tcb: &RtTcb, first_thread: bool) {
+    if first_thread {
+        let _guard = SIGACTIONS_LOCK.lock();
+        for (sig_idx, action) in PROC_CONTROL_STRUCT.actions.iter().enumerate() {
+            let sig = sig_idx + 1;
+            let bits = if matches!(sig, SIGTSTP | SIGTTIN | SIGTTOU) {
+                SigactionFlags::SIG_SPECIFIC
+            } else if matches!(sig, SIGCHLD | SIGCONT | SIGURG | SIGWINCH) {
+                SigactionFlags::IGNORED
+            } else {
+                SigactionFlags::empty()
+            };
+            action.first.store(
+                (u64::from(bits.bits()) << 32) | default_handler as *const () as u64,
+                Ordering::Relaxed,
+            );
+        }
+    }
+    setup_sighandler_thread(tcb);
+
     // TODO: handle error
     let _ = set_sigmask(Some(0), None);
 }

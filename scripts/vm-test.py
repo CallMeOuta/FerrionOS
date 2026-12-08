@@ -3324,11 +3324,11 @@ SIGCONT_DELIVERY_GATED_CASES = (
     "sigaction_dfl_discard_sigcont",
     "sigaction_readback",
     "exec_readback",
+    "exec_readback_dynamic",
     "stress_sigcont",
 )
 
 SIGCONT_DELIVERY_INFO_CASES = (
-    "exec_readback_dynamic",
     "sigwait_sigcont_dfl",
     "sigtimedwait_sigcont_dfl",
     "sigwaitinfo_sigcont_dfl",
@@ -13811,8 +13811,49 @@ def test_login_file_scope(vm, args):
     return False, f"has_file_scope={has_fs}, fr_rc={fr_rc}, exit={status}: {out.strip()[-240:]}; see {vm.out / 'login-file-scope.txt'}"
 
 
+def test_exec_sig(vm, args):
+    """Logs in as `root` and verifies via fenced_run that dynamic and static children inherit explicit SIG_IGN dispositions, blocked signal masks, and posix_spawn sigmasks across exec, reset caught handlers and sigaltstack, preserve .init_array constructor signal state and pthread mask inheritance, survive 200 startup SIGUSR2 rounds, and preserve SIGHUP=SIG_IGN under a shell trap-ignore exec."""
+    if not root_shell(vm, args.timeout):
+        return False, f"no root serial login within {args.timeout}s"
+    cmd = (
+        "rc=0; "
+        "/usr/bin/exec-sig-probe dyn /usr/bin/exec-sig-probe /usr/bin/exec-sig-probe-static || rc=1; "
+        "/usr/bin/exec-sig-probe-static static /usr/bin/exec-sig-probe /usr/bin/exec-sig-probe-static || rc=1; "
+        '(trap "" HUP; exec /usr/bin/exec-sig-probe --nohup-child) || rc=1; '
+        "(exit $rc)"
+    )
+    status, out = fenced_run(vm, cmd, 120, tag="exec-sig", shell="bash")
+    (vm.out / "exec-sig.txt").write_text(out)
+    if status is None:
+        return False, f"exec-sig check did not complete within 120s; see {vm.out / 'exec-sig.txt'}"
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    expected = (
+        "PASS dyn_to_dyn ",
+        "PASS dyn_to_static ",
+        "PASS dyn_spawn_dyn ",
+        "PASS dyn_spawn_static ",
+        "PASS dyn_ctor_dyn ",
+        "PASS dyn_ctor_static ",
+        "PASS dyn_startup_sig200 ",
+        "PASS static_to_dyn ",
+        "PASS static_to_static ",
+        "PASS static_spawn_dyn ",
+        "PASS static_spawn_static ",
+        "PASS static_ctor_dyn ",
+        "PASS static_ctor_static ",
+        "PASS nohup_dyn ",
+    )
+    passed = [p for p in expected if any(line.startswith(p) for line in lines)]
+    failed = [line for line in lines if line.startswith("FAIL ")]
+    if status == 0 and len(passed) == len(expected) and not failed:
+        return True, f"14/14 exec-sig rows passed (dyn+static parents/children, posix_spawn, ctor, altstack, pthread, nohup, 200 startup signals); see {vm.out / 'exec-sig.txt'}"
+    detail = " | ".join(failed[:6]) if failed else out.strip()[-240:]
+    return False, f"exit {status}, passed {len(passed)}/{len(expected)}: {detail}; see {vm.out / 'exec-sig.txt'}"
+
+
 TESTS = {"boot": test_boot, "shells": test_shells, "logout": test_logout, "ls-loop": test_ls_loop,
          "signal-handle": test_signal_handle, "tiocsctty": test_tiocsctty, "sigwinch": test_sigwinch,
+         "exec-sig": test_exec_sig,
          "login-file-scope": test_login_file_scope, "screenshots": test_screenshots,
          "tpm": test_tpm, "lockdown": test_lockdown, "login-namespace": test_login_namespace,
          "dev-parity": test_dev_parity, "firefox-headless": test_firefox_headless, "rand-seed": test_rand_seed,

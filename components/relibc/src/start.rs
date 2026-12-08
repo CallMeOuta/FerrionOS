@@ -213,10 +213,12 @@ pub unsafe extern "C" fn relibc_start_v1(
     }
 
     let is_dynamically_linked = if let Some(tcb) = unsafe { ld_so::tcb::Tcb::current() } {
+        let is_dyn = !tcb.linker_ptr.is_null();
         #[cfg(target_os = "redox")]
-        redox_rt::signal::setup_sighandler(&tcb.os_specific, true);
-
-        !tcb.linker_ptr.is_null()
+        if !is_dyn {
+            redox_rt::signal::setup_sighandler(&tcb.os_specific, true);
+        }
+        is_dyn
     } else {
         false
     };

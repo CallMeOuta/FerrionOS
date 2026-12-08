@@ -2561,7 +2561,7 @@
   "components/relibc/redox-rt/src/arch/x86_64.rs": 41,
   "components/relibc/redox-rt/src/lib.rs": 18,
   "components/relibc/redox-rt/src/proc.rs": 78,
-  "components/relibc/redox-rt/src/signal.rs": 121,
+  "components/relibc/redox-rt/src/signal.rs": 120,
   "components/relibc/redox-rt/src/sync.rs": 4,
   "components/relibc/redox-rt/src/sys.rs": 39,
   "components/relibc/redox-rt/src/thread.rs": 11,

@@ -840,6 +840,7 @@ impl Linker {
 
                 #[cfg(target_os = "redox")]
                 {
+                    redox_rt::signal::setup_sighandler_thread(&tcb.os_specific);
                     // Unmap the old TCB.
                     Sys::munmap(old_tcb, syscall::PAGE_SIZE).unwrap();
                 }

@@ -1055,7 +1055,7 @@ static int run_exec_readback_case(const char *self_path, const char *static_help
         s_ok ? "true" : "false"
     );
     printf(
-        "SIGCONT-CASE {\"name\":\"exec_readback_dynamic\",\"gated\":false,"
+        "SIGCONT-CASE {\"name\":\"exec_readback_dynamic\",\"gated\":true,"
         "\"child\":\"dynamic\",\"ign_code\":%d,\"dfl_code\":%d,\"hdl_code\":%d,\"ok\":%s}\n",
         d_ign,
         d_dfl,
@@ -1063,7 +1063,7 @@ static int run_exec_readback_case(const char *self_path, const char *static_help
         d_ok ? "true" : "false"
     );
     fflush(stdout);
-    return s_ok;
+    return (s_ok && d_ok) ? 1 : 0;
 }
 
 typedef struct {
