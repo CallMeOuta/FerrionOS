@@ -41,6 +41,13 @@ def main():
             file=sys.stderr,
         )
         return 1
+    vendor_dir = drivers_dir.parent / "vendor"
+    if not (vendor_dir / "redox-scheme" / "Cargo.toml").is_file():
+        print(
+            f"virtgpu-decode-sim: missing {vendor_dir / 'redox-scheme' / 'Cargo.toml'}",
+            file=sys.stderr,
+        )
+        return 1
 
     patch_cfg = subprocess.check_output(
         ["bash", str(ROOT / "scripts" / "drivers-lock.sh"), "patch", str(ROOT)],
@@ -54,6 +61,7 @@ def main():
             work_drivers,
             ignore=shutil.ignore_patterns("target"),
         )
+        shutil.copytree(vendor_dir, tmp_path / "vendor")
         cfg_path = tmp_path / "ferrion.toml"
         cfg_path.write_text(patch_cfg)
         lock_path = work_drivers / "Cargo.lock"
