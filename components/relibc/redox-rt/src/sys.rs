@@ -570,6 +570,22 @@ pub fn posix_getrlimit(resource: usize, rlim: &mut Rlimit) -> Result<usize> {
     )
 }
 
+pub const RLIMIT_NOFILE: usize = 7;
+
+static RLIMIT_NOFILE_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn sync_nofile_limit_from_procmgr() {
+    let mut rlim = Rlimit::const_default();
+    let limit = if posix_getrlimit(RLIMIT_NOFILE, &mut rlim).is_ok() {
+        assert!(rlim.rlim_max <= FdTblInner::CONTEXT_MAX_FILES as u64);
+        rlim.rlim_cur.min(FdTblInner::CONTEXT_MAX_FILES as u64) as usize
+    } else {
+        FdTblInner::DEFAULT_NOFILE_LIMIT
+    };
+    let _siglock = tmp_disable_signals();
+    current_filetable().inner.lock().set_nofile_limit(limit);
+}
+
 pub fn posix_setrlimit(resource: usize, rlim: &Rlimit) -> Result<usize> {
     const {
         assert!(core::mem::size_of::<Rlimit>() == 16);
@@ -577,9 +593,11 @@ pub fn posix_setrlimit(resource: usize, rlim: &Rlimit) -> Result<usize> {
     // SAFETY:
     // We ensured with the above assert that `rlim' has no padding, and
     // is plainly just two u64's.
-    let rlim = unsafe { plain::as_bytes(rlim) };
-    this_proc_call_wo(
-        rlim,
+    let rlim_bytes = unsafe { plain::as_bytes(rlim) };
+    let _siglock = (resource == RLIMIT_NOFILE).then(tmp_disable_signals);
+    let _guard = (resource == RLIMIT_NOFILE).then(|| RLIMIT_NOFILE_LOCK.lock());
+    let res = this_proc_call_wo(
+        rlim_bytes,
         CallFlags::empty(),
         &[
             ProcCall::Rlimit as u64,
@@ -588,7 +606,12 @@ pub fn posix_setrlimit(resource: usize, rlim: &Rlimit) -> Result<usize> {
             // passes FD flags to handlers of SYS_CALL
             CallFlags::WRITE.bits() as u64,
         ],
-    )
+    )?;
+    if resource == RLIMIT_NOFILE {
+        let limit = rlim.rlim_cur.min(FdTblInner::CONTEXT_MAX_FILES as u64) as usize;
+        current_filetable().inner.lock().set_nofile_limit(limit);
+    }
+    Ok(res)
 }
 
 pub fn posix_exit(status: i32) -> ! {
@@ -767,6 +790,12 @@ pub fn fdcntl(
             let target_fd = if let Some(nfd) = new_fd {
                 if cmd == FileTableVerb::Dup2 && fd == nfd {
                     return Ok(fd);
+                }
+                if cmd == FileTableVerb::Dup2
+                    && !FdTblInner::is_upper(nfd)
+                    && nfd >= fdtbl_guard.nofile_limit()
+                {
+                    return Err(Error::new(EBADF));
                 }
                 nfd
             } else {
@@ -951,7 +980,8 @@ pub fn fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize> {
                 fdtbl_guard.insert_upper(cloexec_flag, fd_guard.as_ref())?
                     | syscall::UPPER_FDTBL_TAG
             } else {
-                fdtbl_guard.add_posix(cloexec_flag, fd_guard.as_ref())?
+                let _ = fdtbl_guard.get_fd_flags(fd)?;
+                fdtbl_guard.add_posix_from(arg, cloexec_flag, fd_guard.as_ref())?
             }
         };
 
@@ -1174,12 +1204,14 @@ pub struct FdTblInner {
     posix_fdtbl: PosixFdTbl,
     upper_fdtbl: UpperFdTbl,
     active_count: usize,
+    nofile_limit: usize,
     retired_upper: [usize; MAX_RETIRED_UPPER_FDS],
     retired_upper_len: usize,
 }
 
 impl FdTblInner {
     pub const CONTEXT_MAX_FILES: u32 = 65_536;
+    pub const DEFAULT_NOFILE_LIMIT: usize = 1024;
     pub const DEFAULT_CAPACITY: usize = 64;
 
     #[expect(
@@ -1191,9 +1223,19 @@ impl FdTblInner {
             posix_fdtbl: PosixFdTbl::new(),
             upper_fdtbl: UpperFdTbl::new(),
             active_count: 0,
+            nofile_limit: Self::CONTEXT_MAX_FILES as usize,
             retired_upper: [0; MAX_RETIRED_UPPER_FDS],
             retired_upper_len: 0,
         }
+    }
+
+    pub fn set_nofile_limit(&mut self, limit: usize) {
+        assert!(limit <= Self::CONTEXT_MAX_FILES as usize);
+        self.nofile_limit = limit;
+    }
+
+    pub fn nofile_limit(&self) -> usize {
+        self.nofile_limit
     }
 
     pub fn reclaim_retired_upper(&mut self) {
@@ -1359,6 +1401,9 @@ impl FdTblInner {
         if raw_idx >= Self::CONTEXT_MAX_FILES as usize {
             return Err(Error::new(EMFILE));
         }
+        if !Self::is_upper(which) && raw_idx >= self.nofile_limit {
+            return Err(Error::new(EMFILE));
+        }
 
         if Self::is_upper(which) {
             Ok(raw_idx | syscall::UPPER_FDTBL_TAG)
@@ -1374,12 +1419,43 @@ impl FdTblInner {
         if self.active_count >= Self::CONTEXT_MAX_FILES as usize {
             return Err(Error::new(EMFILE));
         }
+        if self.posix_fdtbl.next_available_index() >= self.nofile_limit {
+            return Err(Error::new(EMFILE));
+        }
 
         let out_idx = self
             .posix_fdtbl
             .add(PosixFdTbl::flags_into_entry(entry), sync_fd)?;
         self.active_count += 1;
 
+        Ok(out_idx)
+    }
+
+    pub fn add_posix_from(
+        &mut self,
+        min_fd: usize,
+        entry: usize,
+        sync_fd: Option<&FdGuardUpper>,
+    ) -> Result<usize> {
+        if min_fd >= self.nofile_limit {
+            return Err(Error::new(EINVAL));
+        }
+        if self.active_count >= Self::CONTEXT_MAX_FILES as usize && self.retired_upper_len > 0 {
+            self.reclaim_retired_upper();
+        }
+        if self.active_count >= Self::CONTEXT_MAX_FILES as usize {
+            return Err(Error::new(EMFILE));
+        }
+        let Some(slot) = self
+            .posix_fdtbl
+            .next_available_from(min_fd, self.nofile_limit)
+        else {
+            return Err(Error::new(EMFILE));
+        };
+        let out_idx =
+            self.posix_fdtbl
+                .insert_at(slot, PosixFdTbl::flags_into_entry(entry), sync_fd)?;
+        self.active_count += 1;
         Ok(out_idx)
     }
 
@@ -1530,7 +1606,9 @@ impl FdTblInner {
             let initial_flag = PosixFdTbl::flags_into_entry(flags);
             let entries = alloc::vec![initial_flag; cnt];
 
-            let handles = self.posix_fdtbl.bulk_add_posix(entries, sync_fd)?;
+            let handles = self
+                .posix_fdtbl
+                .bulk_add_posix(entries, self.nofile_limit, sync_fd)?;
             self.active_count += cnt;
 
             for (i, &handle) in handles.iter().enumerate() {
@@ -1725,6 +1803,16 @@ impl PosixFdTbl {
         idx
     }
 
+    pub fn next_available_from(&self, min_fd: usize, limit: usize) -> Option<usize> {
+        let bound = limit.min(FdTblInner::CONTEXT_MAX_FILES as usize);
+        for idx in min_fd..bound {
+            if self.is_vacant(idx) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
     fn update_lowest_idx(&mut self, start_from: usize) {
         let mut next_lowest = start_from;
         while next_lowest < self.table.len() && self.is_occupied(next_lowest) {
@@ -1805,6 +1893,7 @@ impl PosixFdTbl {
     pub fn bulk_add_posix(
         &mut self,
         entries: Vec<FdFlags>,
+        limit: usize,
         sync_fd: Option<&FdGuardUpper>,
     ) -> Result<Vec<usize>> {
         let count = entries.len();
@@ -1815,7 +1904,7 @@ impl PosixFdTbl {
         let handles = self.find_free_posix_slots(count);
         let max_index = handles[count - 1];
 
-        if max_index >= FdTblInner::CONTEXT_MAX_FILES as usize {
+        if max_index >= limit || max_index >= FdTblInner::CONTEXT_MAX_FILES as usize {
             return Err(Error::new(EMFILE));
         }
 

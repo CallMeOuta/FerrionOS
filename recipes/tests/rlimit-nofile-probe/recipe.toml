@@ -1,0 +1,15 @@
+[package]
+description = "Verifies RLIMIT_NOFILE enforcement, inheritance, and sysconf(_SC_OPEN_MAX)"
+
+[build]
+template = "custom"
+script = """
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -O2 -Wall -Wextra -Werror -pthread -static \
+    -o "${COOKBOOK_STAGE}/usr/bin/rlimit-nofile-probe-static" \
+    "${COOKBOOK_RECIPE}/rlimit-nofile-probe.c" ${LDFLAGS}
+DYNAMIC_INIT
+${CC} ${CFLAGS} -O2 -Wall -Wextra -Werror -pthread \
+    -o "${COOKBOOK_STAGE}/usr/bin/rlimit-nofile-probe" \
+    "${COOKBOOK_RECIPE}/rlimit-nofile-probe.c" ${LDFLAGS}
+"""

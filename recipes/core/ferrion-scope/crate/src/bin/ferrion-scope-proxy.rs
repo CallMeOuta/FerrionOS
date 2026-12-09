@@ -1,5 +1,18 @@
 #[cfg(target_os = "redox")]
+fn raise_nofile_limit() {
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 && rl.rlim_cur < rl.rlim_max {
+        rl.rlim_cur = rl.rlim_max;
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) };
+    }
+}
+
+#[cfg(target_os = "redox")]
 fn main() {
+    raise_nofile_limit();
     let args: Vec<Option<u32>> = std::env::args()
         .skip(1)
         .map(|a| a.parse::<u32>().ok())

@@ -97,6 +97,7 @@ exec-sig-probe = {}
 exec-pending-sig-probe = {}
 pthread-sigmask-probe = {}
 pthread-create-fail-probe = {}
+rlimit-nofile-probe = {}
 forcekill-wakeup-probe = {}
 sigkill-exit-probe = {}
 sigcont-probe = {}

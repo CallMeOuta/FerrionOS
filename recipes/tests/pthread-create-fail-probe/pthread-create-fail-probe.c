@@ -121,6 +121,15 @@ static void *exit_race_helper(void *arg)
     _exit(EXIT_RACE_CODE);
 }
 
+static void raise_nofile_to_hard(void)
+{
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < rl.rlim_max) {
+        rl.rlim_cur = rl.rlim_max;
+        (void)setrlimit(RLIMIT_NOFILE, &rl);
+    }
+}
+
 static int run_exit_race_row(void)
 {
     int round;
@@ -135,6 +144,7 @@ static int run_exit_race_row(void)
             int nfd = open("/dev/null", O_RDONLY);
             int filled = 0;
             int i;
+            raise_nofile_to_hard();
             atomic_init(&go, 0);
             if (nfd < 0 || pthread_create(&helper, NULL, exit_race_helper, &go) != 0) {
                 _exit(91);
@@ -195,6 +205,8 @@ static int run_redox_hold(const char *go1, const char *go2, const char *label)
         fprintf(stderr, "PCF_ERR timeout waiting for %s\n", go1);
         return 1;
     }
+
+    raise_nofile_to_hard();
 
     null_fd = open("/dev/null", O_RDONLY);
     if (null_fd < 0) {
@@ -376,6 +388,8 @@ static int run_linux_diff(void)
         fprintf(stderr, "LINUX_ERR setrlimit errno=%d\n", errno);
         return 1;
     }
+
+    raise_nofile_to_hard();
 
     null_fd = open("/dev/null", O_RDONLY);
     if (null_fd < 0) {

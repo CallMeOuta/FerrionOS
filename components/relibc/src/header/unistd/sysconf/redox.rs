@@ -3,7 +3,7 @@ use core::convert::TryInto;
 use crate::{
     error::Errno,
     fs::File,
-    header::{errno, fcntl, limits, sys_statvfs, unistd::sysconf::constants::*},
+    header::{errno, fcntl, limits, sys_resource, sys_statvfs, unistd::sysconf::constants::*},
     io::Read,
     out::Out,
     platform::{
@@ -19,7 +19,14 @@ pub(super) fn sysconf_impl(name: c_int) -> c_long {
         _SC_CHILD_MAX => 65536,
         _SC_CLK_TCK => redox_rt::CLK_TCK as c_long,
         _SC_NGROUPS_MAX => limits::NGROUPS_MAX as c_long,
-        _SC_OPEN_MAX => 1024,
+        _SC_OPEN_MAX => {
+            let mut lim = core::mem::MaybeUninit::<sys_resource::rlimit>::uninit();
+            if Sys::getrlimit(sys_resource::RLIMIT_NOFILE, Out::from_uninit_mut(&mut lim)).is_ok() {
+                unsafe { lim.assume_init().rlim_cur as c_long }
+            } else {
+                1024
+            }
+        }
         _SC_STREAM_MAX => 16,
         _SC_TZNAME_MAX => -1,
         _SC_VERSION => 200809,

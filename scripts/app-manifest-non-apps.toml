@@ -252,6 +252,9 @@ reason = "Base filesystem daemon and host image tools."
 [non_app.relibc]
 reason = "Base C standard library and dynamic loader."
 
+[non_app.rlimit-nofile-probe]
+reason = "In-OS test probe for RLIMIT_NOFILE enforcement and inheritance."
+
 [non_app.scheme-short-read-probe]
 reason = "In-OS test probe for short-read scheme checks."
 

@@ -15484,10 +15484,51 @@ def test_pthread_create_fail(vm, args):
     return True, " | ".join(summaries) + f"; see {vm.out / 'pthread-create-fail.txt'}"
 
 
+def test_rlimit_nofile(vm, args):
+    """A process cannot open a descriptor at or above its RLIMIT_NOFILE soft limit."""
+    if not root_shell(vm, args.timeout):
+        return False, f"no root serial login within {args.timeout}s"
+    d_st, d_out = fenced_run(vm, "/usr/bin/rlimit-nofile-probe dyn", 120, tag="rlimit-nofile-dyn", shell="bash")
+    s_st, s_out = fenced_run(vm, "/usr/bin/rlimit-nofile-probe-static static", 120, tag="rlimit-nofile-static", shell="bash")
+    out = d_out + "\n" + s_out
+    (vm.out / "rlimit-nofile.txt").write_text(out)
+    if d_st is None or s_st is None:
+        return False, f"rlimit-nofile check did not complete (dyn={d_st}, static={s_st}); see {vm.out / 'rlimit-nofile.txt'}"
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    expected = (
+        "PASS dyn_row1_initial_sysconf ",
+        "PASS dyn_row2_lower_emfile ",
+        "PASS dyn_row3_dup2_fdupfd ",
+        "PASS dyn_row4_lower_below_open ",
+        "PASS dyn_row5_setrlimit_rules ",
+        "PASS dyn_row6a_runtime_at_16 ",
+        "PASS dyn_row6b_fork_inherit_16 ",
+        "PASS dyn_row6c_exec_inherit_16 ",
+        "PASS dyn_row6d_spawn_inherit_16 ",
+        "PASS dyn_row7_root_raise_clamp ",
+        "PASS static_row1_initial_sysconf ",
+        "PASS static_row2_lower_emfile ",
+        "PASS static_row3_dup2_fdupfd ",
+        "PASS static_row4_lower_below_open ",
+        "PASS static_row5_setrlimit_rules ",
+        "PASS static_row6a_runtime_at_16 ",
+        "PASS static_row6b_fork_inherit_16 ",
+        "PASS static_row6c_exec_inherit_16 ",
+        "PASS static_row6d_spawn_inherit_16 ",
+        "PASS static_row7_root_raise_clamp ",
+    )
+    passed = [p for p in expected if any(line.startswith(p) for line in lines)]
+    failed = [line for line in lines if line.startswith("FAIL ")]
+    if d_st == 0 and s_st == 0 and len(passed) == len(expected) and not failed:
+        return True, f"20/20 rlimit-nofile rows passed (dyn+static initial 1024/65536, EMFILE, dup2/F_DUPFD, lower-below-open, EPERM/EINVAL, runtime/fork/exec/spawn at 16, root clamp); see {vm.out / 'rlimit-nofile.txt'}"
+    detail = " | ".join(failed[:6]) if failed else out.strip()[-240:]
+    return False, f"exit dyn={d_st} static={s_st}, passed {len(passed)}/{len(expected)}: {detail}; see {vm.out / 'rlimit-nofile.txt'}"
+
+
 TESTS = {"boot": test_boot, "shells": test_shells, "logout": test_logout, "ls-loop": test_ls_loop,
          "signal-handle": test_signal_handle, "tiocsctty": test_tiocsctty, "sigwinch": test_sigwinch,
          "exec-sig": test_exec_sig, "exec-pending-sig": test_exec_pending_sig, "pthread-sigmask": test_pthread_sigmask,
-         "pthread-create-fail": test_pthread_create_fail, "log-sink": test_log_sink,
+         "pthread-create-fail": test_pthread_create_fail, "rlimit-nofile": test_rlimit_nofile, "log-sink": test_log_sink,
          "login-file-scope": test_login_file_scope, "screenshots": test_screenshots,
          "tpm": test_tpm, "lockdown": test_lockdown, "login-namespace": test_login_namespace,
          "dev-parity": test_dev_parity, "firefox-headless": test_firefox_headless, "rand-seed": test_rand_seed,

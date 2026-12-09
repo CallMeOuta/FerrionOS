@@ -297,6 +297,9 @@ impl Pal for Sys {
     }
 
     fn dup2(fd1: c_int, fd2: c_int) -> Result<c_int> {
+        if fd1 < 0 || fd2 < 0 {
+            return Err(Errno(EBADF));
+        }
         let r = redox_rt::sys::dup2(fd1 as usize, fd2 as usize);
         trace_log!("dup2({fd1}, {fd2}) = {:?}", r);
         Ok(r? as c_int)
@@ -473,6 +476,16 @@ impl Pal for Sys {
                 flock.l_len = (payload[1] & !LOCK_EXCLUSIVE) as off_t;
                 flock.l_pid = if pid == 0 { -1 } else { pid as pid_t };
                 return Ok(0);
+            }
+
+            fcntl::F_DUPFD | fcntl::F_DUPFD_CLOEXEC => {
+                if (args as c_int) < 0 {
+                    return Err(Errno(EINVAL));
+                }
+                return Ok(
+                    redox_rt::sys::fcntl(fd as usize, cmd as usize, (args as c_int) as usize)?
+                        as c_int,
+                );
             }
 
             _ => {}
