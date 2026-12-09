@@ -4,6 +4,7 @@ blake3 = "c048df2e61382c619b609f94156ea73d29c96f536ff2de5abb8e9a1a871c63ac"
 patches = [
     "redox.patch",
     "poll-idle-connection-input.patch",
+    "ferrion-tls-policy-floor.patch",
 ]
 
 [build]
