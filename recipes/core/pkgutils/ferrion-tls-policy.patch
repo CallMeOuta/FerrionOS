@@ -1,0 +1,380 @@
+FerrionOS change to pkgutils 0.3.3 (MIT license, kept):
+- pkg-lib/Cargo.toml and pkgar-repo/Cargo.toml switch ureq from feature "rustls" to "rustls-no-provider" + "rustls-webpki-roots" and depend on ferrion-rustls-policy so missing explicit providers panic instead of falling back to stock ring.
+- pkg-lib/src/net_backend/ureq_backend.rs passes ferrion_rustls_policy::provider() explicitly to ureq TlsConfig and honours SSL_CERT_FILE (bounded read <= 256 KiB / <= 256 certs, fail-closed on I/O or parse error, never disabling verification, replacing built-in webpki roots when set).
+- pkgar-repo/src/lib.rs passes ferrion_rustls_policy::provider() explicitly in new_client().
+- Cargo.lock updated for offline --locked builds.
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 9ff63fa..8d498ac 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -58,12 +58,24 @@ version = "0.7.8"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+ 
++[[package]]
++name = "autocfg"
++version = "1.5.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
++
+ [[package]]
+ name = "base64"
+ version = "0.23.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+ 
++[[package]]
++name = "base64ct"
++version = "1.8.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
++
+ [[package]]
+ name = "bitflags"
+ version = "2.13.2"
+@@ -206,6 +218,12 @@ version = "1.1.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
+ 
++[[package]]
++name = "cmov"
++version = "0.5.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
++
+ [[package]]
+ name = "colorchoice"
+ version = "1.0.5"
+@@ -293,7 +311,18 @@ version = "0.2.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
+ dependencies = [
++ "getrandom",
+  "hybrid-array",
++ "rand_core",
++]
++
++[[package]]
++name = "ctutils"
++version = "0.4.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
++dependencies = [
++ "cmov",
+ ]
+ 
+ [[package]]
+@@ -322,6 +351,16 @@ dependencies = [
+  "syn 2.0.119",
+ ]
+ 
++[[package]]
++name = "der"
++version = "0.8.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
++dependencies = [
++ "const-oid",
++ "zeroize",
++]
++
+ [[package]]
+ name = "digest"
+ version = "0.11.3"
+@@ -402,6 +441,15 @@ version = "2.5.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+ 
++[[package]]
++name = "ferrion-rustls-policy"
++version = "0.1.0"
++dependencies = [
++ "ml-kem",
++ "rustls",
++ "zeroize",
++]
++
+ [[package]]
+ name = "fiat-crypto"
+ version = "0.2.9"
+@@ -477,6 +525,7 @@ version = "0.4.15"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
+ dependencies = [
++ "ctutils",
+  "typenum",
+  "zeroize",
+ ]
+@@ -543,6 +592,16 @@ dependencies = [
+  "cpufeatures 0.3.1",
+ ]
+ 
++[[package]]
++name = "kem"
++version = "0.3.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
++dependencies = [
++ "crypto-common",
++ "rand_core",
++]
++
+ [[package]]
+ name = "libc"
+ version = "0.2.189"
+@@ -589,6 +648,43 @@ dependencies = [
+  "winapi",
+ ]
+ 
++[[package]]
++name = "ml-kem"
++version = "0.3.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a9ba01ebcf90f6aff8e9b9f55bb69b19e6250e4ade5787d0040eaa27dd226238"
++dependencies = [
++ "hybrid-array",
++ "kem",
++ "module-lattice",
++ "pkcs8",
++ "rand_core",
++ "sha3",
++ "shake",
++ "zeroize",
++]
++
++[[package]]
++name = "module-lattice"
++version = "0.2.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "fd2d44726fa99101900dbaee1ee3821fecffe3eac435ac75ffa18be3a538e8aa"
++dependencies = [
++ "ctutils",
++ "hybrid-array",
++ "num-traits",
++ "zeroize",
++]
++
++[[package]]
++name = "num-traits"
++version = "0.2.19"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
++dependencies = [
++ "autocfg",
++]
++
+ [[package]]
+ name = "numtoa"
+ version = "0.2.4"
+@@ -619,6 +715,16 @@ version = "2.3.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+ 
++[[package]]
++name = "pkcs8"
++version = "0.11.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
++dependencies = [
++ "der",
++ "spki",
++]
++
+ [[package]]
+ name = "pkgar"
+ version = "0.3.3"
+@@ -664,6 +770,7 @@ dependencies = [
+ name = "pkgar-repo"
+ version = "0.3.3"
+ dependencies = [
++ "ferrion-rustls-policy",
+  "pkgar-core",
+  "pkgar-keys",
+  "thiserror",
+@@ -731,6 +838,7 @@ name = "redox-pkg"
+ version = "0.3.3"
+ dependencies = [
+  "dirs",
++ "ferrion-rustls-policy",
+  "hex",
+  "indicatif",
+  "pkgar",
+@@ -925,12 +1033,33 @@ dependencies = [
+  "sponge-cursor",
+ ]
+ 
++[[package]]
++name = "shake"
++version = "0.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
++dependencies = [
++ "digest",
++ "keccak",
++ "sponge-cursor",
++]
++
+ [[package]]
+ name = "shlex"
+ version = "2.0.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+ 
++[[package]]
++name = "spki"
++version = "0.8.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
++dependencies = [
++ "base64ct",
++ "der",
++]
++
+ [[package]]
+ name = "sponge-cursor"
+ version = "0.1.0"
+diff --git a/pkg-lib/Cargo.toml b/pkg-lib/Cargo.toml
+index 1ac9d8d..9e21589 100644
+--- a/pkg-lib/Cargo.toml
++++ b/pkg-lib/Cargo.toml
+@@ -18,6 +18,7 @@ required-features = ["library"]
+ 
+ [dependencies]
+ dirs = { version = "7.0.0", optional = true }
++ferrion-rustls-policy = { path = "../../../ferrion-rustls-policy/crate", optional = true }
+ hex = { version = "0.4", features = ["serde"] }
+ indicatif = { version = "0.18", optional = true, default-features = false }
+ pkgar = { path = "../pkgar", optional = true, version = "0.3.3" }
+@@ -30,10 +31,10 @@ toml = "1"
+ [features]
+ default = ["library"]
+ indicatif = ["dep:indicatif"]
+-library = ["dirs", "pkgar", "pkgar-core", "ureq"]
++library = ["dirs", "ferrion-rustls-policy", "pkgar", "pkgar-core", "ureq"]
+ 
+ [dependencies.ureq]
+ version = "3.4"
+ default-features = false
+-features = ["rustls"]
++features = ["rustls-no-provider", "rustls-webpki-roots"]
+ optional = true
+diff --git a/pkg-lib/src/net_backend/ureq_backend.rs b/pkg-lib/src/net_backend/ureq_backend.rs
+index fa6ba90..f1e4b8a 100644
+--- a/pkg-lib/src/net_backend/ureq_backend.rs
++++ b/pkg-lib/src/net_backend/ureq_backend.rs
+@@ -1,14 +1,66 @@
+ use std::{
+     cell::RefCell,
++    env,
++    fs::File,
+     io::{Read, Write},
++    path::Path,
+     rc::Rc,
+     time::Duration,
+ };
+ 
+ use super::{Callback, DownloadBackend, DownloadError};
+ use crate::net_backend::DownloadBackendWriter;
++use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, parse_pem};
+ use ureq::Agent;
+ 
++const MAX_SSL_CERT_FILE_BYTES: u64 = 262_144;
++const MAX_SSL_CERT_FILE_CERTS: usize = 256;
++
++fn load_ssl_cert_file(path: &Path) -> Result<Vec<Certificate<'static>>, DownloadError> {
++    let file = File::open(path)?;
++    let meta = file.metadata()?;
++    if meta.len() > MAX_SSL_CERT_FILE_BYTES {
++        return Err(DownloadError::Other(format!(
++            "SSL_CERT_FILE {} exceeds {} bytes",
++            path.display(),
++            MAX_SSL_CERT_FILE_BYTES
++        )));
++    }
++    let mut pem_bytes = Vec::new();
++    file.take(MAX_SSL_CERT_FILE_BYTES + 1)
++        .read_to_end(&mut pem_bytes)?;
++    if pem_bytes.len() as u64 > MAX_SSL_CERT_FILE_BYTES {
++        return Err(DownloadError::Other(format!(
++            "SSL_CERT_FILE {} exceeds {} bytes",
++            path.display(),
++            MAX_SSL_CERT_FILE_BYTES
++        )));
++    }
++    let mut certs = Vec::new();
++    for item in parse_pem(&pem_bytes) {
++        let item = item.map_err(|e| {
++            DownloadError::Other(format!("SSL_CERT_FILE {} parse error: {e}", path.display()))
++        })?;
++        if let PemItem::Certificate(cert) = item {
++            if certs.len() >= MAX_SSL_CERT_FILE_CERTS {
++                return Err(DownloadError::Other(format!(
++                    "SSL_CERT_FILE {} exceeds {} certificates",
++                    path.display(),
++                    MAX_SSL_CERT_FILE_CERTS
++                )));
++            }
++            certs.push(cert);
++        }
++    }
++    if certs.is_empty() {
++        return Err(DownloadError::Other(format!(
++            "SSL_CERT_FILE {} contains no PEM certificates",
++            path.display()
++        )));
++    }
++    Ok(certs)
++}
++
+ /// Network backend
+ #[derive(Clone)]
+ pub struct UreqBackend {
+@@ -17,8 +69,17 @@ pub struct UreqBackend {
+ 
+ impl DownloadBackend for UreqBackend {
+     fn new() -> Result<Self, DownloadError> {
++        let mut tls_builder = TlsConfig::builder()
++            .unversioned_rustls_crypto_provider(ferrion_rustls_policy::provider());
++        if let Some(cert_path) = env::var_os("SSL_CERT_FILE") {
++            if !cert_path.is_empty() {
++                let certs = load_ssl_cert_file(Path::new(&cert_path))?;
++                tls_builder = tls_builder.root_certs(RootCerts::new_with_certs(&certs));
++            }
++        }
+         let client = Agent::new_with_config(
+             Agent::config_builder()
++                .tls_config(tls_builder.build())
+                 .timeout_connect(Some(Duration::new(5, 0)))
+                 .build(),
+         );
+diff --git a/pkgar-repo/Cargo.toml b/pkgar-repo/Cargo.toml
+index a79f0f4..cd51328 100644
+--- a/pkgar-repo/Cargo.toml
++++ b/pkgar-repo/Cargo.toml
+@@ -8,7 +8,8 @@ repository = "https://gitlab.redox-os.org/redox-os/pkgar"
+ edition.workspace = true
+ 
+ [dependencies]
++ferrion-rustls-policy = { path = "../../../ferrion-rustls-policy/crate" }
+ pkgar-keys = { path = "../pkgar-keys", version = "0.3.3" }
+ pkgar-core = { path = "../pkgar-core", version = "0.3.3" }
+-ureq = { version = "3.4", default-features = false, features = ["rustls"] }
++ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+ thiserror = "2"
+diff --git a/pkgar-repo/src/lib.rs b/pkgar-repo/src/lib.rs
+index 377601e..3f898f5 100644
+--- a/pkgar-repo/src/lib.rs
++++ b/pkgar-repo/src/lib.rs
+@@ -20,7 +20,11 @@ pub fn is_remote(path: &str) -> bool {
+ 
+ /// Create a new HTTP client with good default configuration.
+ pub fn new_client() -> ureq::Agent {
++    let tls_config = ureq::tls::TlsConfig::builder()
++        .unversioned_rustls_crypto_provider(ferrion_rustls_policy::provider())
++        .build();
+     let config = ureq::Agent::config_builder()
++        .tls_config(tls_config)
+         .timeout_connect(Some(Duration::from_secs(5)))
+         .build();
+     ureq::Agent::new_with_config(config)

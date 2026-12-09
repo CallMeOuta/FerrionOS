@@ -7395,6 +7395,347 @@ def test_tls_policy(vm, args):
     return True, summary
 
 
+def test_rustls_policy(vm, args):
+    """Checks rustls-policy-probe negotiated protocol/suite/group and pkg search over HTTPS against local openssl s_server -WWW endpoints (TLS 1.2, AES-128, ML-KEM-only, hybrid, and secp384r1) on both AES-NI and AES-off boots (x86_64 KVM)."""
+    import tomllib
+
+    log_lines = []
+    report = {"aes_on": {}, "aes_off": {}}
+
+    def login_root(target_vm, label):
+        if not target_vm.wait_serial(r"login: ", args.timeout):
+            return f"{label}: no serial login"
+        target_vm.type("root\n")
+        if not target_vm.wait_serial(r"(?i)password: ", 20):
+            return f"{label}: no password prompt"
+        target_vm.type("password\n")
+        if not target_vm.wait_serial(r"root:.*# ", 20):
+            return f"{label}: root shell did not start"
+        return None
+
+    def run_ion_script(target_vm, label, lines, timeout=180):
+        script_lines = list(lines) + ["echo RP-DONE-42"]
+        since = target_vm.mark()
+        target_vm.type(f"head -n {len(script_lines)} > /tmp/rp.ion\n")
+        if not target_vm.wait_serial(rf"head -n {len(script_lines)} > /tmp/rp\.ion", 15, since):
+            return None, f"{label}: head upload prompt did not echo"
+        time.sleep(0.2)
+        since_up = target_vm.mark()
+        for line in script_lines:
+            target_vm.type(line + "\n")
+            time.sleep(0.02)
+        if not target_vm.wait_serial(r"root:.*# ", 45, since_up):
+            return None, f"{label}: script upload did not return to prompt"
+        since_run = target_vm.mark()
+        target_vm.type("ion /tmp/rp.ion\n")
+        found = target_vm.wait_serial(r"(?s)ion /tmp/rp\.ion\r?\n(.*?)\r?\nRP-DONE-42", timeout, since_run)
+        if not found:
+            return None, f"{label}: ion script did not reach RP-DONE-42 within {timeout}s"
+        out = found.group(1).replace("\r", "")
+        log_lines.append(f"=== {label} ===\n{out}")
+        return out, None
+
+    def parse_sections(out):
+        sections = {}
+        pattern = re.compile(r"(?ms)^RPB (\S+)\n(.*?)RPE \1 (\d+)$")
+        for match in pattern.finditer(out):
+            sections[match.group(1)] = (int(match.group(3)), match.group(2))
+        return sections
+
+    def add_step(lines, tag, cmd):
+        lines.append(f"echo RPB {tag}")
+        lines.append(cmd)
+        lines.append(f"echo RPE {tag} $?")
+
+    def parse_cpu_features(text):
+        match = re.search(r"(?m)^Features:\s*(.*)$", text)
+        return set(match.group(1).split()) if match else set()
+
+    def pick_free_port():
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    def wait_port_ready(port, proc, label):
+        for _ in range(TLS_POLICY_SERVER_READY_ITERS):
+            if proc.poll() is not None:
+                stderr = proc.stderr.read() if proc.stderr else ""
+                raise RuntimeError(f"openssl s_server {label} exited early ({proc.returncode}): {stderr.strip()}")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError(f"openssl s_server {label} did not listen on 127.0.0.1:{port}")
+
+    target = f"{args.arch}-unknown-redox"
+    repo_src = ROOT / "repo" / target
+    head = repo_src / f"{FIXTURE_PACKAGE}.toml"
+    if not head.exists():
+        return False, f"fixture {head.relative_to(ROOT)} missing; cook make r.{FIXTURE_PACKAGE}"
+
+    with tempfile.TemporaryDirectory(prefix="ferrion-rustls-policy-") as td:
+        tmp_dir = Path(td).resolve()
+        if str(tmp_dir).startswith(str(ROOT.resolve()) + os.sep) or tmp_dir == ROOT.resolve():
+            raise RuntimeError(f"temporary TLS key directory {tmp_dir} must stay outside {ROOT}")
+
+        repo_dir = tmp_dir / "repo"
+        target_dir = repo_dir / target
+        target_dir.mkdir(parents=True)
+        shutil.copy(head, target_dir)
+        shutil.copy(repo_src / f"{FIXTURE_PACKAGE}.pkgar", target_dir)
+        blake3 = tomllib.loads(head.read_text())["blake3"]
+        (target_dir / "repo.toml").write_text(f'[packages]\n{FIXTURE_PACKAGE} = "{blake3}"\n')
+        shutil.copy(ROOT / "build" / "id_ed25519.pub.toml", repo_dir)
+
+        ca_key = tmp_dir / "ca.key"
+        ca_pem = tmp_dir / "ca.pem"
+        srv_key = tmp_dir / "srv.key"
+        srv_csr = tmp_dir / "srv.csr"
+        srv_ext = tmp_dir / "srv.ext"
+        srv_pem = tmp_dir / "srv.pem"
+
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+             "-nodes", "-days", "1", "-subj", "/CN=FerrionOS-Rustls-Test-CA",
+             "-addext", "basicConstraints=critical,CA:TRUE",
+             "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+             "-keyout", str(ca_key), "-out", str(ca_pem)],
+            check=True, capture_output=True, text=True,
+        )
+        subprocess.run(
+            ["openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+             "-nodes", "-subj", "/CN=10.0.2.2",
+             "-keyout", str(srv_key), "-out", str(srv_csr)],
+            check=True, capture_output=True, text=True,
+        )
+        srv_ext.write_text(
+            "basicConstraints=CA:FALSE\n"
+            "keyUsage=digitalSignature\n"
+            "extendedKeyUsage=serverAuth\n"
+            "subjectAltName=IP:10.0.2.2,IP:127.0.0.1\n"
+        )
+        subprocess.run(
+            ["openssl", "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_pem), "-CAkey", str(ca_key),
+             "-CAcreateserial", "-days", "1", "-extfile", str(srv_ext), "-out", str(srv_pem)],
+            check=True, capture_output=True, text=True,
+        )
+        ca_lines = [line.strip() for line in ca_pem.read_text().splitlines() if line.strip()]
+        ca_printf_cmd = "printf '%s\\n' " + " ".join(f"'{line}'" for line in ca_lines) + " > /tmp/ca.pem"
+
+        endpoint_specs = [
+            ("tls12", ["-no_tls1_3"]),
+            ("aes128", ["-tls1_3", "-ciphersuites", "TLS_AES_128_GCM_SHA256"]),
+            ("mlkem", ["-tls1_3", "-groups", "X25519MLKEM768",
+                       "-ciphersuites", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256"]),
+            ("hybrid", ["-tls1_3", "-groups", "X25519MLKEM768:X25519:secp256r1:secp384r1",
+                        "-ciphersuites", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256"]),
+            ("p384", ["-tls1_3", "-groups", "secp384r1",
+                      "-ciphersuites", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256"]),
+        ]
+        ports = {}
+        servers = []
+        try:
+            for name, extra in endpoint_specs:
+                port = pick_free_port()
+                ports[name] = port
+                proc = subprocess.Popen(
+                    ["openssl", "s_server", "-accept", f"127.0.0.1:{port}",
+                     "-cert", str(srv_pem), "-key", str(srv_key), "-WWW", *extra],
+                    cwd=str(repo_dir), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                )
+                servers.append(proc)
+                wait_port_ready(port, proc, name)
+
+            def pkg_cmd(port):
+                return (
+                    f"rm -rf /etc/pkg.d; mkdir -p /etc/pkg.d; "
+                    f"echo https://10.0.2.2:{port} > /etc/pkg.d/90_vm_test; "
+                    f"env SSL_CERT_FILE=/tmp/ca.pem pkg --yes search {FIXTURE_PACKAGE}"
+                )
+
+            def build_probe_lines(full_matrix):
+                lines = [ca_printf_cmd]
+                add_step(lines, "cpu", "cat /scheme/sys/cpu")
+                add_step(lines, "probe-tls12",
+                         f"rustls-policy-probe connect 10.0.2.2:{ports['tls12']} /tmp/ca.pem --provider=policy")
+                add_step(lines, "probe-aes128",
+                         f"rustls-policy-probe connect 10.0.2.2:{ports['aes128']} /tmp/ca.pem --provider=policy")
+                add_step(lines, "probe-hybrid",
+                         f"rustls-policy-probe connect 10.0.2.2:{ports['hybrid']} /tmp/ca.pem --provider=policy")
+                add_step(lines, "pkg-tls12", pkg_cmd(ports["tls12"]))
+                add_step(lines, "pkg-aes128", pkg_cmd(ports["aes128"]))
+                add_step(lines, "pkg-hybrid", pkg_cmd(ports["hybrid"]))
+                if full_matrix:
+                    add_step(lines, "probe-kx-edges", "rustls-policy-probe kx-edge-cases")
+                    add_step(lines, "probe-mlkem",
+                             f"rustls-policy-probe connect 10.0.2.2:{ports['mlkem']} /tmp/ca.pem --provider=policy")
+                    add_step(lines, "probe-p384",
+                             f"rustls-policy-probe connect 10.0.2.2:{ports['p384']} /tmp/ca.pem --provider=policy")
+                    add_step(lines, "pkg-mlkem", pkg_cmd(ports["mlkem"]))
+                    add_step(lines, "pkg-p384", pkg_cmd(ports["p384"]))
+                return lines
+
+            problems = []
+            stats = {"probe": [0, 0], "pkg": [0, 0]}
+
+            def check_boot(sec, boot_label, expected_suite, expect_aes_feature, full_matrix):
+                boot_rep = {}
+                cpu_rc, cpu_txt = sec.get("cpu", (None, ""))
+                features = parse_cpu_features(cpu_txt)
+                boot_rep["cpu_rc"] = cpu_rc
+                boot_rep["has_aes"] = "aes" in features
+                boot_rep["has_pclmulqdq"] = "pclmulqdq" in features
+                if cpu_rc != 0:
+                    problems.append(f"{boot_label}: cat /scheme/sys/cpu failed rc={cpu_rc}")
+                elif expect_aes_feature and not ("aes" in features and "pclmulqdq" in features):
+                    problems.append(f"{boot_label}: expected aes and pclmulqdq in /scheme/sys/cpu, got {sorted(features)}")
+                elif not expect_aes_feature and "aes" in features:
+                    problems.append(f"{boot_label}: expected aes absent in /scheme/sys/cpu, still present")
+
+                def record(kind, key, ok, detail):
+                    stats[kind][1] += 1
+                    boot_rep[key] = {"ok": ok, "detail": detail}
+                    if ok:
+                        stats[kind][0] += 1
+                    else:
+                        problems.append(f"{boot_label} {key}: {detail}")
+
+                for key, expected_alert in (
+                    ("probe-tls12", "ProtocolVersion"),
+                    ("probe-aes128", "HandshakeFailure"),
+                ):
+                    rc, out = sec.get(key, (None, ""))
+                    has_alert = expected_alert in out
+                    has_unknown_issuer = "UnknownIssuer" in out
+                    ok = rc is not None and rc != 0 and has_alert and not has_unknown_issuer
+                    record(
+                        "probe",
+                        key,
+                        ok,
+                        f"rc={rc}, expected={expected_alert}({has_alert}), unknown_issuer={has_unknown_issuer}",
+                    )
+
+                rc, out = sec.get("probe-hybrid", (None, ""))
+                want_hw = "hw_aes=true" if expect_aes_feature else "hw_aes=false"
+                ok = (
+                    rc == 0
+                    and want_hw in out
+                    and "protocol=TLSv1_3" in out
+                    and f"suite={expected_suite}" in out
+                    and "group=X25519MLKEM768" in out
+                )
+                record("probe", "probe-hybrid", ok,
+                       f"rc={rc}, expected {want_hw} + TLSv1_3 + {expected_suite} + X25519MLKEM768")
+
+                for key, expected_alert in (
+                    ("pkg-tls12", "ProtocolVersion"),
+                    ("pkg-aes128", "HandshakeFailure"),
+                ):
+                    rc, out = sec.get(key, (None, ""))
+                    has_alert = expected_alert in out
+                    has_unknown_issuer = "UnknownIssuer" in out
+                    ok = (
+                        rc is not None
+                        and "error:" in out.lower()
+                        and has_alert
+                        and not has_unknown_issuer
+                        and FIXTURE_PACKAGE not in out
+                    )
+                    record(
+                        "pkg",
+                        key,
+                        ok,
+                        f"rc={rc}, expected={expected_alert}({has_alert}), unknown_issuer={has_unknown_issuer}, fixture_found={FIXTURE_PACKAGE in out}",
+                    )
+
+                rc, out = sec.get("pkg-hybrid", (None, ""))
+                ok = rc == 0 and "error:" not in out.lower() and FIXTURE_PACKAGE in out
+                record("pkg", "pkg-hybrid", ok, f"rc={rc}, fixture_found={FIXTURE_PACKAGE in out}")
+
+                if full_matrix:
+                    rc, out = sec.get("probe-kx-edges", (None, ""))
+                    ok = (
+                        rc == 0
+                        and "len=0 ok=InvalidKeyShare" in out
+                        and "len=1119 ok=InvalidKeyShare" in out
+                        and "len=1121 ok=InvalidKeyShare" in out
+                    )
+                    record("probe", "probe-kx-edges", ok, f"rc={rc}")
+
+                    rc, out = sec.get("probe-mlkem", (None, ""))
+                    ok = (
+                        rc == 0
+                        and "protocol=TLSv1_3" in out
+                        and f"suite={expected_suite}" in out
+                        and "group=X25519MLKEM768" in out
+                    )
+                    record("probe", "probe-mlkem", ok,
+                           f"rc={rc}, expected TLSv1_3 + {expected_suite} + X25519MLKEM768")
+
+                    rc, out = sec.get("probe-p384", (None, ""))
+                    ok = rc == 0 and "protocol=TLSv1_3" in out and "group=secp384r1" in out
+                    record("probe", "probe-p384", ok, f"rc={rc}, expected TLSv1_3 + secp384r1")
+
+                    for key in ("pkg-mlkem", "pkg-p384"):
+                        rc, out = sec.get(key, (None, ""))
+                        ok = rc == 0 and "error:" not in out.lower() and FIXTURE_PACKAGE in out
+                        record("pkg", key, ok, f"rc={rc}, fixture_found={FIXTURE_PACKAGE in out}")
+
+                return boot_rep
+
+            err = login_root(vm, "aes-on")
+            if err:
+                return False, err
+            aes_on_out, err = run_ion_script(vm, "aes-on", build_probe_lines(True))
+            vm.kill()
+            if err:
+                (vm.out / "rustls-policy.txt").write_text("\n\n".join(log_lines) + "\n")
+                return False, err
+            report["aes_on"] = check_boot(
+                parse_sections(aes_on_out), "aes-on", "TLS13_AES_256_GCM_SHA384", True, True
+            )
+
+            no_aes_dir = vm.out / "aes-off"
+            no_aes_dir.mkdir(parents=True, exist_ok=True)
+            no_aes_vm = VM(args, no_aes_dir, qemu_flags=TLS_POLICY_NO_AES_FLAGS)
+            try:
+                err = login_root(no_aes_vm, "aes-off")
+                if err:
+                    (vm.out / "rustls-policy.txt").write_text("\n\n".join(log_lines) + "\n")
+                    return False, err
+                aes_off_out, err = run_ion_script(no_aes_vm, "aes-off", build_probe_lines(False))
+                no_aes_vm.kill()
+                if err:
+                    (vm.out / "rustls-policy.txt").write_text("\n\n".join(log_lines) + "\n")
+                    return False, err
+                report["aes_off"] = check_boot(
+                    parse_sections(aes_off_out), "aes-off", "TLS13_CHACHA20_POLY1305_SHA256", False, False
+                )
+            finally:
+                no_aes_vm.close()
+        finally:
+            for proc in servers:
+                proc.terminate()
+            for proc in servers:
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+    (vm.out / "rustls-policy.txt").write_text("\n\n".join(log_lines) + "\n")
+    (vm.out / "rustls-policy.json").write_text(json.dumps(report, indent=2) + "\n")
+
+    summary = (
+        f"probe {stats['probe'][0]}/{stats['probe'][1]}, "
+        f"pkg {stats['pkg'][0]}/{stats['pkg'][1]}; "
+        f"see {vm.out / 'rustls-policy.txt'}"
+    )
+    if problems:
+        return False, f"{summary} | FAILURES: {'; '.join(problems)}"
+    return True, summary
+
+
 def test_ferrion_cli(vm, args):
     """Root runs ferrion status and shell list; search refuses with no package source (exit 6); with a source on the host naming one package of this build's repo/, signed by the build's key, search, install and remove work and the installed program runs (x86_64 desktop)."""
     scratch = Path(tempfile.mkdtemp(prefix="ferrion-vm-test-repo-"))
@@ -14574,7 +14915,7 @@ TESTS = {"boot": test_boot, "shells": test_shells, "logout": test_logout, "ls-lo
          "tpm": test_tpm, "lockdown": test_lockdown, "login-namespace": test_login_namespace,
          "dev-parity": test_dev_parity, "firefox-headless": test_firefox_headless, "rand-seed": test_rand_seed,
          "seeded-keys": test_seeded_keys, "tcg-seed": test_tcg_seed,
-         "tls-policy": test_tls_policy,
+         "tls-policy": test_tls_policy, "rustls-policy": test_rustls_policy,
          "firefox-cjk": test_firefox_cjk,
          "ferrion-run": test_ferrion_run,
          "app-undeclared": test_app_undeclared,
