@@ -1,0 +1,65 @@
+From: CallMeOuta <105896574+CallMeOuta@users.noreply.github.com>
+Subject: [PATCH] ferrion: Ignore per-connection IPC accept errors
+
+Classify errors returned by UnixListener::accept in IpcServer::start
+instead of returning every non-WouldBlock error to calloop (where
+main.rs unwraps event_loop.run and exits the compositor).
+
+Retry Interrupted up to MAX_IPC_ACCEPT_EINTR_RETRIES (8) and log
+FERRION_IPC_ACCEPT_ERR only if the retry bound is reached. Log
+per-connection errors (BrokenPipe, ConnectionAborted, ConnectionReset)
+with FERRION_IPC_ACCEPT_ERR and continue serving, since the failed
+connection was already consumed. Listener-level errors such as EMFILE
+and ENFILE remain fatal to avoid spinning in level-triggered mode.
+---
+--- a/src/ipc/server.rs
++++ b/src/ipc/server.rs
+@@ -43,6 +43,7 @@
+ // If an event stream client fails to read events fast enough that we accumulate more than this
+ // number in our buffer, we drop that event stream client.
+ const EVENT_STREAM_BUFFER_SIZE: usize = 64;
++const MAX_IPC_ACCEPT_EINTR_RETRIES: usize = 8;
+ 
+ pub struct IpcServer {
+     /// Path to the IPC socket.
+@@ -93,10 +94,36 @@
+             let source = Generic::new(listener, Interest::READ, Mode::Level);
+             event_loop
+                 .insert_source(source, |_, socket, state| {
+-                    match socket.accept() {
+-                        Ok((stream, _)) => on_new_ipc_client(state, stream),
+-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+-                        Err(e) => return Err(e),
++                    let mut retries = 0;
++                    loop {
++                        match socket.accept() {
++                            Ok((stream, _)) => {
++                                on_new_ipc_client(state, stream);
++                                break;
++                            }
++                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
++                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
++                                retries += 1;
++                                if retries >= MAX_IPC_ACCEPT_EINTR_RETRIES {
++                                    warn!(
++                                        "FERRION_IPC_ACCEPT_ERR kind=Interrupted retries={retries}"
++                                    );
++                                    break;
++                                }
++                            }
++                            Err(e)
++                                if matches!(
++                                    e.kind(),
++                                    io::ErrorKind::BrokenPipe
++                                        | io::ErrorKind::ConnectionAborted
++                                        | io::ErrorKind::ConnectionReset
++                                ) =>
++                            {
++                                warn!("FERRION_IPC_ACCEPT_ERR kind={:?} err={e}", e.kind());
++                                break;
++                            }
++                            Err(e) => return Err(e),
++                        }
+                     }
+ 
+                     Ok(PostAction::Continue)

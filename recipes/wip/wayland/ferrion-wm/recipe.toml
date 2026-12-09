@@ -29,6 +29,7 @@ patches = [
     "0015-ferrion-cursor-telemetry.patch",
     "0016-ferrion-cursor-cache.patch",
     "0017-ferrion-output-revert-timer.patch",
+    "0018-ferrion-ipc-accept-per-conn-err.patch",
 ]
 script = """
 mkdir -p ferrion-vendor
