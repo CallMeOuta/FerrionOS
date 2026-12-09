@@ -571,16 +571,42 @@ impl Op {
         })
     }
 }
+fn sqe_caller(sqe: &Sqe) -> CallerCtx {
+    let (uid, gid) = match Opcode::try_from_raw(sqe.opcode) {
+        Some(
+            Opcode::OpenAt
+            | Opcode::Dup
+            | Opcode::Read
+            | Opcode::Write
+            | Opcode::Fsize
+            | Opcode::Fchown
+            | Opcode::Fcntl
+            | Opcode::Fevent
+            | Opcode::Flink
+            | Opcode::Fpath
+            | Opcode::Frename
+            | Opcode::Fstat
+            | Opcode::Fsync
+            | Opcode::MmapPrep
+            | Opcode::Munmap
+            | Opcode::Sendfd
+            | Opcode::Recvfd
+            | Opcode::RequestMmap,
+        ) => (sqe.args[5] as u32, (sqe.args[5] >> 32) as u32),
+        _ => (u32::MAX, u32::MAX),
+    };
+
+    CallerCtx {
+        pid: sqe.caller as usize,
+        uid,
+        gid,
+        id: Id(sqe.tag),
+    }
+}
+
 impl CallRequest {
     pub fn caller(&self) -> CallerCtx {
-        let sqe = &self.inner.sqe;
-
-        CallerCtx {
-            pid: sqe.caller as usize,
-            uid: sqe.args[5] as u32,
-            gid: (sqe.args[5] >> 32) as u32,
-            id: Id(sqe.tag),
-        }
+        sqe_caller(&self.inner.sqe)
     }
     pub fn op(self) -> Result<Op, Self> {
         match unsafe { Op::from_sqe_unchecked(&self.inner.sqe) } {
@@ -611,14 +637,7 @@ impl CallRequest {
 
 impl SendFdRequest {
     pub fn caller(&self) -> CallerCtx {
-        let sqe = &self.inner.sqe;
-
-        CallerCtx {
-            pid: sqe.caller as usize,
-            uid: sqe.args[5] as u32,
-            gid: (sqe.args[5] >> 32) as u32,
-            id: self.request_id(),
-        }
+        sqe_caller(&self.inner.sqe)
     }
 }
 
@@ -627,14 +646,7 @@ impl RecvFdRequest {
         Op::Recvfd(self)
     }
     pub fn caller(&self) -> CallerCtx {
-        let sqe = &self.inner.sqe;
-
-        CallerCtx {
-            pid: sqe.caller as usize,
-            uid: sqe.args[5] as u32,
-            gid: (sqe.args[5] >> 32) as u32,
-            id: self.request_id(),
-        }
+        sqe_caller(&self.inner.sqe)
     }
 }
 
