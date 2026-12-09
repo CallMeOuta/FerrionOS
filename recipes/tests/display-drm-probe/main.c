@@ -6,11 +6,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
 #define TAG "display-drm-probe"
 #define MAX_CONNECTORS 32U
+#define MAX_PLANES 64U
 #define MAX_MODES 64U
 #define MAX_PROPS 32U
 #define MAX_ENCODERS 16U
@@ -20,13 +22,25 @@
 #define DRM_MODE_CONNECTED 1U
 #define DRM_MODE_PAGE_FLIP_EVENT 0x01U
 #define DRM_EVENT_FLIP_COMPLETE 0x02U
+#define DRM_CLIENT_CAP_UNIVERSAL_PLANES 2ULL
+#define DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT 6ULL
+#define DRM_MODE_CURSOR_BO 0x01U
+#define DRM_MODE_CURSOR_MOVE 0x02U
 #define MAX_FLIP_SEQ_COUNT 256U
 #define MAX_FLIP_INTERVAL_MS 2000U
 #define FLIP_POLL_TIMEOUT_MS 2000
 #define MAX_FLIP_POLL_ROUNDS 16U
+#define MAX_WAIT_POLLS 600U
+#define MAX_DUMB_RETRY_POLLS 40U
+#define MAX_CHURN_ITERS 20U
+#define CURSOR_SIZE_PX 64U
+#define CURSOR_POS_X 320
+#define CURSOR_POS_Y 200
+#define CURSOR_MAGENTA_ARGB 0xFFFF00FFU
 
 #define DRM_IOC(dir, nr, size) \
     ((unsigned long)(((unsigned long)(dir) << 30) | ((unsigned long)(size) << 16) | (0x64UL << 8) | (nr)))
+#define DRM_IOW(nr, type) DRM_IOC(1, nr, sizeof(type))
 #define DRM_IOWR(nr, type) DRM_IOC(3, nr, sizeof(type))
 
 struct drm_event {
@@ -139,20 +153,78 @@ struct drm_mode_destroy_dumb {
     uint32_t handle;
 };
 
+struct drm_mode_map_dumb {
+    uint32_t handle;
+    uint32_t pad;
+    uint64_t offset;
+};
+
+struct drm_set_client_cap {
+    uint64_t capability;
+    uint64_t value;
+};
+
+struct drm_mode_cursor {
+    uint32_t flags;
+    uint32_t crtc_id;
+    int32_t x;
+    int32_t y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t handle;
+};
+
+struct drm_mode_get_plane_res {
+    uint64_t plane_id_ptr;
+    uint32_t count_planes;
+};
+
+struct drm_mode_get_plane {
+    uint32_t plane_id;
+    uint32_t crtc_id;
+    uint32_t fb_id;
+    uint32_t possible_crtcs;
+    uint32_t gamma_size;
+    uint32_t count_format_types;
+    uint64_t format_type_ptr;
+};
+
+struct drm_mode_set_plane {
+    uint32_t plane_id;
+    uint32_t crtc_id;
+    uint32_t fb_id;
+    uint32_t flags;
+    int32_t crtc_x;
+    int32_t crtc_y;
+    uint32_t crtc_w;
+    uint32_t crtc_h;
+    uint32_t src_x;
+    uint32_t src_y;
+    uint32_t src_h;
+    uint32_t src_w;
+};
+
 struct inputd_control_event {
     size_t kind;
     size_t data;
 };
 
+#define DRM_IOCTL_SET_CLIENT_CAP DRM_IOW(0x0d, struct drm_set_client_cap)
 #define DRM_IOCTL_MODE_GETRESOURCES DRM_IOWR(0xa0, struct drm_mode_card_res)
+#define DRM_IOCTL_MODE_GETCRTC DRM_IOWR(0xa1, struct drm_mode_crtc)
 #define DRM_IOCTL_MODE_SETCRTC DRM_IOWR(0xa2, struct drm_mode_crtc)
+#define DRM_IOCTL_MODE_CURSOR DRM_IOW(0xa3, struct drm_mode_cursor)
 #define DRM_IOCTL_MODE_GETENCODER DRM_IOWR(0xa6, struct drm_mode_get_encoder)
 #define DRM_IOCTL_MODE_GETCONNECTOR DRM_IOWR(0xa7, struct drm_mode_get_connector)
 #define DRM_IOCTL_MODE_ADDFB DRM_IOWR(0xae, struct drm_mode_fb_cmd)
 #define DRM_IOCTL_MODE_RMFB DRM_IOWR(0xaf, unsigned int)
 #define DRM_IOCTL_MODE_PAGE_FLIP DRM_IOWR(0xb0, struct drm_mode_crtc_page_flip)
 #define DRM_IOCTL_MODE_CREATE_DUMB DRM_IOWR(0xb2, struct drm_mode_create_dumb)
+#define DRM_IOCTL_MODE_MAP_DUMB DRM_IOWR(0xb3, struct drm_mode_map_dumb)
 #define DRM_IOCTL_MODE_DESTROY_DUMB DRM_IOWR(0xb4, struct drm_mode_destroy_dumb)
+#define DRM_IOCTL_MODE_GETPLANERESOURCES DRM_IOWR(0xb5, struct drm_mode_get_plane_res)
+#define DRM_IOCTL_MODE_GETPLANE DRM_IOWR(0xb6, struct drm_mode_get_plane)
+#define DRM_IOCTL_MODE_SETPLANE DRM_IOWR(0xb7, struct drm_mode_set_plane)
 
 extern ssize_t redox_fpath(int fd, void *buf, size_t count);
 
@@ -184,7 +256,7 @@ static const char *connector_type_prefix(uint32_t type)
     }
 }
 
-static int activate_vt_from_drm_fd(int drm_fd)
+static int activate_vt_from_drm_fd_out(int drm_fd, unsigned long *vt_out)
 {
     char path[256];
     ssize_t n = redox_fpath(drm_fd, path, sizeof path - 1);
@@ -206,7 +278,17 @@ static int activate_vt_from_drm_fd(int drm_fd)
     int saved = errno;
     close(ctrl);
     errno = saved;
-    return written == (ssize_t)sizeof cmd ? 0 : -1;
+    if (written == (ssize_t)sizeof cmd) {
+        if (vt_out)
+            *vt_out = vt;
+        return 0;
+    }
+    return -1;
+}
+
+static int activate_vt_from_drm_fd(int drm_fd)
+{
+    return activate_vt_from_drm_fd_out(drm_fd, NULL);
 }
 
 static int create_dumb_fb(int drm_fd, uint32_t width, uint32_t height,
@@ -427,6 +509,498 @@ static int run_flip_seq(int drm_fd, const struct drm_mode_card_res *res,
     return rc;
 }
 
+static int find_first_output(int drm_fd, const struct drm_mode_card_res *res,
+                             const uint32_t *conns, const uint32_t *crtcs,
+                             uint32_t *conn_out, uint32_t *crtc_out, uint32_t *crtc_idx_out,
+                             struct drm_mode_modeinfo *mode_out)
+{
+    uint32_t nconns = res->count_connectors > MAX_CONNECTORS ? MAX_CONNECTORS : res->count_connectors;
+    uint32_t ncrtcs = res->count_crtcs > MAX_CONNECTORS ? MAX_CONNECTORS : res->count_crtcs;
+    for (uint32_t i = 0; i < nconns; i++) {
+        uint32_t c_encs[MAX_ENCODERS];
+        struct drm_mode_modeinfo modes[MAX_MODES];
+        uint32_t props[MAX_PROPS];
+        uint64_t prop_vals[MAX_PROPS];
+        struct drm_mode_get_connector full;
+        memset(&full, 0, sizeof full);
+        full.encoders_ptr = (uintptr_t)c_encs;
+        full.modes_ptr = (uintptr_t)modes;
+        full.props_ptr = (uintptr_t)props;
+        full.prop_values_ptr = (uintptr_t)prop_vals;
+        full.count_modes = MAX_MODES;
+        full.count_props = MAX_PROPS;
+        full.count_encoders = MAX_ENCODERS;
+        full.connector_id = conns[i];
+        if (ioctl(drm_fd, DRM_IOCTL_MODE_GETCONNECTOR, &full) < 0)
+            continue;
+        if (full.connection != DRM_MODE_CONNECTED || full.count_modes == 0 || full.count_encoders == 0)
+            continue;
+        struct drm_mode_get_encoder enc;
+        memset(&enc, 0, sizeof enc);
+        enc.encoder_id = c_encs[0];
+        if (ioctl(drm_fd, DRM_IOCTL_MODE_GETENCODER, &enc) < 0)
+            continue;
+        for (uint32_t c = 0; c < ncrtcs; c++) {
+            if (enc.possible_crtcs & (1U << c)) {
+                *conn_out = conns[i];
+                *crtc_out = crtcs[c];
+                *crtc_idx_out = c;
+                *mode_out = modes[0];
+                return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+static int query_planes(int drm_fd, uint32_t *planes_out, uint32_t *count_out)
+{
+    struct drm_mode_get_plane_res pres;
+    memset(&pres, 0, sizeof pres);
+    pres.plane_id_ptr = (uintptr_t)planes_out;
+    pres.count_planes = MAX_PLANES;
+    if (ioctl(drm_fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) < 0)
+        return -1;
+    uint32_t n = pres.count_planes > MAX_PLANES ? MAX_PLANES : pres.count_planes;
+    *count_out = n;
+    return 0;
+}
+
+static int query_plane_state(int drm_fd, uint32_t plane_id,
+                             uint32_t *crtc_out, uint32_t *fb_out, uint32_t *possible_out)
+{
+    uint32_t fmts[16];
+    struct drm_mode_get_plane gp;
+    memset(&gp, 0, sizeof gp);
+    gp.plane_id = plane_id;
+    gp.count_format_types = 16;
+    gp.format_type_ptr = (uintptr_t)fmts;
+    if (ioctl(drm_fd, DRM_IOCTL_MODE_GETPLANE, &gp) < 0)
+        return -1;
+    if (crtc_out)
+        *crtc_out = gp.crtc_id;
+    if (fb_out)
+        *fb_out = gp.fb_id;
+    if (possible_out)
+        *possible_out = gp.possible_crtcs;
+    return 0;
+}
+
+static int wait_for_file(const char *path)
+{
+    struct timespec ts = {.tv_sec = 0, .tv_nsec = 50000000L};
+    for (uint32_t i = 0; i < MAX_WAIT_POLLS; i++) {
+        if (access(path, F_OK) == 0)
+            return 0;
+        nanosleep(&ts, NULL);
+    }
+    return -1;
+}
+
+static int create_dumb_only(int drm_fd, uint32_t width, uint32_t height,
+                            uint32_t *handle_out, uint32_t *pitch_out, uint64_t *size_out)
+{
+    struct drm_mode_create_dumb dumb;
+    memset(&dumb, 0, sizeof dumb);
+    dumb.width = width;
+    dumb.height = height;
+    dumb.bpp = 32;
+    if (ioctl(drm_fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) < 0)
+        return -1;
+    *handle_out = dumb.handle;
+    if (pitch_out)
+        *pitch_out = dumb.pitch;
+    if (size_out)
+        *size_out = dumb.size;
+    return 0;
+}
+
+static int add_fb_for_dumb(int drm_fd, uint32_t width, uint32_t height,
+                           uint32_t pitch, uint32_t handle, uint32_t *fb_out)
+{
+    struct drm_mode_fb_cmd fb;
+    memset(&fb, 0, sizeof fb);
+    fb.width = width;
+    fb.height = height;
+    fb.pitch = pitch;
+    fb.bpp = 32;
+    fb.depth = 24;
+    fb.handle = handle;
+    if (ioctl(drm_fd, DRM_IOCTL_MODE_ADDFB, &fb) < 0)
+        return -1;
+    *fb_out = fb.fb_id;
+    return 0;
+}
+
+static int run_plane_release(int drm_fd, const struct drm_mode_card_res *res,
+                             const uint32_t *conns, const uint32_t *crtcs,
+                             uint32_t req_w, uint32_t req_h,
+                             const char *wait_file, int run_churn)
+{
+    unsigned long vt = 0;
+    if (activate_vt_from_drm_fd_out(drm_fd, &vt) < 0) {
+        printf(TAG ": FAIL activate-vt: %s\n", strerror(errno));
+        return 1;
+    }
+    uint32_t conn_id = 0, crtc_id = 0, crtc_idx = 0;
+    struct drm_mode_modeinfo mode;
+    memset(&mode, 0, sizeof mode);
+    if (find_first_output(drm_fd, res, conns, crtcs, &conn_id, &crtc_id, &crtc_idx, &mode) < 0) {
+        printf(TAG ": FAIL plane-release-output: no connected output\n");
+        return 1;
+    }
+    uint32_t planes[MAX_PLANES];
+    uint32_t nplanes = 0;
+    if (query_planes(drm_fd, planes, &nplanes) < 0) {
+        printf(TAG ": FAIL get-plane-res: %s\n", strerror(errno));
+        return 1;
+    }
+    uint32_t primary_plane = 0;
+    for (uint32_t i = 0; i < nplanes; i++) {
+        uint32_t possible = 0;
+        if (query_plane_state(drm_fd, planes[i], NULL, NULL, &possible) == 0 &&
+            (possible & (1U << crtc_idx))) {
+            primary_plane = planes[i];
+            break;
+        }
+    }
+    if (primary_plane == 0) {
+        printf(TAG ": FAIL primary-plane: not found for crtc_idx=%u\n", crtc_idx);
+        return 1;
+    }
+
+    uint32_t w = req_w > 0U ? req_w : (uint32_t)mode.hdisplay;
+    uint32_t h = req_h > 0U ? req_h : (uint32_t)mode.vdisplay;
+    printf("PLANE_RELEASE_READY vt=%lu conn=%u crtc=%u primary_plane=%u buf=%ux%u\n",
+           vt, conn_id, crtc_id, primary_plane, w, h);
+
+    if (wait_file && wait_for_file(wait_file) < 0) {
+        printf(TAG ": FAIL wait-file: timeout waiting for %s\n", wait_file);
+        return 1;
+    }
+
+    uint32_t h1 = 0, p1 = 0, fb1 = 0;
+    uint64_t s1 = 0;
+    int got_h1 = 0;
+    struct timespec retry_ts = {.tv_sec = 0, .tv_nsec = 50000000L};
+    for (uint32_t attempt = 0; attempt < MAX_DUMB_RETRY_POLLS; attempt++) {
+        if (create_dumb_only(drm_fd, w, h, &h1, &p1, &s1) == 0) {
+            got_h1 = 1;
+            break;
+        }
+        if (errno != ENOMEM)
+            break;
+        nanosleep(&retry_ts, NULL);
+    }
+    if (!got_h1) {
+        printf(TAG ": FAIL create-dumb1: %s\n", strerror(errno));
+        return 1;
+    }
+    if (add_fb_for_dumb(drm_fd, w, h, p1, h1, &fb1) < 0) {
+        printf(TAG ": FAIL add-fb1: %s\n", strerror(errno));
+        destroy_dumb_fb(drm_fd, h1, 0);
+        return 1;
+    }
+
+    uint32_t h2 = 0, p2 = 0;
+    uint64_t s2 = 0;
+    if (create_dumb_only(drm_fd, w, h, &h2, &p2, &s2) < 0) {
+        printf(TAG ": FAIL create-dumb2: %s\n", strerror(errno));
+        destroy_dumb_fb(drm_fd, h1, fb1);
+        return 1;
+    }
+    printf("PLANE_RELEASE_ALLOC h1=%u fb1=%u size1=%llu h2=%u size2=%llu\n",
+           h1, fb1, (unsigned long long)s1, h2, (unsigned long long)s2);
+
+    int failures = 0;
+
+    struct drm_mode_crtc sc;
+    memset(&sc, 0, sizeof sc);
+    sc.set_connectors_ptr = (uintptr_t)&conn_id;
+    sc.count_connectors = 1;
+    sc.crtc_id = crtc_id;
+    sc.fb_id = fb1;
+    sc.mode_valid = 1;
+    sc.mode = mode;
+    if (ioctl(drm_fd, DRM_IOCTL_MODE_SETCRTC, &sc) < 0) {
+        printf(TAG ": FAIL setcrtc-fb1: %s\n", strerror(errno));
+        destroy_dumb_fb(drm_fd, h2, 0);
+        destroy_dumb_fb(drm_fd, h1, fb1);
+        return 1;
+    }
+
+    sc.fb_id = 0;
+    if (ioctl(drm_fd, DRM_IOCTL_MODE_SETCRTC, &sc) < 0) {
+        printf(TAG ": FAIL setcrtc-clear: %s\n", strerror(errno));
+        destroy_dumb_fb(drm_fd, h2, 0);
+        destroy_dumb_fb(drm_fd, h1, fb1);
+        return 1;
+    }
+    destroy_dumb_fb(drm_fd, h1, fb1);
+    h1 = 0;
+    fb1 = 0;
+
+    struct drm_mode_crtc gc;
+    memset(&gc, 0, sizeof gc);
+    gc.crtc_id = crtc_id;
+    uint32_t gc_fb = 999999U;
+    if (ioctl(drm_fd, DRM_IOCTL_MODE_GETCRTC, &gc) == 0)
+        gc_fb = gc.fb_id;
+    uint32_t gp_crtc = 999999U, gp_fb = 999999U;
+    query_plane_state(drm_fd, primary_plane, &gp_crtc, &gp_fb, NULL);
+
+    uint32_t h3 = 0, p3 = 0;
+    int dumb3_ok = 0;
+    int dumb3_err = 0;
+    if (create_dumb_only(drm_fd, w, h, &h3, &p3, NULL) == 0) {
+        dumb3_ok = 1;
+    } else {
+        dumb3_err = errno;
+    }
+    printf("PLANE_RELEASE_SETCRTC getcrtc_fb=%u getplane_fb=%u dumb3_ok=%d dumb3_errno=%d\n",
+           gc_fb, gp_fb, dumb3_ok, dumb3_err);
+    if (gc_fb != 0 || gp_fb != 0 || !dumb3_ok)
+        failures++;
+
+    uint32_t sp_h = dumb3_ok ? h3 : h2;
+    uint32_t sp_p = dumb3_ok ? p3 : p2;
+    uint32_t sp_fb = 0;
+    int sp_ok = 0;
+    int sp_err = 0;
+    uint32_t sp_gc_fb = 999999U, sp_gp_fb = 999999U;
+    if (add_fb_for_dumb(drm_fd, w, h, sp_p, sp_h, &sp_fb) == 0) {
+        sc.fb_id = sp_fb;
+        if (ioctl(drm_fd, DRM_IOCTL_MODE_SETCRTC, &sc) == 0) {
+            struct drm_mode_set_plane sp;
+            memset(&sp, 0, sizeof sp);
+            sp.plane_id = primary_plane;
+            sp.crtc_id = crtc_id;
+            sp.fb_id = 0;
+            if (ioctl(drm_fd, DRM_IOCTL_MODE_SETPLANE, &sp) == 0) {
+                destroy_dumb_fb(drm_fd, sp_h, sp_fb);
+                if (dumb3_ok)
+                    h3 = 0;
+                else
+                    h2 = 0;
+                memset(&gc, 0, sizeof gc);
+                gc.crtc_id = crtc_id;
+                if (ioctl(drm_fd, DRM_IOCTL_MODE_GETCRTC, &gc) == 0)
+                    sp_gc_fb = gc.fb_id;
+                query_plane_state(drm_fd, primary_plane, NULL, &sp_gp_fb, NULL);
+                uint32_t h4 = 0, p4 = 0;
+                if (create_dumb_only(drm_fd, w, h, &h4, &p4, NULL) == 0) {
+                    sp_ok = 1;
+                    destroy_dumb_fb(drm_fd, h4, 0);
+                } else {
+                    sp_err = errno;
+                }
+            } else {
+                sp_err = errno;
+                destroy_dumb_fb(drm_fd, 0, sp_fb);
+            }
+        } else {
+            sp_err = errno;
+            destroy_dumb_fb(drm_fd, 0, sp_fb);
+        }
+    } else {
+        sp_err = errno;
+    }
+    printf("PLANE_RELEASE_SETPLANE getcrtc_fb=%u getplane_fb=%u dumb4_ok=%d dumb4_errno=%d\n",
+           sp_gc_fb, sp_gp_fb, sp_ok, sp_err);
+    if (sp_gc_fb != 0 || sp_gp_fb != 0 || !sp_ok)
+        failures++;
+
+    if (run_churn && h2 != 0) {
+        uint32_t ok_iters = 0;
+        int first_err = 0;
+        for (uint32_t i = 0; i < MAX_CHURN_ITERS; i++) {
+            uint32_t th = 0;
+            if (create_dumb_only(drm_fd, w, h, &th, NULL, NULL) == 0) {
+                ok_iters++;
+                destroy_dumb_fb(drm_fd, th, 0);
+            } else {
+                if (first_err == 0)
+                    first_err = errno;
+                break;
+            }
+        }
+        printf("PLANE_RELEASE_CHURN ok=%u/%u first_errno=%d\n",
+               ok_iters, MAX_CHURN_ITERS, first_err);
+        if (ok_iters != MAX_CHURN_ITERS)
+            failures++;
+    }
+
+    destroy_dumb_fb(drm_fd, h3, 0);
+    destroy_dumb_fb(drm_fd, h2, 0);
+    return failures == 0 ? 0 : 1;
+}
+
+static int run_cursor_vt_leak(int drm_fd, const struct drm_mode_card_res *res,
+                              const uint32_t *conns, const uint32_t *crtcs,
+                              const char *check_file)
+{
+    unsigned long vt = 0;
+    if (activate_vt_from_drm_fd_out(drm_fd, &vt) < 0) {
+        printf(TAG ": FAIL activate-vt: %s\n", strerror(errno));
+        return 1;
+    }
+    uint32_t conn_id = 0, crtc_id = 0, crtc_idx = 0;
+    struct drm_mode_modeinfo mode;
+    memset(&mode, 0, sizeof mode);
+    if (find_first_output(drm_fd, res, conns, crtcs, &conn_id, &crtc_id, &crtc_idx, &mode) < 0) {
+        printf(TAG ": FAIL cursor-vt-output: no connected output\n");
+        return 1;
+    }
+
+    uint32_t primary_planes[MAX_PLANES];
+    uint32_t nprimary = 0;
+    if (query_planes(drm_fd, primary_planes, &nprimary) < 0) {
+        printf(TAG ": FAIL get-primary-planes: %s\n", strerror(errno));
+        return 1;
+    }
+    uint32_t primary_id = 0;
+    for (uint32_t i = 0; i < nprimary; i++) {
+        uint32_t possible = 0;
+        if (query_plane_state(drm_fd, primary_planes[i], NULL, NULL, &possible) == 0 &&
+            (possible & (1U << crtc_idx))) {
+            primary_id = primary_planes[i];
+            break;
+        }
+    }
+
+    struct drm_set_client_cap cap = {.capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES, .value = 1};
+    if (ioctl(drm_fd, DRM_IOCTL_SET_CLIENT_CAP, &cap) < 0) {
+        printf(TAG ": FAIL cap-universal-planes: %s\n", strerror(errno));
+        return 1;
+    }
+    cap.capability = DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT;
+    cap.value = 1;
+    if (ioctl(drm_fd, DRM_IOCTL_SET_CLIENT_CAP, &cap) < 0) {
+        printf(TAG ": FAIL cap-cursor-hotspot: %s\n", strerror(errno));
+        return 1;
+    }
+
+    uint32_t all_planes[MAX_PLANES];
+    uint32_t nall = 0;
+    if (query_planes(drm_fd, all_planes, &nall) < 0) {
+        printf(TAG ": FAIL get-all-planes: %s\n", strerror(errno));
+        return 1;
+    }
+    uint32_t cursor_plane = 0;
+    for (uint32_t i = 0; i < nall; i++) {
+        if (all_planes[i] == primary_id)
+            continue;
+        uint32_t possible = 0;
+        if (query_plane_state(drm_fd, all_planes[i], NULL, NULL, &possible) == 0 &&
+            (possible & (1U << crtc_idx))) {
+            cursor_plane = all_planes[i];
+            break;
+        }
+    }
+    if (cursor_plane == 0) {
+        printf(TAG ": FAIL cursor-plane: not found for crtc_idx=%u\n", crtc_idx);
+        return 1;
+    }
+
+    uint32_t bg_h = 0, bg_fb = 0;
+    if (create_dumb_fb(drm_fd, mode.hdisplay, mode.vdisplay, &bg_h, &bg_fb) < 0) {
+        printf(TAG ": FAIL create-bg-fb: %s\n", strerror(errno));
+        return 1;
+    }
+    struct drm_mode_crtc sc;
+    memset(&sc, 0, sizeof sc);
+    sc.set_connectors_ptr = (uintptr_t)&conn_id;
+    sc.count_connectors = 1;
+    sc.crtc_id = crtc_id;
+    sc.fb_id = bg_fb;
+    sc.mode_valid = 1;
+    sc.mode = mode;
+    if (ioctl(drm_fd, DRM_IOCTL_MODE_SETCRTC, &sc) < 0) {
+        printf(TAG ": FAIL setcrtc-bg: %s\n", strerror(errno));
+        destroy_dumb_fb(drm_fd, bg_h, bg_fb);
+        return 1;
+    }
+
+    uint32_t cur_h = 0, cur_pitch = 0;
+    uint64_t cur_size = 0;
+    if (create_dumb_only(drm_fd, CURSOR_SIZE_PX, CURSOR_SIZE_PX, &cur_h, &cur_pitch, &cur_size) < 0) {
+        printf(TAG ": FAIL create-cursor-dumb: %s\n", strerror(errno));
+        destroy_dumb_fb(drm_fd, bg_h, bg_fb);
+        return 1;
+    }
+    struct drm_mode_map_dumb md;
+    memset(&md, 0, sizeof md);
+    md.handle = cur_h;
+    if (ioctl(drm_fd, DRM_IOCTL_MODE_MAP_DUMB, &md) < 0) {
+        printf(TAG ": FAIL map-cursor-dumb: %s\n", strerror(errno));
+        destroy_dumb_fb(drm_fd, cur_h, 0);
+        destroy_dumb_fb(drm_fd, bg_h, bg_fb);
+        return 1;
+    }
+    void *cur_map = mmap(NULL, (size_t)cur_size, PROT_READ | PROT_WRITE, MAP_SHARED, drm_fd, (off_t)md.offset);
+    if (cur_map == MAP_FAILED) {
+        printf(TAG ": FAIL mmap-cursor: %s\n", strerror(errno));
+        destroy_dumb_fb(drm_fd, cur_h, 0);
+        destroy_dumb_fb(drm_fd, bg_h, bg_fb);
+        return 1;
+    }
+    uint32_t *px = (uint32_t *)cur_map;
+    size_t n_px = (size_t)cur_size / 4U;
+    for (size_t i = 0; i < n_px; i++)
+        px[i] = CURSOR_MAGENTA_ARGB;
+    munmap(cur_map, (size_t)cur_size);
+
+    struct drm_mode_cursor cur;
+    memset(&cur, 0, sizeof cur);
+    cur.flags = DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE;
+    cur.crtc_id = crtc_id;
+    cur.x = CURSOR_POS_X;
+    cur.y = CURSOR_POS_Y;
+    cur.width = CURSOR_SIZE_PX;
+    cur.height = CURSOR_SIZE_PX;
+    cur.handle = cur_h;
+    if (ioctl(drm_fd, DRM_IOCTL_MODE_CURSOR, &cur) < 0) {
+        printf(TAG ": FAIL set-cursor: %s\n", strerror(errno));
+        destroy_dumb_fb(drm_fd, cur_h, 0);
+        destroy_dumb_fb(drm_fd, bg_h, bg_fb);
+        return 1;
+    }
+
+    uint32_t vt3_crtc = 0, vt3_fb = 0;
+    query_plane_state(drm_fd, cursor_plane, &vt3_crtc, &vt3_fb, NULL);
+    printf("CURSOR_VT3 vt=%lu plane=%u crtc=%u fb=%u pos=(%d,%d)\n",
+           vt, cursor_plane, vt3_crtc, vt3_fb, CURSOR_POS_X, CURSOR_POS_Y);
+    printf("CURSOR_READY_VT3\n");
+
+    const char *path = check_file ? check_file : "/tmp/cursor-vt-check";
+    if (wait_for_file(path) < 0) {
+        printf(TAG ": FAIL wait-cursor-check: timeout waiting for %s\n", path);
+        destroy_dumb_fb(drm_fd, cur_h, 0);
+        destroy_dumb_fb(drm_fd, bg_h, bg_fb);
+        return 1;
+    }
+
+    uint32_t vt2_crtc = 999999U, vt2_fb = 999999U;
+    query_plane_state(drm_fd, cursor_plane, &vt2_crtc, &vt2_fb, NULL);
+    printf("CURSOR_VT2 plane=%u crtc=%u fb=%u\n", cursor_plane, vt2_crtc, vt2_fb);
+
+    if (wait_for_file("/tmp/cursor-vt-restore") < 0) {
+        printf(TAG ": FAIL wait-cursor-restore: timeout waiting for /tmp/cursor-vt-restore\n");
+        destroy_dumb_fb(drm_fd, cur_h, 0);
+        destroy_dumb_fb(drm_fd, bg_h, bg_fb);
+        return 1;
+    }
+
+    uint32_t vt4_crtc = 999999U, vt4_fb = 999999U;
+    query_plane_state(drm_fd, cursor_plane, &vt4_crtc, &vt4_fb, NULL);
+    printf("CURSOR_VT4_RESTORED plane=%u crtc=%u fb=%u\n", cursor_plane, vt4_crtc, vt4_fb);
+
+    destroy_dumb_fb(drm_fd, cur_h, 0);
+    destroy_dumb_fb(drm_fd, bg_h, bg_fb);
+    return (vt3_crtc == crtc_id && vt3_fb != 0 && vt2_crtc == 0 && vt2_fb == 0 &&
+            vt4_crtc == crtc_id && vt4_fb == vt3_fb) ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     int check_virtual = 0;
@@ -434,6 +1008,12 @@ int main(int argc, char **argv)
     uint32_t flip_seq_count = 0U;
     uint32_t flip_interval_ms = 250U;
     int forced_mode_idx = -1;
+    int plane_release = 0;
+    int plane_churn = 0;
+    uint32_t req_w = 0U;
+    uint32_t req_h = 0U;
+    const char *wait_file = NULL;
+    int cursor_vt_leak = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--check-virtual") == 0) {
             check_virtual = 1;
@@ -465,6 +1045,28 @@ int main(int argc, char **argv)
                 return 2;
             }
             forced_mode_idx = (int)val;
+        } else if (strcmp(argv[i], "--plane-release") == 0) {
+            plane_release = 1;
+        } else if (strcmp(argv[i], "--churn") == 0) {
+            plane_churn = 1;
+        } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+            unsigned long val = strtoul(argv[++i], NULL, 10);
+            if (val == 0 || val > 16384U) {
+                fprintf(stderr, TAG ": width out of range\n");
+                return 2;
+            }
+            req_w = (uint32_t)val;
+        } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
+            unsigned long val = strtoul(argv[++i], NULL, 10);
+            if (val == 0 || val > 16384U) {
+                fprintf(stderr, TAG ": height out of range\n");
+                return 2;
+            }
+            req_h = (uint32_t)val;
+        } else if (strcmp(argv[i], "--wait-file") == 0 && i + 1 < argc) {
+            wait_file = argv[++i];
+        } else if (strcmp(argv[i], "--cursor-vt-leak") == 0) {
+            cursor_vt_leak = 1;
         }
     }
 
@@ -502,6 +1104,22 @@ int main(int argc, char **argv)
         close(input_fd);
         printf(TAG ": FAIL\n");
         return 1;
+    }
+
+    if (plane_release) {
+        int rc = run_plane_release(drm_fd, &res, conns, crtcs, req_w, req_h, wait_file, plane_churn);
+        close(drm_fd);
+        close(input_fd);
+        printf(TAG ": %s\n", rc == 0 ? "PASS" : "FAIL");
+        return rc;
+    }
+
+    if (cursor_vt_leak) {
+        int rc = run_cursor_vt_leak(drm_fd, &res, conns, crtcs, wait_file);
+        close(drm_fd);
+        close(input_fd);
+        printf(TAG ": %s\n", rc == 0 ? "PASS" : "FAIL");
+        return rc;
     }
 
     if (flip_seq_count > 0U) {

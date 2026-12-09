@@ -5186,6 +5186,13 @@ def run_wm_display_revert(args, out):
     return check(args, out, VM, root_shell, run_status, login, ROOT)
 
 
+def run_display_plane_release(args, out):
+    """Tests display-heads issue 10: virtio-gpud fb=None plane release at 8K (256M) and cursor plane disable on VT switch."""
+    from display_plane_release import run_display_plane_release as check
+
+    return check(args, out, VM, ROOT, root_shell, run_status)
+
+
 def run_wm_input_flood(args, out):
     """Tests Issue 08 input queue overflow resilience under 4K pointer flood and high-water key burst."""
     from wm_input_flood import run_wm_input_flood as check
@@ -17315,6 +17322,7 @@ OWN_IMAGE["display-mode-policy"] = run_display_mode_policy
 OWN_IMAGE["display-pacing"] = run_display_pacing
 OWN_IMAGE["wm-display-modes"] = run_wm_display_modes
 OWN_IMAGE["wm-display-revert"] = run_wm_display_revert
+OWN_IMAGE["display-plane-release"] = run_display_plane_release
 OWN_IMAGE["wm-input-flood"] = run_wm_input_flood
 OWN_IMAGE["gpu-heads"] = run_gpu_heads
 OWN_IMAGE["desktop-gpu"] = run_desktop_gpu
