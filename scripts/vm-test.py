@@ -17516,6 +17516,26 @@ def test_glycin_load(args, out):
 OWN_IMAGE["glycin-load"] = test_glycin_load
 
 
+def test_gtk_gsettings_persist(args, out):
+    """Checks GTK GSettings persistence across Mod+Shift+E logout and re-login (keyfile persists, memory control does not; use --config wm-session)."""
+    import gtk_gsettings_persist
+    vm = VM(args, out)
+    try:
+        return gtk_gsettings_persist.run_gtk_gsettings_persist(
+            vm,
+            args,
+            {
+                "sendkeys": sendkeys,
+                "settle": settle,
+            },
+        )
+    finally:
+        vm.close()
+
+
+OWN_IMAGE["gtk-gsettings-persist"] = test_gtk_gsettings_persist
+
+
 def run_wayland_apps_check(args, out):
     """O2a: launches cosmic-{edit,term,files} and redox_installer_gui under ferrion-wm, tests wl_data_device clipboard roundtrip, and verifies ferrion-install-helper over sudo -S (use --config wm-session)."""
     import o2a_wayland_apps
