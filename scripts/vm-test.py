@@ -5211,6 +5211,13 @@ def run_wm_input_flood(args, out):
     return check(args, out, VM, root_shell, run_status)
 
 
+def run_wm_ipc_accept_err(args, out):
+    """Tests display-heads issue 18: ferrion-wm survives per-connection IPC accept errors (Phase A kill-while-stopped guard and Phase B wm-ipc-close-race POLLIN-then-close x128) on wm-columns."""
+    from wm_ipc_accept_err import run_wm_ipc_accept_err as check
+
+    return check(args, out, VM, root_shell, run_status)
+
+
 def run_gpu_heads(args, out):
     """gpu-heads with head 1 given 1280x800 through its VNC client before boot."""
     from display_modes import run_gpu_heads as check
@@ -17430,6 +17437,7 @@ OWN_IMAGE["display-plane-release"] = run_display_plane_release
 OWN_IMAGE["display-new-vt-planes"] = run_display_new_vt_planes
 OWN_IMAGE["display-dumb-lifetime"] = run_display_dumb_lifetime
 OWN_IMAGE["wm-input-flood"] = run_wm_input_flood
+OWN_IMAGE["wm-ipc-accept-err"] = run_wm_ipc_accept_err
 OWN_IMAGE["gpu-heads"] = run_gpu_heads
 OWN_IMAGE["desktop-gpu"] = run_desktop_gpu
 OWN_IMAGE["cursor-cache"] = run_cursor_cache

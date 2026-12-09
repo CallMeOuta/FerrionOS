@@ -13,6 +13,7 @@ vulkan-tools = {}
 wgpu-hello = "source"
 shm-reuse-probe = "source"
 wayland-deny-probe = "source"
+wm-ipc-close-race = "source"
 xkeyboard-config = {}
 bash = {}
 mesa = {}

@@ -1,0 +1,13 @@
+[package]
+description = "Triggers display-heads 18 by closing non-blocking Unix sockets on POLLIN after accept"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -O2 -Wall -Wextra \
+    -o "${COOKBOOK_STAGE}/usr/bin/wm-ipc-close-race" \
+    "${COOKBOOK_RECIPE}/wm-ipc-close-race.c" \
+    ${LDFLAGS}
+"""
