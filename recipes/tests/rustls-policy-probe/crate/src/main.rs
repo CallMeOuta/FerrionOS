@@ -64,7 +64,7 @@ fn parse_server_name(addr: &str) -> Result<ServerName<'static>, String> {
     }
 }
 
-fn run_connect(addr: &str, ca_path: &str, provider_name: &str) -> Result<(), String> {
+fn build_client_config(ca_path: &str, provider_name: &str) -> Result<Arc<ClientConfig>, String> {
     let provider = select_provider(provider_name)?;
     let roots = load_roots(ca_path)?;
     let config = ClientConfig::builder_with_provider(provider)
@@ -72,7 +72,13 @@ fn run_connect(addr: &str, ca_path: &str, provider_name: &str) -> Result<(), Str
         .map_err(|e| format!("protocol config: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    Ok(Arc::new(config))
+}
 
+fn connect_with_config(
+    config: Arc<ClientConfig>,
+    addr: &str,
+) -> Result<(String, String, String, usize), String> {
     let server_name = parse_server_name(addr)?;
     let tcp = TcpStream::connect(addr).map_err(|e| format!("tcp connect {addr}: {e}"))?;
     let timeout = Some(Duration::from_secs(IO_TIMEOUT_SECS));
@@ -81,7 +87,7 @@ fn run_connect(addr: &str, ca_path: &str, provider_name: &str) -> Result<(), Str
     tcp.set_write_timeout(timeout)
         .map_err(|e| format!("set_write_timeout: {e}"))?;
 
-    let conn = ClientConnection::new(Arc::new(config), server_name)
+    let conn = ClientConnection::new(config, server_name)
         .map_err(|e| format!("ClientConnection::new: {e}"))?;
     let mut tls = StreamOwned::new(conn, tcp);
     tls.write_all(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
@@ -119,9 +125,33 @@ fn run_connect(addr: &str, ca_path: &str, provider_name: &str) -> Result<(), Str
         .negotiated_key_exchange_group()
         .map(|g| format!("{:?}", g.name()))
         .unwrap_or_else(|| "none".into());
+    Ok((proto, suite, group, total))
+}
+
+fn run_connect(addr: &str, ca_path: &str, provider_name: &str) -> Result<(), String> {
+    let config = build_client_config(ca_path, provider_name)?;
+    let (proto, suite, group, total) = connect_with_config(config, addr)?;
     println!(
         "provider={provider_name} hw_aes={} protocol={proto} suite={suite} group={group} bytes={total}",
         ferrion_rustls_policy::has_hardware_aes()
+    );
+    Ok(())
+}
+
+fn run_kx_hint_persistence(
+    addr_a: &str,
+    addr_b: &str,
+    ca_path: &str,
+    provider_name: &str,
+) -> Result<(), String> {
+    let config = build_client_config(ca_path, provider_name)?;
+    let (proto_a, suite_a, group_a, bytes_a) = connect_with_config(Arc::clone(&config), addr_a)?;
+    println!(
+        "first addr={addr_a} provider={provider_name} protocol={proto_a} suite={suite_a} group={group_a} bytes={bytes_a}"
+    );
+    let (proto_b, suite_b, group_b, bytes_b) = connect_with_config(config, addr_b)?;
+    println!(
+        "second addr={addr_b} provider={provider_name} protocol={proto_b} suite={suite_b} group={group_b} bytes={bytes_b}"
     );
     Ok(())
 }
@@ -172,8 +202,24 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args.len() >= 5 && args[1] == "kx-hint-persistence" {
+        let provider = args
+            .get(5)
+            .and_then(|s| s.strip_prefix("--provider="))
+            .unwrap_or("policy");
+        return match run_kx_hint_persistence(&args[2], &args[3], &args[4], provider) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     eprintln!(
         "usage: rustls-policy-probe connect <host:port> <ca.pem> [--provider=policy|policy-aes|policy-chacha|ring]"
+    );
+    eprintln!(
+        "       rustls-policy-probe kx-hint-persistence <host:portA> <host:portB> <ca.pem> [--provider=policy|policy-aes|policy-chacha|ring]"
     );
     eprintln!("       rustls-policy-probe kx-edge-cases");
     ExitCode::from(2)

@@ -7585,7 +7585,7 @@ def test_rustls_policy(vm, args):
             "basicConstraints=CA:FALSE\n"
             "keyUsage=digitalSignature\n"
             "extendedKeyUsage=serverAuth\n"
-            "subjectAltName=IP:10.0.2.2,IP:127.0.0.1\n"
+            "subjectAltName=IP:10.0.2.2,IP:127.0.0.1,DNS:kx-test.local\n"
         )
         subprocess.run(
             ["openssl", "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_pem), "-CAkey", str(ca_key),
@@ -7595,29 +7595,118 @@ def test_rustls_policy(vm, args):
         ca_lines = [line.strip() for line in ca_pem.read_text().splitlines() if line.strip()]
         ca_printf_cmd = "printf '%s\\n' " + " ".join(f"'{line}'" for line in ca_lines) + " > /tmp/ca.pem"
 
+        notfound_dir = tmp_dir / "notfound"
+        notfound_target = notfound_dir / target
+        notfound_target.mkdir(parents=True)
+        (notfound_target / "repo.toml").write_bytes(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+
         endpoint_specs = [
-            ("tls12", ["-no_tls1_3"]),
-            ("aes128", ["-tls1_3", "-ciphersuites", "TLS_AES_128_GCM_SHA256"]),
-            ("mlkem", ["-tls1_3", "-groups", "X25519MLKEM768",
-                       "-ciphersuites", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256"]),
-            ("hybrid", ["-tls1_3", "-groups", "X25519MLKEM768:X25519:secp256r1:secp384r1",
-                        "-ciphersuites", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256"]),
-            ("p384", ["-tls1_3", "-groups", "secp384r1",
-                      "-ciphersuites", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256"]),
+            ("tls12", ["-WWW", "-no_tls1_3"], repo_dir, False),
+            ("aes128", ["-WWW", "-tls1_3", "-ciphersuites", "TLS_AES_128_GCM_SHA256"], repo_dir, False),
+            ("mlkem", ["-WWW", "-tls1_3", "-groups", "X25519MLKEM768",
+                       "-ciphersuites", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256"], repo_dir, False),
+            ("hybrid", ["-WWW", "-tls1_3", "-groups", "X25519MLKEM768:X25519:secp256r1:secp384r1",
+                        "-ciphersuites", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256"], repo_dir, False),
+            ("p384", ["-WWW", "-tls1_3", "-groups", "secp384r1",
+                      "-ciphersuites", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256"], repo_dir, False),
+            ("probe_kx_a", ["-WWW", "-tls1_3", "-groups", "X25519",
+                            "-ciphersuites", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256", "-trace"], repo_dir, True),
+            ("probe_kx_b", ["-WWW", "-tls1_3", "-groups", "X25519MLKEM768:X25519",
+                            "-ciphersuites", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256", "-trace"], repo_dir, True),
+            ("pkg_kx_a", ["-HTTP", "-tls1_3", "-groups", "X25519",
+                          "-ciphersuites", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256", "-trace"], notfound_dir, True),
+            ("pkg_kx_b", ["-WWW", "-tls1_3", "-groups", "X25519MLKEM768:X25519",
+                          "-ciphersuites", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256", "-trace"], repo_dir, True),
         ]
         ports = {}
         servers = []
+        trace_procs = {}
+        trace_files = {}
+        trace_handles = []
         try:
-            for name, extra in endpoint_specs:
+            for name, extra, cwd_dir, want_trace in endpoint_specs:
                 port = pick_free_port()
                 ports[name] = port
+                if want_trace:
+                    tpath = tmp_dir / f"{name}.trace"
+                    thandle = open(tpath, "w", encoding="utf-8", errors="replace")
+                    trace_files[name] = tpath
+                    trace_handles.append(thandle)
+                    stdout_arg = thandle
+                else:
+                    stdout_arg = subprocess.DEVNULL
                 proc = subprocess.Popen(
                     ["openssl", "s_server", "-accept", f"127.0.0.1:{port}",
-                     "-cert", str(srv_pem), "-key", str(srv_key), "-WWW", *extra],
-                    cwd=str(repo_dir), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                     "-cert", str(srv_pem), "-key", str(srv_key), *extra],
+                    cwd=str(cwd_dir), stdout=stdout_arg, stderr=subprocess.PIPE, text=True,
                 )
                 servers.append(proc)
+                if want_trace:
+                    trace_procs[name] = proc
                 wait_port_ready(port, proc, name)
+
+            def stop_trace_servers():
+                for proc in trace_procs.values():
+                    if proc.poll() is None:
+                        proc.terminate()
+                for proc in trace_procs.values():
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                for handle in trace_handles:
+                    if not handle.closed:
+                        handle.flush()
+                        handle.close()
+
+            def parse_s_server_trace(text):
+                client_hellos = []
+                server_hellos = []
+                hrr_count = 0
+                msg = None
+                in_key_share = False
+                cur_groups = []
+                for raw in text.splitlines():
+                    stripped = raw.strip()
+                    if stripped.startswith("ClientHello, Length="):
+                        if msg == "CH":
+                            client_hellos.append(cur_groups)
+                        elif msg == "SH":
+                            server_hellos.append(cur_groups)
+                        msg = "CH"
+                        in_key_share = False
+                        cur_groups = []
+                    elif stripped.startswith("ServerHello, Length="):
+                        if msg == "CH":
+                            client_hellos.append(cur_groups)
+                        elif msg == "SH":
+                            server_hellos.append(cur_groups)
+                        msg = "SH"
+                        in_key_share = False
+                        cur_groups = []
+                    elif msg is not None and stripped.startswith("extension_type="):
+                        in_key_share = stripped.startswith("extension_type=key_share(")
+                        if msg == "SH" and in_key_share and re.search(r"length=2\b", stripped):
+                            hrr_count += 1
+                    elif msg is not None and in_key_share and stripped.startswith("NamedGroup:"):
+                        m = re.search(r"\((\d+)\)\s*$", stripped)
+                        if m:
+                            cur_groups.append(int(m.group(1)))
+                    elif msg is not None and raw and not raw.startswith(" "):
+                        if msg == "CH":
+                            client_hellos.append(cur_groups)
+                        elif msg == "SH":
+                            server_hellos.append(cur_groups)
+                        msg = None
+                        in_key_share = False
+                        cur_groups = []
+                if msg == "CH":
+                    client_hellos.append(cur_groups)
+                elif msg == "SH":
+                    server_hellos.append(cur_groups)
+                return client_hellos, server_hellos, hrr_count
 
             def pkg_cmd(port):
                 return (
@@ -7626,8 +7715,18 @@ def test_rustls_policy(vm, args):
                     f"env SSL_CERT_FILE=/tmp/ca.pem pkg --yes search {FIXTURE_PACKAGE}"
                 )
 
+            def pkg_kx_hint_cmd(port_a, port_b):
+                return (
+                    f"rm -rf /etc/pkg.d; mkdir -p /etc/pkg.d; "
+                    f"echo https://kx-test.local:{port_a} > /etc/pkg.d/10_classical; "
+                    f"echo https://KX-TEST.LOCAL:{port_b} > /etc/pkg.d/20_hybrid; "
+                    f"env SSL_CERT_FILE=/tmp/ca.pem pkg --yes search {FIXTURE_PACKAGE}"
+                )
+
             def build_probe_lines(full_matrix):
                 lines = [ca_printf_cmd]
+                if full_matrix:
+                    lines.append("printf '10.0.2.2 kx-test.local KX-TEST.LOCAL\\n' >> /etc/hosts")
                 add_step(lines, "cpu", "cat /scheme/sys/cpu")
                 add_step(lines, "probe-tls12",
                          f"rustls-policy-probe connect 10.0.2.2:{ports['tls12']} /tmp/ca.pem --provider=policy")
@@ -7644,8 +7743,11 @@ def test_rustls_policy(vm, args):
                              f"rustls-policy-probe connect 10.0.2.2:{ports['mlkem']} /tmp/ca.pem --provider=policy")
                     add_step(lines, "probe-p384",
                              f"rustls-policy-probe connect 10.0.2.2:{ports['p384']} /tmp/ca.pem --provider=policy")
+                    add_step(lines, "probe-kx-hint",
+                             f"rustls-policy-probe kx-hint-persistence kx-test.local:{ports['probe_kx_a']} kx-test.local:{ports['probe_kx_b']} /tmp/ca.pem --provider=policy")
                     add_step(lines, "pkg-mlkem", pkg_cmd(ports["mlkem"]))
                     add_step(lines, "pkg-p384", pkg_cmd(ports["p384"]))
+                    add_step(lines, "pkg-kx-hint", pkg_kx_hint_cmd(ports["pkg_kx_a"], ports["pkg_kx_b"]))
                 return lines
 
             problems = []
@@ -7754,6 +7856,50 @@ def test_rustls_policy(vm, args):
                         ok = rc == 0 and "error:" not in out.lower() and FIXTURE_PACKAGE in out
                         record("pkg", key, ok, f"rc={rc}, fixture_found={FIXTURE_PACKAGE in out}")
 
+                    def check_kx_hint_pair(kind, key, trace_a_name, trace_b_name, extra_ok, extra_desc):
+                        ch_a, sh_a, hrr_a = parse_s_server_trace(trace_files[trace_a_name].read_text())
+                        ch_b, sh_b, hrr_b = parse_s_server_trace(trace_files[trace_b_name].read_text())
+                        hex_fmt = lambda groups: [[f"0x{g:04x}" for g in row] for row in groups]
+                        log_lines.append(
+                            f"=== {boot_label} {key} trace ===\n"
+                            f"portA ({trace_a_name}): CH={hex_fmt(ch_a)} SH={hex_fmt(sh_a)} hrr={hrr_a}\n"
+                            f"portB ({trace_b_name}): CH={hex_fmt(ch_b)} SH={hex_fmt(sh_b)} hrr={hrr_b}"
+                        )
+                        port_a_ok = len(ch_a) == 1 and hrr_a == 0 and sh_a == [[29]]
+                        port_b_ok = (
+                            len(ch_b) >= 1
+                            and hrr_b == 0
+                            and all(4588 in row and 29 in row for row in ch_b)
+                            and len(sh_b) >= 1
+                            and all(row == [4588] for row in sh_b)
+                        )
+                        ok = extra_ok and port_a_ok and port_b_ok
+                        detail = (
+                            f"{extra_desc}, portA(CH={hex_fmt(ch_a)},SH={hex_fmt(sh_a)},hrr={hrr_a}), "
+                            f"portB(CH={hex_fmt(ch_b)},SH={hex_fmt(sh_b)},hrr={hrr_b})"
+                        )
+                        record(kind, key, ok, detail)
+
+                    rc, out = sec.get("probe-kx-hint", (None, ""))
+                    probe_extra_ok = (
+                        rc == 0
+                        and "first " in out
+                        and "group=X25519" in out
+                        and "second " in out
+                        and "group=X25519MLKEM768" in out
+                    )
+                    check_kx_hint_pair(
+                        "probe", "probe-kx-hint", "probe_kx_a", "probe_kx_b",
+                        probe_extra_ok, f"rc={rc}",
+                    )
+
+                    rc, out = sec.get("pkg-kx-hint", (None, ""))
+                    pkg_extra_ok = rc == 0 and "error:" not in out.lower() and FIXTURE_PACKAGE in out
+                    check_kx_hint_pair(
+                        "pkg", "pkg-kx-hint", "pkg_kx_a", "pkg_kx_b",
+                        pkg_extra_ok, f"rc={rc}, fixture_found={FIXTURE_PACKAGE in out}",
+                    )
+
                 return boot_rep
 
             err = login_root(vm, "aes-on")
@@ -7761,6 +7907,7 @@ def test_rustls_policy(vm, args):
                 return False, err
             aes_on_out, err = run_ion_script(vm, "aes-on", build_probe_lines(True))
             vm.kill()
+            stop_trace_servers()
             if err:
                 (vm.out / "rustls-policy.txt").write_text("\n\n".join(log_lines) + "\n")
                 return False, err
@@ -7787,8 +7934,10 @@ def test_rustls_policy(vm, args):
             finally:
                 no_aes_vm.close()
         finally:
+            stop_trace_servers()
             for proc in servers:
-                proc.terminate()
+                if proc.poll() is None:
+                    proc.terminate()
             for proc in servers:
                 try:
                     proc.wait(timeout=3)
