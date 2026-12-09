@@ -17524,7 +17524,24 @@ def test_loupe_manifest(args, out):
         vm.close()
 
 
+def run_install_helper_identity_check(args, out):
+    """SK4: verifies ferrion-install-helper v1 disk identity, ERASE confirmation, partition refusal, pre-write pkgar verification, and encrypted second-disk boot (use --config wm-session after make live)."""
+    import install_helper_identity
+    return install_helper_identity.run_install_helper_identity(
+        args,
+        out,
+        {
+            "boot_copy": boot_copy,
+            "root_shell": root_shell,
+            "run_status": run_status,
+            "sendkeys": sendkeys,
+            "root": ROOT,
+        },
+    )
+
+
 OWN_IMAGE["loupe-manifest"] = test_loupe_manifest
+OWN_IMAGE["install-helper-identity"] = run_install_helper_identity_check
 OWN_IMAGE["hw-live"] = test_hw_live
 OWN_IMAGE["mpv-sound"] = test_mpv_sound
 OWN_IMAGE["mpv-window"] = test_mpv_window

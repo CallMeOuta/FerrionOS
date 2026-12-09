@@ -19,6 +19,7 @@ patches = [
     "../../core/installer/ferrion-no-remote-fallback.patch",
     "ferrion-install-helper.patch",
     "ferrion-wayland.patch",
+    "ferrion-install-helper-identity.patch",
 ]
 script = """
 mkdir -p ferrion-vendor

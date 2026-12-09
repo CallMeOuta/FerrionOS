@@ -1,0 +1,1484 @@
+FerrionOS change to upstream installer GUI (MIT license, kept), made against upstream commit 16d39fe1f20f15fc97fa3aaa216ac7e449637d41 after ferrion-install-helper.patch and ferrion-wayland.patch.
+
+Harden /usr/libexec/ferrion-install-helper and the GUI review flow (Sekka SK4): return a versioned opaque disk identity token v1:<sha256(path, size, first 1 MiB, last 1 MiB)> from LIST, disable partition targets unconditionally in the helper and hide Specific Partition in the GUI until S18 is proven, require byte-exact ERASE <path> confirmation and LIST identity in INSTALL via an un-prefilled GUI review page, open the target disk once and re-verify identity through that single fd across all three destructive phases (pre-partition against LIST, pre-format and pre-copy against post-write checkpoints), and verify all pkgar_head Ed25519 signatures and non-overridden entry BLAKE3 hashes (including usr/lib/boot/bootloader.{bios,efi}) before touching the target disk.
+
+diff --git a/gui/Cargo.lock b/gui/Cargo.lock
+index 1fc38c4..fa4cbf5 100644
+--- a/gui/Cargo.lock
++++ b/gui/Cargo.lock
+@@ -1717,12 +1717,14 @@ name = "ferrion-install-helper"
+ version = "0.1.0"
+ dependencies = [
+  "anyhow",
++ "blake3",
+  "ferrion-rustls-policy",
+  "libredox",
+  "pkgar",
+  "pkgar-core",
+  "pkgar-keys",
+  "redox_installer",
++ "sha2",
+  "toml 1.1.6+spec-1.1.0",
+ ]
+ 
+diff --git a/gui/helper/Cargo.toml b/gui/helper/Cargo.toml
+index 958f88f..a58d3d5 100644
+--- a/gui/helper/Cargo.toml
++++ b/gui/helper/Cargo.toml
+@@ -5,11 +5,13 @@ edition = "2021"
+ 
+ [dependencies]
+ anyhow = "1"
++blake3 = "1"
+ ferrion-rustls-policy = { path = "../../../../../core/ferrion-rustls-policy/crate" }
+ pkgar = "0.2"
+ pkgar-core = "0.2"
+ pkgar-keys = "0.2"
+ redox_installer = { path = "../.." }
++sha2 = "0.11"
+ toml = "1"
+ 
+ [target.'cfg(target_os = "redox")'.dependencies]
+diff --git a/gui/helper/src/main.rs b/gui/helper/src/main.rs
+index 2b54c88..7902de2 100644
+--- a/gui/helper/src/main.rs
++++ b/gui/helper/src/main.rs
+@@ -1,24 +1,40 @@
+ use anyhow::format_err;
+ use pkgar::{ext::EntryExt, PackageHead};
+-use pkgar_core::PackageSrc;
++use pkgar_core::{Mode, PackageSrc};
+ use pkgar_keys::PublicKeyFile;
+ use redox_installer::{
+     require_seeded_random, try_fast_install, valid_account_name, with_redoxfs_mount,
+-    with_whole_disk, Config, DiskEncryption, DiskOption,
++    with_whole_disk_checked, Config, DiskEncryption, DiskOption, InstallPhase,
+ };
++use sha2::{Digest, Sha256};
++use std::collections::{BTreeMap, BTreeSet};
+ use std::ffi::OsStr;
+-use std::fs;
+-use std::io::{self, Read, Write};
++use std::fmt::Write as _;
++use std::fs::{self, File, OpenOptions};
++use std::io::{self, Read, Seek, SeekFrom, Write};
++use std::os::unix::ffi::OsStrExt;
+ use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt};
+ use std::path::Path;
+ use std::process::{Command, Stdio};
++use std::time::Instant;
+ 
+ const MAX_LINE_BYTES: usize = 64 * 1024;
+ const MAX_DISKS: usize = 64;
++const MAX_PACKAGES: usize = 1024;
++const MAX_CANDIDATES_PER_PATH: usize = 16;
+ const MAX_FILES: usize = 262_144;
+ const MAX_COPY_BUF: usize = 4096 * 1024;
+ const MAX_COPY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
++const MAX_VERIFY_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
++const MAX_VERIFY_TOTAL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
++const VERIFY_BUF_BYTES: usize = 256 * 1024;
++const IDENTITY_REGION_BYTES: u64 = 1024 * 1024;
++const IDENTITY_CHUNK_BYTES: usize = 64 * 1024;
++const INSTALL_PHASE_COUNT: usize = 3;
+ const FIXED_ROOT_PATH: &str = "/scheme/file/";
++const IDENTITY_MISMATCH_ERR: &str = "disk identity changed; rescan and review again";
++const CONFIRM_MISMATCH_ERR: &str = "confirmation phrase does not match required ERASE <path>";
++const PARTITIONS_DISABLED_ERR: &str = "partition targets are disabled";
+ 
+ fn wipe_bytes(bytes: &mut [u8]) {
+     for byte in bytes {
+@@ -80,16 +96,71 @@ fn read_bounded_line() -> Result<WipedVec, String> {
+         buf.0.push(byte[0]);
+         assert!(buf.0.len() <= MAX_LINE_BYTES);
+     }
+-    if buf.0.last() == Some(&b'\r') {
+-        buf.0.pop();
+-    }
+     if buf.0.is_empty() {
+         return Err("empty request".to_string());
+     }
+     Ok(buf)
+ }
+ 
+-fn enumerate_disks() -> Result<Vec<(String, bool, u64)>, String> {
++fn hash_region_from_fd(
++    file: &mut File,
++    offset: u64,
++    length: u64,
++    hasher: &mut Sha256,
++) -> Result<(), String> {
++    assert!(length <= IDENTITY_REGION_BYTES);
++    file.seek(SeekFrom::Start(offset))
++        .map_err(|e| format!("seek failed at {offset}: {e}"))?;
++    let mut buf = vec![0_u8; IDENTITY_CHUNK_BYTES];
++    let max_chunks = (IDENTITY_REGION_BYTES / (IDENTITY_CHUNK_BYTES as u64)).saturating_add(1);
++    let mut remaining = length;
++    for _ in 0..max_chunks {
++        if remaining == 0 {
++            return Ok(());
++        }
++        let to_read = remaining.min(buf.len() as u64) as usize;
++        file.read_exact(&mut buf[..to_read])
++            .map_err(|e| format!("read failed at {offset}: {e}"))?;
++        hasher.update(&buf[..to_read]);
++        remaining -= to_read as u64;
++    }
++    Err("identity hash exceeded chunk bound".to_string())
++}
++
++fn identity_from_fd(file: &mut File, path: &str) -> Result<(u64, String), String> {
++    let size = file
++        .metadata()
++        .map_err(|e| format!("metadata failed for {path}: {e}"))?
++        .len();
++    if size == 0 {
++        return Err(format!("disk {path} has zero size"));
++    }
++    let mut hasher = Sha256::new();
++    hasher.update(path.as_bytes());
++    hasher.update(b"\0");
++    hasher.update(size.to_le_bytes());
++    hasher.update(b"\0");
++    let first_len = size.min(IDENTITY_REGION_BYTES);
++    hash_region_from_fd(file, 0, first_len, &mut hasher)?;
++    hasher.update(b"\0");
++    let last_len = size.min(IDENTITY_REGION_BYTES);
++    let last_offset = size - last_len;
++    hash_region_from_fd(file, last_offset, last_len, &mut hasher)?;
++    let digest = hasher.finalize();
++    let mut token = String::with_capacity(3 + 64);
++    token.push_str("v1:");
++    for byte in digest.as_slice() {
++        let _ = write!(&mut token, "{byte:02x}");
++    }
++    assert_eq!(token.len(), 67);
++    Ok((size, token))
++}
++
++fn is_partition_name(name: &str) -> bool {
++    name.contains('p')
++}
++
++fn enumerate_disk_paths() -> Result<(Vec<String>, Vec<String>), String> {
+     let mut schemes = Vec::new();
+     let entries = fs::read_dir("/scheme/").map_err(|e| format!("failed to list schemes: {e}"))?;
+     for entry_res in entries {
+@@ -107,7 +178,8 @@ fn enumerate_disks() -> Result<Vec<(String, bool, u64)>, String> {
+             schemes.push(format!("/scheme/{scheme}"));
+         }
+     }
+-    let mut paths = Vec::new();
++    let mut whole_paths = Vec::new();
++    let mut partitions = Vec::new();
+     for scheme in schemes {
+         let is_dir = fs::metadata(&scheme).map(|x| x.is_dir()).unwrap_or(false);
+         if !is_dir {
+@@ -116,7 +188,7 @@ fn enumerate_disks() -> Result<Vec<(String, bool, u64)>, String> {
+         let entries =
+             fs::read_dir(&scheme).map_err(|e| format!("failed to list {scheme}: {e}"))?;
+         for entry_res in entries {
+-            if paths.len() >= MAX_DISKS {
++            if whole_paths.len() + partitions.len() >= MAX_DISKS {
+                 break;
+             }
+             let Ok(entry) = entry_res else {
+@@ -128,19 +200,37 @@ fn enumerate_disks() -> Result<Vec<(String, bool, u64)>, String> {
+             let Ok(path) = entry.path().into_os_string().into_string() else {
+                 continue;
+             };
++            if is_partition_name(&file_name) {
++                partitions.push(path);
++                continue;
++            }
+             let Ok(metadata) = entry.metadata() else {
+                 continue;
+             };
+-            let is_partition = file_name.contains('p');
+-            let size = metadata.len();
+-            if size == 0 {
++            if metadata.len() == 0 {
+                 continue;
+             }
+-            paths.push((path, is_partition, size));
++            whole_paths.push(path);
+         }
+     }
+-    paths.sort_by(|a, b| a.0.cmp(&b.0));
+-    Ok(paths)
++    whole_paths.sort();
++    partitions.sort();
++    Ok((whole_paths, partitions))
++}
++
++fn enumerate_whole_disks() -> Result<Vec<(String, u64, String)>, String> {
++    let (whole_paths, _) = enumerate_disk_paths()?;
++    let mut disks = Vec::new();
++    for path in whole_paths {
++        let Ok(mut file) = File::open(&path) else {
++            continue;
++        };
++        let Ok((size, identity)) = identity_from_fd(&mut file, &path) else {
++            continue;
++        };
++        disks.push((path, size, identity));
++    }
++    Ok(disks)
+ }
+ 
+ fn copy_file(src: &Path, dest: &Path, buf: &mut [u8]) -> anyhow::Result<()> {
+@@ -160,7 +250,7 @@ fn copy_file(src: &Path, dest: &Path, buf: &mut [u8]) -> anyhow::Result<()> {
+         return Ok(());
+     }
+     let mut src_file =
+-        fs::File::open(src).map_err(|e| format_err!("failed to open {}: {e}", src.display()))?;
++        File::open(src).map_err(|e| format_err!("failed to open {}: {e}", src.display()))?;
+     let existing = fs::symlink_metadata(dest).ok();
+     if existing.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
+         return Err(format_err!(
+@@ -168,7 +258,7 @@ fn copy_file(src: &Path, dest: &Path, buf: &mut [u8]) -> anyhow::Result<()> {
+             dest.display()
+         ));
+     }
+-    let mut dest_file = fs::OpenOptions::new()
++    let mut dest_file = OpenOptions::new()
+         .write(true)
+         .create(true)
+         .truncate(true)
+@@ -207,37 +297,284 @@ fn copy_file(src: &Path, dest: &Path, buf: &mut [u8]) -> anyhow::Result<()> {
+     ))
+ }
+ 
+-fn package_files(
++struct VerifiedSource {
++    config: Config,
++    installed_config: String,
++    files: Vec<String>,
++    bootloader_bios: Vec<u8>,
++    bootloader_efi: Vec<u8>,
++    package_count: usize,
++    verified_files: usize,
++    verified_bytes: u64,
++    verify_ms: u128,
++}
++
++fn verify_and_collect_source(
+     root_path: &Path,
+-    config: &mut Config,
+-    files: &mut Vec<String>,
+-) -> anyhow::Result<()> {
++    live_disk: bool,
++    encryption: &DiskEncryption,
++) -> Result<VerifiedSource, String> {
++    let verify_start = Instant::now();
++    let config_path = root_path.join("filesystem.toml");
++    let config_data = fs::read_to_string(&config_path)
++        .map_err(|e| format!("source verification failed reading filesystem.toml: {e}"))?;
++    let mut config: Config = toml::from_str(&config_data)
++        .map_err(|e| format!("source verification failed decoding filesystem.toml: {e}"))?;
++    config.general.live_disk = Some(live_disk);
++    config.set_disk_encryption(encryption);
++    let installed_config = config
++        .filesystem_toml()
++        .map_err(|e| format!("source verification failed serializing filesystem.toml: {e}"))?;
++
++    let mut config_overrides = BTreeSet::new();
++    for file_cfg in &config.files {
++        config_overrides.insert(file_cfg.path.trim_start_matches('/').to_string());
++    }
++    config_overrides.insert("etc/passwd".to_string());
++    config_overrides.insert("etc/group".to_string());
++    config_overrides.insert("etc/shadow".to_string());
++
+     config.packages.clear();
+     let pkey_path = "etc/pkg/id_ed25519.pub.toml";
+-    let pkey = PublicKeyFile::open(&root_path.join(pkey_path))?.pkey;
+-    files.push(pkey_path.to_string());
+-    for item_res in fs::read_dir(root_path.join("var/lib/packages"))? {
+-        let item = item_res?;
++    let pkey = PublicKeyFile::open(&root_path.join(pkey_path))
++        .map_err(|e| format!("source verification failed reading {pkey_path}: {e}"))?
++        .pkey;
++
++    let mut files = vec![pkey_path.to_string()];
++    let mut pkg_paths = Vec::new();
++    let dir_entries = fs::read_dir(root_path.join("var/lib/packages"))
++        .map_err(|e| format!("source verification failed listing var/lib/packages: {e}"))?;
++    for item_res in dir_entries {
++        let item = item_res
++            .map_err(|e| format!("source verification failed reading var/lib/packages entry: {e}"))?;
+         let pkg_path = item.path();
+         if pkg_path.extension() == Some(OsStr::new("pkgar_head")) {
+-            let mut pkg = PackageHead::new(&pkg_path, root_path, &pkey)?;
+-            for entry in pkg.read_entries()? {
+-                if files.len() >= MAX_FILES {
+-                    return Err(format_err!("package file count exceeds {MAX_FILES}"));
++            if pkg_paths.len() >= MAX_PACKAGES {
++                return Err(format!(
++                    "source verification failed: package count exceeds {MAX_PACKAGES}"
++                ));
++            }
++            pkg_paths.push(pkg_path);
++        }
++    }
++    if pkg_paths.is_empty() {
++        return Err("source verification failed: no pkgar_head files found".to_string());
++    }
++    pkg_paths.sort();
++
++    #[derive(Clone, Copy, PartialEq, Eq)]
++    enum SignedKind {
++        File,
++        Symlink,
++        Other,
++    }
++    #[derive(Clone, Copy)]
++    struct SignedEntry {
++        kind: SignedKind,
++        size: u64,
++        blake3: [u8; 32],
++    }
++
++    let mut signed_by_path: BTreeMap<String, Vec<SignedEntry>> = BTreeMap::new();
++    let mut entry_count: usize = 0;
++
++    for pkg_path in &pkg_paths {
++        let mut pkg = PackageHead::new(pkg_path, root_path, &pkey).map_err(|e| {
++            format!(
++                "source verification failed for {}: {e}",
++                pkg_path.display()
++            )
++        })?;
++        let entries = pkg.read_entries().map_err(|e| {
++            format!(
++                "source verification failed reading entries of {}: {e}",
++                pkg_path.display()
++            )
++        })?;
++        for entry in entries {
++            entry_count += 1;
++            if entry_count > MAX_FILES {
++                return Err(format!(
++                    "source verification failed: file count exceeds {MAX_FILES}"
++                ));
++            }
++            let rel_path = entry
++                .check_path()
++                .map_err(|e| format!("source verification failed: invalid entry path: {e}"))?;
++            let rel_str = rel_path
++                .to_str()
++                .ok_or_else(|| "source verification failed: non-UTF-8 entry path".to_string())?
++                .to_string();
++            let expected_size = entry.size();
++            if expected_size > MAX_VERIFY_ENTRY_BYTES {
++                return Err(format!(
++                    "source verification failed: {rel_str} size {expected_size} exceeds {MAX_VERIFY_ENTRY_BYTES}"
++                ));
++            }
++            let mode = entry
++                .mode()
++                .map_err(|e| format!("source verification failed: invalid mode for {rel_str}: {e}"))?;
++            let kind = match mode.kind() {
++                Mode::FILE => SignedKind::File,
++                Mode::SYMLINK => SignedKind::Symlink,
++                _ => SignedKind::Other,
++            };
++            let candidates = signed_by_path.entry(rel_str.clone()).or_default();
++            if candidates.len() >= MAX_CANDIDATES_PER_PATH {
++                return Err(format!(
++                    "source verification failed: {rel_str} exceeds {MAX_CANDIDATES_PER_PATH} package entries"
++                ));
++            }
++            candidates.push(SignedEntry {
++                kind,
++                size: expected_size,
++                blake3: *entry.blake3().as_bytes(),
++            });
++        }
++        let head_rel = pkg_path
++            .strip_prefix(root_path)
++            .map_err(|_| "source verification failed: invalid pkgar_head path".to_string())?
++            .to_str()
++            .ok_or_else(|| "source verification failed: non-UTF-8 pkgar_head path".to_string())?
++            .to_string();
++        files.push(head_rel);
++    }
++
++    let mut buf = vec![0_u8; VERIFY_BUF_BYTES];
++    let mut verified_files: usize = 0;
++    let mut verified_bytes: u64 = 0;
++
++    for (rel_str, candidates) in signed_by_path {
++        if files.len() >= MAX_FILES {
++            return Err(format!(
++                "source verification failed: file count exceeds {MAX_FILES}"
++            ));
++        }
++        files.push(rel_str.clone());
++        if config_overrides.contains(&rel_str) {
++            continue;
++        }
++        if candidates.iter().all(|c| c.kind == SignedKind::Other) {
++            continue;
++        }
++        let full_path = root_path.join(&rel_str);
++        let meta = fs::symlink_metadata(&full_path)
++            .map_err(|e| format!("source verification failed: missing {rel_str}: {e}"))?;
++        if meta.file_type().is_symlink() {
++            let target = fs::read_link(&full_path).map_err(|e| {
++                format!("source verification failed reading symlink {rel_str}: {e}")
++            })?;
++            let target_bytes = target.as_os_str().as_bytes();
++            if (target_bytes.len() as u64) > MAX_VERIFY_ENTRY_BYTES {
++                return Err(format!(
++                    "source verification failed: symlink {rel_str} exceeds {MAX_VERIFY_ENTRY_BYTES}"
++                ));
++            }
++            verified_bytes = verified_bytes
++                .checked_add(target_bytes.len() as u64)
++                .ok_or_else(|| "source verification failed: byte count overflow".to_string())?;
++            if verified_bytes > MAX_VERIFY_TOTAL_BYTES {
++                return Err(format!(
++                    "source verification failed: total verified bytes exceed {MAX_VERIFY_TOTAL_BYTES}"
++                ));
++            }
++            let actual_hash = blake3::hash(target_bytes);
++            let matched = candidates.iter().any(|c| {
++                c.kind == SignedKind::Symlink
++                    && (target_bytes.len() as u64) == c.size
++                    && actual_hash.as_bytes() == &c.blake3
++            });
++            if !matched {
++                return Err(format!(
++                    "source verification failed: hash mismatch for symlink {rel_str}"
++                ));
++            }
++            verified_files += 1;
++        } else if meta.file_type().is_file() {
++            let mut file = File::open(&full_path)
++                .map_err(|e| format!("source verification failed opening {rel_str}: {e}"))?;
++            let mut hasher = blake3::Hasher::new();
++            let mut read_total: u64 = 0;
++            let max_chunks = (MAX_VERIFY_ENTRY_BYTES / (buf.len() as u64)).saturating_add(1);
++            let mut done = false;
++            for _ in 0..max_chunks {
++                let n = file
++                    .read(&mut buf)
++                    .map_err(|e| format!("source verification failed reading {rel_str}: {e}"))?;
++                if n == 0 {
++                    done = true;
++                    break;
++                }
++                read_total = read_total.saturating_add(n as u64);
++                if read_total > MAX_VERIFY_ENTRY_BYTES {
++                    return Err(format!(
++                        "source verification failed: {rel_str} exceeds {MAX_VERIFY_ENTRY_BYTES}"
++                    ));
+                 }
+-                files.push(entry.check_path()?.to_str().unwrap().to_string());
++                verified_bytes = verified_bytes
++                    .checked_add(n as u64)
++                    .ok_or_else(|| "source verification failed: byte count overflow".to_string())?;
++                if verified_bytes > MAX_VERIFY_TOTAL_BYTES {
++                    return Err(format!(
++                        "source verification failed: total verified bytes exceed {MAX_VERIFY_TOTAL_BYTES}"
++                    ));
++                }
++                hasher.update(&buf[..n]);
+             }
+-            files.push(
+-                pkg_path
+-                    .strip_prefix(root_path)
+-                    .unwrap()
+-                    .to_str()
+-                    .unwrap()
+-                    .to_string(),
+-            );
++            if !done {
++                return Err(format!(
++                    "source verification failed: {rel_str} exceeded read chunk bound"
++                ));
++            }
++            let actual_hash = hasher.finalize();
++            let matched = candidates.iter().any(|c| {
++                c.kind == SignedKind::File
++                    && read_total == c.size
++                    && actual_hash.as_bytes() == &c.blake3
++            });
++            if !matched {
++                return Err(format!(
++                    "source verification failed: hash mismatch for {rel_str}"
++                ));
++            }
++            verified_files += 1;
++        } else {
++            return Err(format!(
++                "source verification failed: unexpected file type for {rel_str}"
++            ));
+         }
+     }
+-    Ok(())
++
++    files.retain(|name| name != "filesystem.toml");
++    files.sort();
++    files.dedup();
++
++    let bios_path = root_path.join("usr/lib/boot/bootloader.bios");
++    let bootloader_bios = if bios_path.exists() {
++        fs::read(&bios_path)
++            .map_err(|e| format!("source verification failed reading bootloader.bios: {e}"))?
++    } else {
++        Vec::new()
++    };
++    let efi_path = root_path.join("usr/lib/boot/bootloader.efi");
++    let bootloader_efi = if efi_path.exists() {
++        fs::read(&efi_path)
++            .map_err(|e| format!("source verification failed reading bootloader.efi: {e}"))?
++    } else {
++        Vec::new()
++    };
++
++    Ok(VerifiedSource {
++        config,
++        installed_config,
++        files,
++        bootloader_bios,
++        bootloader_efi,
++        package_count: pkg_paths.len(),
++        verified_files,
++        verified_bytes,
++        verify_ms: verify_start.elapsed().as_millis(),
++    })
+ }
+ 
+ fn add_recovery_key(disk_path: &str, password: &str) -> anyhow::Result<String> {
+@@ -259,13 +596,22 @@ fn add_recovery_key(disk_path: &str, password: &str) -> anyhow::Result<String> {
+         .ok_or_else(|| format_err!("redoxfs-key printed no recovery key"))
+ }
+ 
++fn verify_fd_identity(check_fd: &mut File, target_path: &str, expected: &str) -> anyhow::Result<()> {
++    let (_, actual) = identity_from_fd(check_fd, target_path)
++        .map_err(|_| format_err!("{IDENTITY_MISMATCH_ERR}"))?;
++    if actual != expected {
++        return Err(format_err!("{IDENTITY_MISMATCH_ERR}"));
++    }
++    Ok(())
++}
++
+ fn run_install(
+     target_path: &str,
+-    skip_partition: bool,
++    expected_identity: &str,
+     live_disk: bool,
+     encryption: DiskEncryption,
+ ) -> Result<(Option<String>, String), String> {
+-    let start = std::time::Instant::now();
++    let start = Instant::now();
+     let root_path = Path::new(FIXED_ROOT_PATH);
+     let mut progress: usize = 0;
+ 
+@@ -273,105 +619,144 @@ fn run_install(
+         emit_line(&format!("PROGRESS\t{pct}\t{}", sanitize(msg)));
+     };
+ 
+-    report(progress, "Loading bootloader");
+-    let bootloader_bios = {
+-        let path = root_path.join("boot").join("bootloader.bios");
+-        if path.exists() {
+-            fs::read(&path).map_err(|e| format!("{}: failed to read: {e}", path.display()))?
+-        } else {
+-            Vec::new()
+-        }
+-    };
++    report(progress, "Verifying source packages");
++    let source = verify_and_collect_source(root_path, live_disk, &encryption)?;
++    report(
++        progress,
++        &format!(
++            "Verified {} packages ({} files, {} bytes) in {} ms",
++            source.package_count, source.verified_files, source.verified_bytes, source.verify_ms
++        ),
++    );
+ 
+-    report(progress, "Loading bootloader.efi");
+-    let bootloader_efi = {
+-        let path = root_path.join("boot").join("bootloader.efi");
+-        if path.exists() {
+-            fs::read(&path).map_err(|e| format!("{}: failed to read: {e}", path.display()))?
+-        } else {
+-            Vec::new()
+-        }
+-    };
++    let disk_file = OpenOptions::new()
++        .read(true)
++        .write(true)
++        .open(target_path)
++        .map_err(|e| format!("failed to open {target_path}: {e}"))?;
++    let mut check_fd = disk_file
++        .try_clone()
++        .map_err(|e| format!("failed to clone fd for {target_path}: {e}"))?;
++
++    let mut phase_checks: usize = 0;
++    let mut checkpoint_after_partition: Option<String> = None;
++    let mut checkpoint_after_format: Option<String> = None;
+ 
+     report(progress, "Formatting disk");
+     let disk_option = DiskOption {
+-        bootloader_bios: &bootloader_bios,
+-        bootloader_efi: &bootloader_efi,
++        bootloader_bios: &source.bootloader_bios,
++        bootloader_efi: &source.bootloader_efi,
+         encryption: &encryption,
+         efi_partition_size: None,
+         efi_partition_path: None,
+-        skip_partitions: skip_partition,
++        skip_partitions: false,
+     };
+ 
+-    with_whole_disk(target_path, &disk_option, |mut fs| -> anyhow::Result<()> {
+-        let mut last_progress = 0;
+-        if !encryption.is_on()
+-            && !live_disk
+-            && try_fast_install(&mut fs, |used, used_old| {
+-                progress = ((used * 100) / used_old) as usize;
+-                if progress != last_progress {
+-                    report(
+-                        progress,
+-                        &format!(
+-                            "{}%: {} MB/{} MB",
++    with_whole_disk_checked(
++        disk_file,
++        &disk_option,
++        |phase| match phase {
++            InstallPhase::BeforePartition => {
++                verify_fd_identity(&mut check_fd, target_path, expected_identity)?;
++                phase_checks += 1;
++                Ok(())
++            }
++            InstallPhase::AfterPartition => {
++                let (_, id) = identity_from_fd(&mut check_fd, target_path)
++                    .map_err(|_| format_err!("{IDENTITY_MISMATCH_ERR}"))?;
++                checkpoint_after_partition = Some(id);
++                Ok(())
++            }
++            InstallPhase::BeforeFormat => {
++                let expected = checkpoint_after_partition
++                    .as_deref()
++                    .ok_or_else(|| format_err!("{IDENTITY_MISMATCH_ERR}"))?;
++                verify_fd_identity(&mut check_fd, target_path, expected)?;
++                phase_checks += 1;
++                Ok(())
++            }
++            InstallPhase::AfterFormat => {
++                let (_, id) = identity_from_fd(&mut check_fd, target_path)
++                    .map_err(|_| format_err!("{IDENTITY_MISMATCH_ERR}"))?;
++                checkpoint_after_format = Some(id);
++                Ok(())
++            }
++            InstallPhase::BeforeFirstCopy => {
++                let expected = checkpoint_after_format
++                    .as_deref()
++                    .ok_or_else(|| format_err!("{IDENTITY_MISMATCH_ERR}"))?;
++                verify_fd_identity(&mut check_fd, target_path, expected)?;
++                phase_checks += 1;
++                assert_eq!(phase_checks, INSTALL_PHASE_COUNT);
++                Ok(())
++            }
++        },
++        |mut fs| -> anyhow::Result<()> {
++
++            let mut last_progress = 0;
++            if !encryption.is_on()
++                && !live_disk
++                && try_fast_install(&mut fs, |used, used_old| {
++                    progress = ((used * 100) / used_old) as usize;
++                    if progress != last_progress {
++                        report(
+                             progress,
+-                            used / 1000 / 1000,
+-                            used_old / 1000 / 1000
+-                        ),
+-                    );
+-                    last_progress = progress;
++                            &format!(
++                                "{}%: {} MB/{} MB",
++                                progress,
++                                used / 1000 / 1000,
++                                used_old / 1000 / 1000
++                            ),
++                        );
++                        last_progress = progress;
++                    }
++                })?
++            {
++                progress = 100;
++                report(progress, "Finished installing using fast mode");
++                return Ok(());
++            }
++
++            with_redoxfs_mount(fs, None, |mount_path: &Path| -> anyhow::Result<()> {
++                fs::write(mount_path.join("filesystem.toml"), &source.installed_config)?;
++
++                report(progress, "Configuring system");
++                let cookbook: Option<&'static str> = None;
++                redox_installer::install_dir(source.config, mount_path, cookbook)
++                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
++
++                let mut buf = vec![0_u8; MAX_COPY_BUF];
++                for (i, name) in source.files.iter().enumerate() {
++                    progress = (i * 100) / source.files.len().max(1);
++                    report(progress, &format!("Copy {name} [{i}/{}]", source.files.len()));
++                    let src = root_path.join(name);
++                    let dest = mount_path.join(name);
++                    copy_file(&src, &dest, &mut buf)?;
+                 }
+-            })?
+-        {
+-            progress = 100;
+-            report(progress, "Finished installing using fast mode");
+-            return Ok(());
+-        }
+ 
+-        with_redoxfs_mount(fs, None, |mount_path: &Path| -> anyhow::Result<()> {
+-            report(progress, "Loading filesystem.toml");
+-            let config_path = root_path.join("filesystem.toml");
+-            let config_data = fs::read_to_string(&config_path)
+-                .map_err(|e| format_err!("{}: failed to read: {e}", config_path.display()))?;
+-            let mut config: Config = toml::from_str(&config_data)
+-                .map_err(|e| format_err!("{}: failed to decode: {e}", config_path.display()))?;
+-            config.general.live_disk = Some(live_disk);
+-            config.set_disk_encryption(&encryption);
+-
+-            let installed_config = config.filesystem_toml()?;
+-            fs::write(mount_path.join("filesystem.toml"), installed_config)?;
+-
+-            let mut files = Vec::new();
+-            report(progress, "Loading package files");
+-            package_files(root_path, &mut config, &mut files)?;
+-            files.retain(|name| name != "filesystem.toml");
+-            files.sort();
+-            files.dedup();
+-
+-            report(progress, "Configuring system");
+-            let cookbook: Option<&'static str> = None;
+-            redox_installer::install_dir(config, mount_path, cookbook)
+-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+-
+-            let mut buf = vec![0_u8; MAX_COPY_BUF];
+-            for (i, name) in files.iter().enumerate() {
+-                progress = (i * 100) / files.len().max(1);
+-                report(progress, &format!("Copy {name} [{i}/{}]", files.len()));
+-                let src = root_path.join(name);
+-                let dest = mount_path.join(name);
+-                copy_file(&src, &dest, &mut buf)?;
+-            }
++                progress = 100;
++                report(progress, "Finished installing, unmounting filesystem");
++                Ok(())
++            })
++        },
++    )
++    .map_err(|e| {
++        let msg = e.to_string();
++        if msg.contains(IDENTITY_MISMATCH_ERR) {
++            IDENTITY_MISMATCH_ERR.to_string()
++        } else {
++            format!("Failed to install: {msg}")
++        }
++    })?;
+ 
+-            progress = 100;
+-            report(progress, "Finished installing, unmounting filesystem");
+-            Ok(())
+-        })
+-    })
+-    .map_err(|e| format!("Failed to install: {e}"))?;
++    assert_eq!(phase_checks, INSTALL_PHASE_COUNT);
++    drop(check_fd);
+ 
+     let description = format!(
+-        "Finished installing in {:?}, ready to reboot",
+-        start.elapsed()
++        "Finished installing in {:?} (verified {} packages in {} ms), ready to reboot",
++        start.elapsed(),
++        source.package_count,
++        source.verify_ms
+     );
+     match encryption.secret() {
+         Some(password) => {
+@@ -392,24 +777,19 @@ fn handle_request() -> Result<(), String> {
+     let fields: Vec<&str> = line.split('\t').collect();
+     match fields.as_slice() {
+         ["LIST"] => {
+-            let disks = enumerate_disks()?;
+-            for (path, is_part, size) in disks {
++            let disks = enumerate_whole_disks()?;
++            for (path, size, identity) in disks {
+                 emit_line(&format!(
+                     "DISK\t{}\t{}\t{}",
+                     sanitize(&path),
+-                    if is_part { 1 } else { 0 },
+-                    size
++                    size,
++                    sanitize(&identity)
+                 ));
+             }
+             emit_line("OK");
+             Ok(())
+         }
+-        ["INSTALL", target_path, skip_part, live_disk, encrypt, account, passphrase] => {
+-            let skip_partition = match *skip_part {
+-                "0" => false,
+-                "1" => true,
+-                _ => return Err("invalid skip_partition flag".to_string()),
+-            };
++        ["INSTALL", target_path, identity, confirm_phrase, live_disk, encrypt, account, passphrase] => {
+             let live_disk = match *live_disk {
+                 "0" => false,
+                 "1" => true,
+@@ -420,13 +800,24 @@ fn handle_request() -> Result<(), String> {
+                 "1" => true,
+                 _ => return Err("invalid encrypt flag".to_string()),
+             };
+-            let disks = enumerate_disks()?;
+-            let matched = disks
+-                .iter()
+-                .find(|(path, _, _)| path == target_path)
+-                .ok_or_else(|| "target is not an enumerated disk".to_string())?;
+-            if matched.1 != skip_partition {
+-                return Err("skip_partition does not match target type".to_string());
++            let (whole_paths, partitions) = enumerate_disk_paths()?;
++            if partitions.iter().any(|p| p == target_path)
++                || Path::new(target_path)
++                    .file_name()
++                    .and_then(|n| n.to_str())
++                    .is_some_and(is_partition_name)
++            {
++                return Err(PARTITIONS_DISABLED_ERR.to_string());
++            }
++            if !whole_paths.iter().any(|path| path == target_path) {
++                return Err("target is not an enumerated disk".to_string());
++            }
++            let expected_phrase = format!("ERASE {target_path}");
++            if *confirm_phrase != expected_phrase {
++                return Err(CONFIRM_MISMATCH_ERR.to_string());
++            }
++            if !identity.starts_with("v1:") || identity.len() != 67 {
++                return Err(IDENTITY_MISMATCH_ERR.to_string());
+             }
+             let encryption = if encrypt_on {
+                 if !valid_account_name(account) {
+@@ -447,7 +838,7 @@ fn handle_request() -> Result<(), String> {
+                 DiskEncryption::Off
+             };
+             let (recovery_key, description) =
+-                run_install(target_path, skip_partition, live_disk, encryption)?;
++                run_install(target_path, identity, live_disk, encryption)?;
+             match recovery_key {
+                 Some(key) => emit_line(&format!("RECOVERY\t{}\t{}", sanitize(&key), sanitize(&description))),
+                 None => emit_line(&format!("OK\t{}", sanitize(&description))),
+diff --git a/gui/src/main.rs b/gui/src/main.rs
+index bfae1d7..cd6a195 100644
+--- a/gui/src/main.rs
++++ b/gui/src/main.rs
+@@ -113,6 +113,14 @@ enum Page {
+         bootloader: BootTargetConfig,
+         selected: InstallConfig,
+     },
++    Review {
++        target: TargetConfig,
++        bootloader: BootTargetConfig,
++        selected: InstallConfig,
++        identity: String,
++        size_bytes: u64,
++        confirm_phrase: String,
++    },
+     Sudo(String),
+     Install(usize, String),
+     Success(String),
+@@ -126,7 +134,14 @@ enum Page {
+ 
+ #[derive(Clone, Debug)]
+ struct Worker {
+-    command_sender: std::sync::mpsc::Sender<(TargetConfig, BootTargetConfig, InstallConfig, Option<String>)>,
++    command_sender: std::sync::mpsc::Sender<(
++        TargetConfig,
++        BootTargetConfig,
++        InstallConfig,
++        Option<String>,
++        Option<String>,
++        Option<String>,
++    )>,
+     join_handle: Arc<std::thread::JoinHandle<()>>,
+ }
+ 
+@@ -160,6 +175,8 @@ enum Message {
+     ProfileConfirmPassword(String),
+     ProfileEnterAccount(String),
+     ProfileConfirm,
++    ReviewPhraseInput(String),
++    ReviewConfirm,
+     GoBack,
+     WindowDrag,
+ 
+@@ -175,6 +192,8 @@ struct Window {
+     core: Core,
+     page: Page,
+     disk_paths: Vec<(String, bool, u64)>,
++    #[cfg(target_os = "redox")]
++    disk_identities: std::collections::BTreeMap<String, String>,
+     worker_opt: Option<Worker>,
+     #[cfg(target_os = "redox")]
+     sudo_password: Option<WipedString>,
+@@ -199,10 +218,26 @@ impl Window {
+                         let (message_sender, message_receiver) = mpsc::unbounded();
+ 
+                         let join_handle = std::thread::spawn(move || {
+-                            while let Ok((target, boot, profile, sudo_password)) = command_receiver.recv() {
+-                                install(target, boot, profile, sudo_password, |message| {
+-                                    message_sender.unbounded_send(message).unwrap();
+-                                });
++                            while let Ok((
++                                target,
++                                boot,
++                                profile,
++                                sudo_password,
++                                disk_identity,
++                                confirm_phrase,
++                            )) = command_receiver.recv()
++                            {
++                                install(
++                                    target,
++                                    boot,
++                                    profile,
++                                    sudo_password,
++                                    disk_identity,
++                                    confirm_phrase,
++                                    |message| {
++                                        message_sender.unbounded_send(message).unwrap();
++                                    },
++                                );
+                             }
+                         });
+ 
+@@ -246,6 +281,8 @@ impl Application for Window {
+             core,
+             page,
+             disk_paths,
++            #[cfg(target_os = "redox")]
++            disk_identities: std::collections::BTreeMap::new(),
+             worker_opt: None,
+             #[cfg(target_os = "redox")]
+             sudo_password: None,
+@@ -269,7 +306,10 @@ impl Application for Window {
+ 
+         let can_go_back = matches!(
+             self.page,
+-            Page::DrivePart { .. } | Page::ImageConfig { .. } | Page::Profile { .. }
++            Page::DrivePart { .. }
++                | Page::ImageConfig { .. }
++                | Page::Profile { .. }
++                | Page::Review { .. }
+         );
+ 
+         if can_go_back {
+@@ -301,6 +341,10 @@ impl Application for Window {
+             }
+             Message::BeginConfirm => {
+                 if let Page::Begin(Some(kind)) = self.page {
++                    #[cfg(target_os = "redox")]
++                    if kind == TargetKind::Partition {
++                        return Task::none();
++                    }
+                     self.page = match kind {
+                         TargetKind::Drive | TargetKind::Partition => Page::DrivePart {
+                             kind,
+@@ -347,7 +391,16 @@ impl Application for Window {
+                 #[cfg(target_os = "redox")]
+                 if let Some(ref pw) = self.sudo_password {
+                     match helper_list(&pw.0) {
+-                        Ok(disks) => self.disk_paths = disks,
++                        Ok(disks) => {
++                            self.disk_identities.clear();
++                            self.disk_paths = disks
++                                .into_iter()
++                                .map(|(p, part, size, id)| {
++                                    self.disk_identities.insert(p.clone(), id);
++                                    (p, part, size)
++                                })
++                                .collect();
++                        }
+                         Err(e) => eprintln!("{e}"),
+                     }
+                 }
+@@ -573,6 +626,66 @@ impl Application for Window {
+                             return Task::none();
+                         }
+                     }
++                    #[cfg(target_os = "redox")]
++                    {
++                        let size_bytes = match target {
++                            TargetConfig::Disk((_, s)) => *s,
++                            TargetConfig::Partition((_, s)) => *s,
++                            TargetConfig::Image { size_mb, .. } => *size_mb * 1024 * 1024,
++                        };
++                        let identity = self
++                            .disk_identities
++                            .get(target.install_path())
++                            .cloned()
++                            .unwrap_or_default();
++                        self.page = Page::Review {
++                            target: target.clone(),
++                            bootloader: bootloader.clone(),
++                            selected: profile.clone(),
++                            identity,
++                            size_bytes,
++                            confirm_phrase: String::new(),
++                        };
++                        return Task::none();
++                    }
++                    #[cfg(not(target_os = "redox"))]
++                    if let Some(worker) = &self.worker_opt {
++                        let sudo_pw: Option<String> = None;
++                        match worker.command_sender.send((
++                            target.clone(),
++                            bootloader.clone(),
++                            profile.clone(),
++                            sudo_pw,
++                            None,
++                            None,
++                        )) {
++                            Ok(()) => self.page = Page::Install(0, format!("Starting install...")),
++                            Err(err) => {
++                                self.page = Page::Error(format!("failed to send command: {}", err));
++                            }
++                        }
++                    }
++                }
++            }
++            Message::ReviewPhraseInput(val) => {
++                if let Page::Review {
++                    ref mut confirm_phrase,
++                    ..
++                } = self.page
++                {
++                    *confirm_phrase = val;
++                }
++            }
++            Message::ReviewConfirm => {
++                if let Page::Review {
++                    target,
++                    bootloader,
++                    selected: profile,
++                    identity,
++                    confirm_phrase,
++                    ..
++                } = &self.page
++                {
+                     if let Some(worker) = &self.worker_opt {
+                         #[cfg(target_os = "redox")]
+                         let sudo_pw = self.sudo_password.as_ref().map(|w| w.0.clone());
+@@ -583,6 +696,8 @@ impl Application for Window {
+                             bootloader.clone(),
+                             profile.clone(),
+                             sudo_pw,
++                            Some(identity.clone()),
++                            Some(confirm_phrase.clone()),
+                         )) {
+                             Ok(()) => self.page = Page::Install(0, format!("Starting install...")),
+                             Err(err) => {
+@@ -636,6 +751,18 @@ impl Application for Window {
+                         },
+                     };
+                 }
++                Page::Review {
++                    target,
++                    bootloader,
++                    selected,
++                    ..
++                } => {
++                    self.page = Page::Profile {
++                        target: target.clone(),
++                        bootloader: bootloader.clone(),
++                        selected: selected.clone(),
++                    };
++                }
+                 _ => unreachable!(),
+             },
+ 
+@@ -648,7 +775,14 @@ impl Application for Window {
+                     let pw = password.clone();
+                     match helper_list(&pw) {
+                         Ok(disks) => {
+-                            self.disk_paths = disks;
++                            self.disk_identities.clear();
++                            self.disk_paths = disks
++                                .into_iter()
++                                .map(|(p, part, size, id)| {
++                                    self.disk_identities.insert(p.clone(), id);
++                                    (p, part, size)
++                                })
++                                .collect();
+                             self.sudo_password = Some(WipedString(pw));
+                             self.sudo_error = None;
+                             self.page = Page::Begin(None);
+@@ -738,6 +872,7 @@ impl Application for Window {
+                     )
+                     .into(),
+                 );
++                #[cfg(not(target_os = "redox"))]
+                 widgets.push(
+                     radio(
+                         "Specific Partition",
+@@ -1051,6 +1186,39 @@ impl Application for Window {
+                         .into(),
+                 );
+             }
++            Page::Review {
++                target,
++                identity,
++                size_bytes,
++                confirm_phrase,
++                ..
++            } => {
++                let target_path = target.install_path();
++                let required_phrase = format!("ERASE {target_path}");
++                widgets.push(text("Review and Confirm Erase").size(24).into());
++                widgets.push(text(format!("Disk path: {target_path}")).into());
++                widgets.push(
++                    text(format!(
++                        "Disk size: {} ({size_bytes} bytes)",
++                        redox_installer::format_bytes(*size_bytes)
++                    ))
++                    .into(),
++                );
++                widgets.push(text(format!("Disk identity: {identity}")).into());
++                widgets.push(text(format!("Type exactly: {required_phrase}")).into());
++                widgets.push(
++                    text_input("", confirm_phrase)
++                        .on_input(Message::ReviewPhraseInput)
++                        .on_submit(Message::ReviewConfirm)
++                        .into(),
++                );
++                widgets.push(space::vertical().into());
++                widgets.push(
++                    button::destructive("Confirm and Install")
++                        .on_press(Message::ReviewConfirm)
++                        .into(),
++                );
++            }
+             Page::Sudo(password) => {
+                 #[cfg(target_os = "redox")]
+                 if let Some(ref err) = self.sudo_error {
+diff --git a/gui/src/sys/redox.rs b/gui/src/sys/redox.rs
+index 240d992..72e30d3 100644
+--- a/gui/src/sys/redox.rs
++++ b/gui/src/sys/redox.rs
+@@ -84,7 +84,7 @@ fn read_stderr_summary(child: &mut std::process::Child) -> String {
+     text.trim().to_string()
+ }
+ 
+-pub fn helper_list(sudo_password: &str) -> Result<Vec<(String, bool, u64)>, String> {
++pub fn helper_list(sudo_password: &str) -> Result<Vec<(String, bool, u64, String)>, String> {
+     let mut child = spawn_helper(sudo_password, "LIST")?;
+     let stdout = child
+         .stdout
+@@ -99,19 +99,14 @@ pub fn helper_list(sudo_password: &str) -> Result<Vec<(String, bool, u64)>, Stri
+         };
+         let fields: Vec<&str> = line.split('\t').collect();
+         match fields.as_slice() {
+-            ["DISK", path, is_part, size] => {
++            ["DISK", path, size, identity] => {
+                 if disks.len() >= MAX_DISKS {
+                     return Err("helper returned too many disks".to_string());
+                 }
+-                let part = match *is_part {
+-                    "0" => false,
+-                    "1" => true,
+-                    _ => return Err("invalid disk partition flag from helper".to_string()),
+-                };
+                 let bytes = size
+                     .parse::<u64>()
+                     .map_err(|_| "invalid disk size from helper".to_string())?;
+-                disks.push(((*path).to_string(), part, bytes));
++                disks.push(((*path).to_string(), false, bytes, (*identity).to_string()));
+             }
+             ["OK"] => {
+                 ok = true;
+@@ -143,7 +138,8 @@ pub fn helper_list(sudo_password: &str) -> Result<Vec<(String, bool, u64)>, Stri
+ pub fn helper_install<F: FnMut(Message)>(
+     sudo_password: &str,
+     target_path: &str,
+-    skip_partition: bool,
++    identity: &str,
++    confirm_phrase: &str,
+     live_disk: bool,
+     encryption: &Encryption,
+     f: &mut F,
+@@ -155,6 +151,8 @@ pub fn helper_install<F: FnMut(Message)>(
+         } => ("1", account.as_str(), password.as_str()),
+     };
+     if target_path.contains(['\t', '\n', '\r'])
++        || identity.contains(['\t', '\n', '\r'])
++        || confirm_phrase.contains(['\t', '\n', '\r'])
+         || account.contains(['\t', '\n', '\r'])
+         || passphrase.contains(['\t', '\n', '\r'])
+     {
+@@ -164,8 +162,7 @@ pub fn helper_install<F: FnMut(Message)>(
+         return;
+     }
+     let mut request = format!(
+-        "INSTALL\t{target_path}\t{}\t{}\t{encrypt_flag}\t{account}\t{passphrase}",
+-        if skip_partition { 1 } else { 0 },
++        "INSTALL\t{target_path}\t{identity}\t{confirm_phrase}\t{}\t{encrypt_flag}\t{account}\t{passphrase}",
+         if live_disk { 1 } else { 0 }
+     );
+     let child_res = spawn_helper(sudo_password, &request);
+diff --git a/gui/src/worker.rs b/gui/src/worker.rs
+index f9556c0..062d519 100644
+--- a/gui/src/worker.rs
++++ b/gui/src/worker.rs
+@@ -237,6 +237,8 @@ pub(crate) fn install<F: FnMut(Message)>(
+     boot: BootTargetConfig,
+     profile: InstallConfig,
+     sudo_password: Option<String>,
++    disk_identity: Option<String>,
++    confirm_phrase: Option<String>,
+     mut f: F,
+ ) {
+     #[cfg(target_os = "redox")]
+@@ -246,10 +248,13 @@ pub(crate) fn install<F: FnMut(Message)>(
+             f(Message::Error("Superuser authentication is required".to_string()));
+             return;
+         };
++        let identity = disk_identity.as_deref().unwrap_or("");
++        let phrase = confirm_phrase.as_deref().unwrap_or("");
+         crate::sys::helper_install(
+             &password,
+             target.install_path(),
+-            target.is_skip_partition(),
++            identity,
++            phrase,
+             profile.live_disk,
+             &profile.encryption,
+             &mut f,
+@@ -260,7 +265,9 @@ pub(crate) fn install<F: FnMut(Message)>(
+         return;
+     }
+     #[cfg(not(target_os = "redox"))]
+-    let _ = sudo_password;
++    {
++        let _ = (sudo_password, disk_identity, confirm_phrase);
++    }
+     let start = std::time::Instant::now();
+     #[cfg(target_os = "linux")]
+     let mut should_install_systemd_boot = false;
+diff --git a/src/disk_wrapper.rs b/src/disk_wrapper.rs
+index 5e214f4..1430d0a 100644
+--- a/src/disk_wrapper.rs
++++ b/src/disk_wrapper.rs
+@@ -21,19 +21,20 @@ enum Buffer<'a> {
+ 
+ impl DiskWrapper {
+     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+-        #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
+-        let mut disk = OpenOptions::new().read(true).write(true).open(path)?;
++        let disk = OpenOptions::new().read(true).write(true).open(path)?;
++        Self::from_file(disk)
++    }
++
++    pub fn from_file(mut disk: File) -> Result<Self> {
+         let metadata = disk.metadata()?;
+         #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
+         let mut size = metadata.len();
+ 
+-        // size doesn't work here, must seek to figure out
+         #[cfg(target_os = "linux")]
+         if size == 0 {
+             size = disk.seek(SeekFrom::End(0))?;
+             disk.seek(SeekFrom::Start(0))?;
+         }
+-        // TODO: get real block size: disk_metadata.blksize() works on disks but not image files
+         let block_size = 512;
+         let block = vec![0u8; block_size].into_boxed_slice();
+         Ok(Self {
+@@ -44,6 +45,10 @@ impl DiskWrapper {
+         })
+     }
+ 
++    pub fn sync_flush(&mut self) -> Result<()> {
++        self.disk.flush()
++    }
++
+     pub fn block_size(&self) -> usize {
+         self.block.len()
+     }
+diff --git a/src/installer.rs b/src/installer.rs
+index e3ddf13..9d521df 100644
+--- a/src/installer.rs
++++ b/src/installer.rs
+@@ -1029,6 +1029,164 @@ where
+     with_redoxfs(disk_redoxfs, password_opt, callback)
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum InstallPhase {
++    BeforePartition,
++    AfterPartition,
++    BeforeFormat,
++    AfterFormat,
++    BeforeFirstCopy,
++}
++
++pub fn with_whole_disk_checked<C, F, T>(
++    disk: fs::File,
++    disk_option: &DiskOption,
++    mut on_phase: C,
++    callback: F,
++) -> Result<T>
++where
++    C: FnMut(InstallPhase) -> Result<()>,
++    F: FnOnce(FileSystem<DiskIo<fscommon::StreamSlice<DiskWrapper>>>) -> Result<T>,
++{
++    if disk_option.skip_partitions || disk_option.efi_partition_path.is_some() {
++        bail!("partition targets are disabled");
++    }
++    let (password_opt, unlock_accounts) = match disk_option.encryption {
++        DiskEncryption::Off => (None, None),
++        DiskEncryption::Password {
++            secret,
++            unlock_account,
++        } => {
++            assert!(!secret.is_empty());
++            require_seeded_random()?;
++            (Some(secret.as_bytes()), unlock_account.as_deref())
++        }
++    };
++    let bootloader_efi_name = bootloader_efi_name()?;
++    let mut disk_file = DiskWrapper::from_file(disk)?;
++    let disk_size = disk_file.size();
++    let block_size = disk_file.block_size() as u64;
++
++    let gpt_block_size = match block_size {
++        512 => gpt::disk::LogicalBlockSize::Lb512,
++        _ => bail!("block size {block_size} not supported"),
++    };
++
++    let gpt_reserved = 34 * 512;
++    let mibi = 1024 * 1024;
++    if disk_size <= (3 * mibi) + gpt_reserved {
++        bail!("disk size {disk_size} is too small");
++    }
++
++    let bios_start = gpt_reserved / block_size;
++    let bios_end = (mibi / block_size) - 1;
++    let efi_start = bios_end + 1;
++    let efi_size = disk_option.efi_partition_size.unwrap_or(1) as u64;
++    let efi_end = efi_start + (efi_size * mibi / block_size) - 1;
++    let redoxfs_start = efi_end + 1;
++    let redoxfs_end = ((((disk_size - gpt_reserved) / mibi) * mibi) / block_size) - 1;
++
++    on_phase(InstallPhase::BeforePartition)?;
++
++    {
++        disk_file.seek(SeekFrom::Start(0))?;
++        disk_file.write_all(&disk_option.bootloader_bios)?;
++
++        let mbr_blocks = ((disk_size + block_size - 1) / block_size) - 1;
++        gpt::mbr::ProtectiveMBR::with_lb_size(mbr_blocks as u32)
++            .update_conservative(&mut disk_file)?;
++
++        let mut gpt_disk = gpt::GptConfig::new()
++            .initialized(false)
++            .writable(true)
++            .logical_block_size(gpt_block_size)
++            .create_from_device(Box::new(&mut disk_file), None)?;
++
++        let mut partitions = BTreeMap::new();
++        partitions.insert(
++            1,
++            gpt::partition::Partition {
++                part_type_guid: gpt::partition_types::BIOS,
++                part_guid: uuid::Uuid::new_v4(),
++                first_lba: bios_start,
++                last_lba: bios_end,
++                flags: 0,
++                name: "BIOS".to_string(),
++            },
++        );
++        partitions.insert(
++            2,
++            gpt::partition::Partition {
++                part_type_guid: gpt::partition_types::EFI,
++                part_guid: uuid::Uuid::new_v4(),
++                first_lba: efi_start,
++                last_lba: efi_end,
++                flags: 0,
++                name: "EFI".to_string(),
++            },
++        );
++        partitions.insert(
++            3,
++            gpt::partition::Partition {
++                part_type_guid: gpt::partition_types::LINUX_FS,
++                part_guid: uuid::Uuid::new_v4(),
++                first_lba: redoxfs_start,
++                last_lba: redoxfs_end,
++                flags: 0,
++                name: "REDOX".to_string(),
++            },
++        );
++
++        gpt_disk.update_partitions(partitions)?;
++        gpt_disk.write()?;
++    }
++
++    {
++        let disk_efi_start = efi_start * block_size;
++        let disk_efi_end = (efi_end + 1) * block_size;
++        let mut disk_efi =
++            fscommon::StreamSlice::new(&mut disk_file, disk_efi_start, disk_efi_end)?;
++
++        format_and_install_efi(
++            &mut disk_efi,
++            bootloader_efi_name,
++            disk_option.bootloader_efi,
++            unlock_accounts,
++        )?;
++    }
++
++    disk_file.sync_flush()?;
++    on_phase(InstallPhase::AfterPartition)?;
++    on_phase(InstallPhase::BeforeFormat)?;
++
++    let mut disk_redoxfs = DiskIo(fscommon::StreamSlice::new(
++        disk_file,
++        redoxfs_start * block_size,
++        (redoxfs_end + 1) * block_size,
++    )?);
++    if password_opt.is_some() {
++        require_seeded_random()?;
++    }
++    let zero = [0; BLOCK_SIZE as usize];
++    for block in 0..HEADER_RING {
++        let count = unsafe { disk_redoxfs.write_at(block, &zero) }.map_err(syscall_error)?;
++        if count != zero.len() {
++            bail!("short write while clearing the header ring");
++        }
++    }
++    let ctime = SystemTime::now().duration_since(UNIX_EPOCH)?;
++    let fs = FileSystem::create(
++        disk_redoxfs,
++        password_opt,
++        ctime.as_secs(),
++        ctime.subsec_nanos(),
++    )
++    .map_err(syscall_error)?;
++    on_phase(InstallPhase::AfterFormat)?;
++    on_phase(InstallPhase::BeforeFirstCopy)?;
++    callback(fs)
++}
++
+ pub fn bootloader_efi_name() -> Result<&'static str> {
+     let target = get_target();
+     let name = match target.as_str() {
