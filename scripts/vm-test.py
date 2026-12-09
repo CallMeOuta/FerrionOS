@@ -933,16 +933,24 @@ def test_boot(vm, args):
 
 
 def test_gpu_heads(vm, args):
-    """Orbital paints both outputs of one two-head virtio display device."""
+    """Paints both outputs of one two-head virtio display device under ferrion-wm or Orbital."""
+    login_kind = None
     while vm.elapsed() < args.timeout:
-        if vm.screenshot().kind() == "login":
+        frame = vm.screenshot()
+        if is_login_frame(frame, vm.text(0)):
+            login_kind = frame.kind()
             break
         time.sleep(0.2)
     else:
         for head in range(2):
             vm.screenshot(head=head).save_png(vm.out / f"head-{head}.png")
-        return False, f"no graphical login within {args.timeout}s"
-    vm.command("sendkey ret")
+        return False, f"no login within {args.timeout}s"
+    if login_kind == "login":
+        vm.command("sendkey ret")
+        wm_name = "Orbital"
+    else:
+        sendkeys(vm.command, "user\n")
+        wm_name = "ferrion-wm"
     time.sleep(2)
     deadline = time.monotonic() + args.timeout
     while True:
@@ -954,11 +962,11 @@ def test_gpu_heads(vm, args):
         time.sleep(0.5)
     for head, frame in enumerate(frames):
         frame.save_png(vm.out / f"head-{head}.png")
-    states = ["Orbital background" if kind == "black" and painted[head] else kind
+    states = [f"{wm_name} background" if kind == "black" and painted[head] else kind
               for head, kind in enumerate(kinds)]
     outputs = ", ".join(f"head {head}: {frame.width}x{frame.height} {states[head]}"
                         for head, frame in enumerate(frames))
-    return all(painted), outputs + ("; both painted by Orbital" if all(painted) else "; an output is unpainted")
+    return all(painted), outputs + (f"; both painted by {wm_name}" if all(painted) else "; an output is unpainted")
 
 
 # Each line is typed into the user's shell; the pattern must match the output,
