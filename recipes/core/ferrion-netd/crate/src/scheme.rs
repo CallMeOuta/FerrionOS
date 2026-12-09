@@ -297,10 +297,7 @@ where
         Ok(buf.len())
     }
 
-    fn fstat(&mut self, id: usize, stat: &mut Stat, ctx: &CallerCtx) -> Result<()> {
-        if ctx.uid != 0 {
-            return Err(Error::new(EACCES));
-        }
+    fn fstat(&mut self, id: usize, stat: &mut Stat, _ctx: &CallerCtx) -> Result<()> {
         match self.handles.get(&id) {
             Some(CtlHandle::Ctl { .. }) => {
                 stat.st_mode = MODE_FILE | 0o200;
