@@ -8,7 +8,6 @@
 {"rule": "firefox-policy", "subject": "recipes/wip/web/firefox", "detail": "missing TLS_AES_128_GCM_SHA256 disable in policies.json or ferrion.js", "count": 1}
 {"rule": "openssh-policy", "subject": "recipes/net/openssh/recipe.toml", "detail": "missing shipped ssh_config policy", "count": 1}
 {"rule": "openssh-policy", "subject": "recipes/net/openssh/recipe.toml", "detail": "missing shipped sshd_config policy", "count": 1}
-{"rule": "openssl-policy", "subject": "recipes/libs/openssl3/recipe.toml", "detail": "missing shipped OpenSSL system TLS 1.3 policy", "count": 1}
 {"rule": "rust-crypto-token", "subject": "components/redoxfs/src/filesystem.rs", "detail": "token Aes128", "count": 2}
 {"rule": "rust-crypto-token", "subject": "components/redoxfs/src/filesystem.rs", "detail": "token Xts128", "count": 2}
 {"rule": "rust-crypto-token", "subject": "components/redoxfs/src/header.rs", "detail": "token Aes128", "count": 5}

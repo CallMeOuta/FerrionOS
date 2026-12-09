@@ -44,4 +44,11 @@ fi
 if [ "${COOKBOOK_DYNAMIC}" = "1" ]; then
     rm "${COOKBOOK_STAGE}/usr/lib"/*.a
 fi
+
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/openssl" "${COOKBOOK_STAGE}/usr/libexec" "${COOKBOOK_STAGE}/usr/lib/init.d" "${COOKBOOK_STAGE}/etc/ssl"
+install -m 0644 "${COOKBOOK_RECIPE}/ferrion-aes.cnf" "${COOKBOOK_STAGE}/usr/share/openssl/ferrion-aes.cnf"
+install -m 0644 "${COOKBOOK_RECIPE}/ferrion-chacha.cnf" "${COOKBOOK_STAGE}/usr/share/openssl/ferrion-chacha.cnf"
+install -m 0644 "${COOKBOOK_RECIPE}/ferrion-aes.cnf" "${COOKBOOK_STAGE}/etc/ssl/openssl.cnf"
+"${GNU_TARGET}-gcc" -O2 -Wall -Wextra -Werror "${COOKBOOK_RECIPE}/openssl-select-profile.c" -o "${COOKBOOK_STAGE}/usr/libexec/openssl-select-profile"
+install -m 0644 "${COOKBOOK_RECIPE}/05_openssl_policy.service" "${COOKBOOK_STAGE}/usr/lib/init.d/05_openssl_policy.service"
 """

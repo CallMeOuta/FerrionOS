@@ -1,0 +1,9 @@
+include = ["minimal.toml"]
+
+[general]
+filesystem_size = 256
+
+[packages]
+curl = "source"
+openssl3 = "source"
+wget = "source"

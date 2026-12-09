@@ -97,6 +97,7 @@ CONFIG_TOKEN_PATTERNS = (
     ("-tls1_2", re.compile(r"-tls1_2\b")),
     ("TLS_AES_128_GCM_SHA256", re.compile(r"TLS_AES_128_GCM_SHA256")),
     ("TLS_AES_128_CCM", re.compile(r"TLS_AES_128_CCM")),
+    ("AllowNoDHEKEX", re.compile(r"\bAllowNoDHEKEX\b", re.IGNORECASE)),
     ("aes128-", re.compile(r"aes128-", re.IGNORECASE)),
     ("aes192-", re.compile(r"aes192-", re.IGNORECASE)),
     ("3des", re.compile(r"\b3des\b|3des-", re.IGNORECASE)),

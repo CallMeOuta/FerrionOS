@@ -7083,6 +7083,311 @@ def test_tcg_seed(vm, args):
     return True, summary
 
 
+TLS_POLICY_SERVER_READY_ITERS = 50
+TLS_POLICY_NO_AES_FLAGS = "-global host-x86_64-cpu.aes=off"
+
+
+def test_tls_policy(vm, args):
+    """Checks OpenSSL, curl and wget TLS 1.3 policy across four local openssl s_server endpoints (TLS 1.2, TLS 1.3 AES-128-only, hybrid X25519MLKEM768 with client cipher preference, and secp384r1 fallback) on both AES-NI and AES-off boots (x86_64 KVM)."""
+    log_lines = []
+    report = {"aes_on": {}, "aes_off": {}}
+
+    def login_root(target_vm, label):
+        if not target_vm.wait_serial(r"login: ", args.timeout):
+            return f"{label}: no serial login"
+        target_vm.type("root\n")
+        if not target_vm.wait_serial(r"(?i)password: ", 20):
+            return f"{label}: no password prompt"
+        target_vm.type("password\n")
+        if not target_vm.wait_serial(r"root:.*# ", 20):
+            return f"{label}: root shell did not start"
+        return None
+
+    def run_ion_script(target_vm, label, lines, timeout=180):
+        script_lines = list(lines) + ["echo TP-DONE-42"]
+        since = target_vm.mark()
+        target_vm.type(f"head -n {len(script_lines)} > /tmp/tp.ion\n")
+        if not target_vm.wait_serial(rf"head -n {len(script_lines)} > /tmp/tp\.ion", 15, since):
+            return None, f"{label}: head upload prompt did not echo"
+        time.sleep(0.2)
+        since_up = target_vm.mark()
+        for line in script_lines:
+            target_vm.type(line + "\n")
+            time.sleep(0.02)
+        if not target_vm.wait_serial(r"root:.*# ", 45, since_up):
+            return None, f"{label}: script upload did not return to prompt"
+        since_run = target_vm.mark()
+        target_vm.type("ion /tmp/tp.ion\n")
+        found = target_vm.wait_serial(r"(?s)ion /tmp/tp\.ion\r?\n(.*?)\r?\nTP-DONE-42", timeout, since_run)
+        if not found:
+            return None, f"{label}: ion script did not reach TP-DONE-42 within {timeout}s"
+        out = found.group(1).replace("\r", "")
+        log_lines.append(f"=== {label} ===\n{out}")
+        return out, None
+
+    def parse_sections(out):
+        sections = {}
+        pattern = re.compile(r"(?ms)^TPB (\S+)\n(.*?)TPE \1 (\d+)$")
+        for match in pattern.finditer(out):
+            sections[match.group(1)] = (int(match.group(3)), match.group(2))
+        return sections
+
+    def add_step(lines, tag, cmd):
+        lines.append(f"echo TPB {tag}")
+        lines.append(cmd)
+        lines.append(f"echo TPE {tag} $?")
+
+    def parse_cpu_features(text):
+        match = re.search(r"(?m)^Features:\s*(.*)$", text)
+        return set(match.group(1).split()) if match else set()
+
+    def common_ciphers_block(text):
+        match = re.search(r"Ciphers common between both SSL end points:\s*\n(.*?)(?:\n\n|\nSupported groups:|\nShared groups:)", text, re.S)
+        return match.group(1) if match else ""
+
+    def pick_free_port():
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    def wait_port_ready(port, proc, label):
+        for _ in range(TLS_POLICY_SERVER_READY_ITERS):
+            if proc.poll() is not None:
+                stderr = proc.stderr.read() if proc.stderr else ""
+                raise RuntimeError(f"openssl s_server {label} exited early ({proc.returncode}): {stderr.strip()}")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError(f"openssl s_server {label} did not listen on 127.0.0.1:{port}")
+
+    with tempfile.TemporaryDirectory(prefix="ferrion-tls-policy-") as td:
+        tmp_dir = Path(td).resolve()
+        if str(tmp_dir).startswith(str(ROOT.resolve()) + os.sep) or tmp_dir == ROOT.resolve():
+            raise RuntimeError(f"temporary TLS key directory {tmp_dir} must stay outside {ROOT}")
+
+        ca_key = tmp_dir / "ca.key"
+        ca_pem = tmp_dir / "ca.pem"
+        srv_key = tmp_dir / "srv.key"
+        srv_csr = tmp_dir / "srv.csr"
+        srv_ext = tmp_dir / "srv.ext"
+        srv_pem = tmp_dir / "srv.pem"
+
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+             "-nodes", "-days", "1", "-subj", "/CN=FerrionOS-TLS-Test-CA",
+             "-addext", "basicConstraints=critical,CA:TRUE",
+             "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+             "-keyout", str(ca_key), "-out", str(ca_pem)],
+            check=True, capture_output=True, text=True,
+        )
+        subprocess.run(
+            ["openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+             "-nodes", "-subj", "/CN=10.0.2.2",
+             "-keyout", str(srv_key), "-out", str(srv_csr)],
+            check=True, capture_output=True, text=True,
+        )
+        srv_ext.write_text(
+            "basicConstraints=CA:FALSE\n"
+            "keyUsage=digitalSignature\n"
+            "extendedKeyUsage=serverAuth\n"
+            "subjectAltName=IP:10.0.2.2,IP:127.0.0.1\n"
+        )
+        subprocess.run(
+            ["openssl", "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_pem), "-CAkey", str(ca_key),
+             "-CAcreateserial", "-days", "1", "-extfile", str(srv_ext), "-out", str(srv_pem)],
+            check=True, capture_output=True, text=True,
+        )
+        ca_lines = [line.strip() for line in ca_pem.read_text().splitlines() if line.strip()]
+        ca_printf_cmd = "printf '%s\\n' " + " ".join(f"'{line}'" for line in ca_lines) + " > /tmp/ca.pem"
+
+        endpoint_specs = [
+            ("tls12", ["-no_tls1_3"]),
+            ("aes128", ["-tls1_3", "-ciphersuites", "TLS_AES_128_GCM_SHA256"]),
+            ("hybrid", ["-tls1_3", "-groups", "X25519MLKEM768:X25519:secp256r1:secp384r1",
+                        "-ciphersuites", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256"]),
+            ("p384", ["-tls1_3", "-groups", "secp384r1",
+                      "-ciphersuites", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256"]),
+        ]
+        ports = {}
+        servers = []
+        try:
+            for name, extra in endpoint_specs:
+                port = pick_free_port()
+                ports[name] = port
+                proc = subprocess.Popen(
+                    ["openssl", "s_server", "-accept", f"127.0.0.1:{port}",
+                     "-cert", str(srv_pem), "-key", str(srv_key), "-www", *extra],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                )
+                servers.append(proc)
+                wait_port_ready(port, proc, name)
+
+            def build_probe_lines(full_matrix):
+                lines = [ca_printf_cmd]
+                add_step(lines, "cpu", "cat /scheme/sys/cpu")
+                add_step(lines, "conf", "cat /etc/ssl/openssl.cnf")
+                add_step(lines, "sclient-tls12",
+                         f"printf 'GET / HTTP/1.0\\r\\n\\r\\n' | openssl s_client -connect 10.0.2.2:{ports['tls12']} -CAfile /tmp/ca.pem -verify_return_error -brief")
+                add_step(lines, "sclient-aes128",
+                         f"printf 'GET / HTTP/1.0\\r\\n\\r\\n' | openssl s_client -connect 10.0.2.2:{ports['aes128']} -CAfile /tmp/ca.pem -verify_return_error -brief")
+                add_step(lines, "sclient-hybrid",
+                         f"printf 'GET / HTTP/1.0\\r\\n\\r\\n' | openssl s_client -connect 10.0.2.2:{ports['hybrid']} -CAfile /tmp/ca.pem -verify_return_error -brief")
+                add_step(lines, "curl-tls12",
+                         f"curl -fsS --connect-timeout 10 --cacert /tmp/ca.pem https://10.0.2.2:{ports['tls12']}/")
+                add_step(lines, "curl-aes128",
+                         f"curl -fsS --connect-timeout 10 --cacert /tmp/ca.pem https://10.0.2.2:{ports['aes128']}/")
+                add_step(lines, "curl-hybrid",
+                         f"curl -fsS --connect-timeout 10 --cacert /tmp/ca.pem https://10.0.2.2:{ports['hybrid']}/")
+                add_step(lines, "wget-tls12",
+                         f"wget --ca-certificate=/tmp/ca.pem --timeout=10 --tries=1 -qO- https://10.0.2.2:{ports['tls12']}/")
+                add_step(lines, "wget-aes128",
+                         f"wget --ca-certificate=/tmp/ca.pem --timeout=10 --tries=1 -qO- https://10.0.2.2:{ports['aes128']}/")
+                add_step(lines, "wget-hybrid",
+                         f"wget --ca-certificate=/tmp/ca.pem --timeout=10 --tries=1 -qO- https://10.0.2.2:{ports['hybrid']}/")
+                if full_matrix:
+                    add_step(lines, "sclient-p384",
+                             f"printf 'GET / HTTP/1.0\\r\\n\\r\\n' | openssl s_client -connect 10.0.2.2:{ports['p384']} -CAfile /tmp/ca.pem -verify_return_error -brief")
+                    add_step(lines, "curl-tls12-flag",
+                             f"curl -fsS --tlsv1.2 --connect-timeout 10 --cacert /tmp/ca.pem https://10.0.2.2:{ports['tls12']}/")
+                    add_step(lines, "curl-p384",
+                             f"curl -fsS --connect-timeout 10 --cacert /tmp/ca.pem https://10.0.2.2:{ports['p384']}/")
+                    add_step(lines, "wget-tls12-flag",
+                             f"wget --secure-protocol=TLSv1_2 --ca-certificate=/tmp/ca.pem --timeout=10 --tries=1 -qO- https://10.0.2.2:{ports['tls12']}/")
+                    add_step(lines, "wget-p384",
+                             f"wget --ca-certificate=/tmp/ca.pem --timeout=10 --tries=1 -qO- https://10.0.2.2:{ports['p384']}/")
+                return lines
+
+            problems = []
+            client_stats = {"s_client": [0, 0], "curl": [0, 0], "wget": [0, 0]}
+
+            def check_boot(sec, boot_label, expected_cipher, expect_aes_feature, full_matrix):
+                boot_rep = {}
+                cpu_rc, cpu_txt = sec.get("cpu", (None, ""))
+                features = parse_cpu_features(cpu_txt)
+                boot_rep["cpu_rc"] = cpu_rc
+                boot_rep["has_aes"] = "aes" in features
+                boot_rep["has_pclmulqdq"] = "pclmulqdq" in features
+                if cpu_rc != 0:
+                    problems.append(f"{boot_label}: cat /scheme/sys/cpu failed rc={cpu_rc}")
+                elif expect_aes_feature and not ("aes" in features and "pclmulqdq" in features):
+                    problems.append(f"{boot_label}: expected aes and pclmulqdq in /scheme/sys/cpu, got {sorted(features)}")
+                elif not expect_aes_feature and "aes" in features:
+                    problems.append(f"{boot_label}: expected aes absent in /scheme/sys/cpu, still present")
+
+                def record(client, key, ok, detail):
+                    client_stats[client][1] += 1
+                    boot_rep[key] = {"ok": ok, "detail": detail}
+                    if ok:
+                        client_stats[client][0] += 1
+                    else:
+                        problems.append(f"{boot_label} {key}: {detail}")
+
+                for client, key in [
+                    ("s_client", "sclient-tls12"),
+                    ("s_client", "sclient-aes128"),
+                    ("curl", "curl-tls12"),
+                    ("curl", "curl-aes128"),
+                    ("wget", "wget-tls12"),
+                    ("wget", "wget-aes128"),
+                ]:
+                    rc, _ = sec.get(key, (None, ""))
+                    record(client, key, rc is not None and rc != 0, f"rc={rc} (expected nonzero)")
+
+                if full_matrix:
+                    for client, key in [("curl", "curl-tls12-flag"), ("wget", "wget-tls12-flag")]:
+                        rc, _ = sec.get(key, (None, ""))
+                        record(client, key, rc is not None and rc != 0, f"rc={rc} (expected nonzero)")
+
+                rc, out = sec.get("sclient-hybrid", (None, ""))
+                ok = (
+                    rc == 0
+                    and "Protocol version: TLSv1.3" in out
+                    and f"Ciphersuite: {expected_cipher}" in out
+                    and "Negotiated TLS1.3 group: X25519MLKEM768" in out
+                )
+                record("s_client", "sclient-hybrid", ok,
+                       f"rc={rc}, expected TLSv1.3 + {expected_cipher} + X25519MLKEM768")
+
+                for client, key in [("curl", "curl-hybrid"), ("wget", "wget-hybrid")]:
+                    rc, out = sec.get(key, (None, ""))
+                    common = common_ciphers_block(out)
+                    ok = (
+                        rc == 0
+                        and "Protocol  : TLSv1.3" in out
+                        and f"Cipher    : {expected_cipher}" in out
+                        and "Shared groups: X25519MLKEM768" in out
+                        and "TLS_AES_128_GCM_SHA256" not in common
+                    )
+                    record(client, key, ok,
+                           f"rc={rc}, expected TLSv1.3 + {expected_cipher} + X25519MLKEM768 without AES-128")
+
+                if full_matrix:
+                    rc, out = sec.get("sclient-p384", (None, ""))
+                    ok = rc == 0 and "Protocol version: TLSv1.3" in out and "secp384r1" in out
+                    record("s_client", "sclient-p384", ok, f"rc={rc}, expected TLSv1.3 + secp384r1")
+
+                    for client, key in [("curl", "curl-p384"), ("wget", "wget-p384")]:
+                        rc, out = sec.get(key, (None, ""))
+                        ok = rc == 0 and "Protocol  : TLSv1.3" in out and "Shared groups: secp384r1" in out
+                        record(client, key, ok, f"rc={rc}, expected TLSv1.3 + secp384r1")
+
+                return boot_rep
+
+            err = login_root(vm, "aes-on")
+            if err:
+                return False, err
+            aes_on_out, err = run_ion_script(vm, "aes-on", build_probe_lines(True))
+            vm.kill()
+            if err:
+                (vm.out / "tls-policy.txt").write_text("\n\n".join(log_lines) + "\n")
+                return False, err
+            report["aes_on"] = check_boot(
+                parse_sections(aes_on_out), "aes-on", "TLS_AES_256_GCM_SHA384", True, True
+            )
+
+            no_aes_dir = vm.out / "aes-off"
+            no_aes_dir.mkdir(parents=True, exist_ok=True)
+            no_aes_vm = VM(args, no_aes_dir, qemu_flags=TLS_POLICY_NO_AES_FLAGS)
+            try:
+                err = login_root(no_aes_vm, "aes-off")
+                if err:
+                    (vm.out / "tls-policy.txt").write_text("\n\n".join(log_lines) + "\n")
+                    return False, err
+                aes_off_out, err = run_ion_script(no_aes_vm, "aes-off", build_probe_lines(False))
+                no_aes_vm.kill()
+                if err:
+                    (vm.out / "tls-policy.txt").write_text("\n\n".join(log_lines) + "\n")
+                    return False, err
+                report["aes_off"] = check_boot(
+                    parse_sections(aes_off_out), "aes-off", "TLS_CHACHA20_POLY1305_SHA256", False, False
+                )
+            finally:
+                no_aes_vm.close()
+        finally:
+            for proc in servers:
+                proc.terminate()
+            for proc in servers:
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+    (vm.out / "tls-policy.txt").write_text("\n\n".join(log_lines) + "\n")
+    (vm.out / "tls-policy.json").write_text(json.dumps(report, indent=2) + "\n")
+
+    summary = (
+        f"s_client {client_stats['s_client'][0]}/{client_stats['s_client'][1]}, "
+        f"curl {client_stats['curl'][0]}/{client_stats['curl'][1]}, "
+        f"wget {client_stats['wget'][0]}/{client_stats['wget'][1]}; "
+        f"see {vm.out / 'tls-policy.txt'}"
+    )
+    if problems:
+        return False, f"{summary} | FAILURES: {'; '.join(problems)}"
+    return True, summary
+
+
 def test_ferrion_cli(vm, args):
     """Root runs ferrion status and shell list; search refuses with no package source (exit 6); with a source on the host naming one package of this build's repo/, signed by the build's key, search, install and remove work and the installed program runs (x86_64 desktop)."""
     scratch = Path(tempfile.mkdtemp(prefix="ferrion-vm-test-repo-"))
@@ -14043,6 +14348,7 @@ TESTS = {"boot": test_boot, "shells": test_shells, "logout": test_logout, "ls-lo
          "tpm": test_tpm, "lockdown": test_lockdown, "login-namespace": test_login_namespace,
          "dev-parity": test_dev_parity, "firefox-headless": test_firefox_headless, "rand-seed": test_rand_seed,
          "seeded-keys": test_seeded_keys, "tcg-seed": test_tcg_seed,
+         "tls-policy": test_tls_policy,
          "firefox-cjk": test_firefox_cjk,
          "ferrion-run": test_ferrion_run,
          "app-undeclared": test_app_undeclared,

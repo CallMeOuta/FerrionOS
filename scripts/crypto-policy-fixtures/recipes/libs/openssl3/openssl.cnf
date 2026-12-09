@@ -10,3 +10,4 @@ system_default = system_default_sect
 MinProtocol = TLSv1.2
 Ciphersuites = TLS_AES_128_GCM_SHA256
 Groups = X25519
+Options = AllowNoDHEKEX

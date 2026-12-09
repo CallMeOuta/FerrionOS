@@ -1,0 +1,6 @@
+[unit]
+description = "Select OpenSSL TLS cipher preference from CPU features"
+
+[service]
+cmd = "/usr/libexec/openssl-select-profile"
+type = "oneshot"
