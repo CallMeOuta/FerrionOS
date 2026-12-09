@@ -2,7 +2,7 @@ use crate::{
     context::{
         self,
         context::{AccessStop, FdTbl, HardBlockedReason, LockedFdTbl, SignalState},
-        file::{FileDescription, InternalFlags, KernelSchemeRef},
+        file::{FdTblLease, FileDescription, InternalFlags, KernelSchemeRef},
         memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, UnmapVec},
         unblock_context, wakeup_context, Context, ContextLock, Status,
     },
@@ -347,14 +347,10 @@ impl Drop for ProcHandleSlot {
 
 mod handle_store {
     use super::{
-        try_clone_boxed_slice, ContextHandle, FdTbl, Handle, LockedFdTbl, ProcHandleSlot,
-        TransientHandle, MAX_PROC_HANDLES_TOTAL,
+        try_clone_boxed_slice, ContextHandle, FdTbl, FdTblLease, Handle, LockedFdTbl,
+        ProcHandleSlot, TransientHandle, MAX_PROC_HANDLES_TOTAL,
     };
-    use crate::{
-        context::ContextLock,
-        sync::{CleanLockToken, RwLock},
-        syscall::error::*,
-    };
+    use crate::{context::ContextLock, sync::CleanLockToken, syscall::error::*};
     use alloc::{
         boxed::Box,
         sync::{Arc, Weak},
@@ -375,12 +371,16 @@ mod handle_store {
             let cloned_ft = FdTbl::try_clone_with_reservations(src, token)?;
             Arc::get_mut(&mut ft_slot)
                 .expect("fresh Arc::try_new_uninit is unique")
-                .write(RwLock::new(cloned_ft));
+                .write(LockedFdTbl::new(cloned_ft));
             Ok((Self(unsafe { ft_slot.assume_init() }), cloned_data))
         }
 
-        fn from_shared(table: Arc<LockedFdTbl>) -> Self {
-            Self(table)
+        fn try_from_shared(table: Arc<LockedFdTbl>) -> core::result::Result<Self, FdTblLease> {
+            if table.try_add_owner() {
+                Ok(Self(table))
+            } else {
+                Err(FdTblLease::from_arc(table))
+            }
         }
 
         fn downgrade(&self) -> Weak<LockedFdTbl> {
@@ -395,8 +395,8 @@ mod handle_store {
             f(&self.0.read(token.token()))
         }
 
-        pub(super) fn into_inner(self) -> Option<FdTbl> {
-            Arc::into_inner(self.0).map(RwLock::into_inner)
+        pub(super) fn release_owner(self, token: &mut CleanLockToken) -> Option<FdTbl> {
+            self.0.release_owner(token)
         }
 
         pub(super) fn swap_into_context(
@@ -414,7 +414,7 @@ mod handle_store {
                     (core::mem::replace(&mut guard.files, self.0), same_proc)
                 }
             };
-            Arc::into_inner(table_to_close).map(|ft| (ft.into_inner(), detach))
+            table_to_close.release_owner(token).map(|ft| (ft, detach))
         }
     }
 
@@ -573,14 +573,23 @@ mod handle_store {
             id: usize,
             number: usize,
             context: Arc<ContextLock>,
-        ) -> Result<()> {
+        ) -> core::result::Result<(), (Error, Option<FdTblLease>)> {
             if !matches!(
-                self.map.get(&id).ok_or(Error::new(EBADF))?.handle.kind,
+                self.map
+                    .get(&id)
+                    .ok_or((Error::new(EBADF), None))?
+                    .handle
+                    .kind,
                 ContextHandle::CurrentFiletable
             ) {
-                return Err(Error::new(EBADF));
+                return Err((Error::new(EBADF), None));
             }
-            let is_new_ft = match &self.map.get(&number).ok_or(Error::new(EBADF))?.handle {
+            let is_new_ft = match &self
+                .map
+                .get(&number)
+                .ok_or((Error::new(EBADF), None))?
+                .handle
+            {
                 Handle {
                     kind: ContextHandle::Filetable { .. },
                     ..
@@ -589,7 +598,7 @@ mod handle_store {
                     kind: ContextHandle::NewFiletable { .. },
                     ..
                 } => true,
-                _ => return Err(Error::new(EBADF)),
+                _ => return Err((Error::new(EBADF), None)),
             };
             let owned_before = self.owned_filetables;
             let new_ft = if is_new_ft {
@@ -633,7 +642,9 @@ mod handle_store {
                 else {
                     unreachable!()
                 };
-                OwnedFdTbl::from_shared(filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?)
+                let upgraded = filetable.upgrade().ok_or((Error::new(EOWNERDEAD), None))?;
+                OwnedFdTbl::try_from_shared(upgraded)
+                    .map_err(|lease| (Error::new(EOWNERDEAD), Some(lease)))?
             };
             let prev = self.replace(
                 id,
@@ -762,7 +773,7 @@ fn cleanup_uninserted_handle(handle: Handle, token: &mut CleanLockToken) {
             }
         }
         ContextHandle::NewFiletable { filetable, .. } => {
-            if let Some(table) = filetable.into_inner() {
+            if let Some(table) = filetable.release_owner(token) {
                 let _ = crate::context::file::close_item(
                     crate::context::file::CloseItem::Filetable {
                         table,
@@ -980,8 +991,9 @@ impl ProcScheme {
                     },
                 ..
             } => {
-                let filetable = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
-                *data = build_filetable_data(&filetable, binary_format, token)?;
+                *data = FdTblLease::with_weak(filetable, token, |filetable, token| {
+                    build_filetable_data(filetable, binary_format, token)
+                })?;
             }
             Handle {
                 kind:
@@ -1127,7 +1139,7 @@ impl ProcScheme {
                 kind: ContextHandle::NewFiletable { filetable, .. },
                 ..
             } => {
-                if let Some(ft) = filetable.into_inner() {
+                if let Some(ft) = filetable.release_owner(token) {
                     return Ok(Some((ft, false)));
                 }
             }
@@ -1457,10 +1469,10 @@ impl KernelScheme for ProcScheme {
                     // descriptors between file tables.
                     let new_handle = match buf {
                         b"copy" => {
-                            let filetable = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
-
                             let (new_filetable, cloned_data) =
-                                OwnedFdTbl::try_clone_from(&filetable, data, token)?;
+                                FdTblLease::with_weak(filetable, token, |filetable, token| {
+                                    OwnedFdTbl::try_clone_from(filetable, data, token)
+                                })?;
 
                             Handle {
                                 kind: ContextHandle::NewFiletable {
@@ -1472,12 +1484,13 @@ impl KernelScheme for ProcScheme {
                             }
                         }
                         b"refresh" => {
-                            let filetable = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
-
-                            let new_data = build_filetable_data(&filetable, binary_format, token)?;
+                            let new_data =
+                                FdTblLease::with_weak(filetable, token, |filetable, token| {
+                                    build_filetable_data(filetable, binary_format, token)
+                                })?;
                             Handle {
                                 kind: ContextHandle::Filetable {
-                                    filetable: Arc::downgrade(&filetable),
+                                    filetable: Weak::clone(filetable),
                                     binary_format,
                                     data: new_data,
                                 },
@@ -1869,9 +1882,15 @@ impl TransientContextHandle {
                 let (hopefully_this_scheme, number) = extract_scheme_number(filetable_fd, token)?;
                 verify_scheme(hopefully_this_scheme)?;
 
-                HANDLES
+                let switch_res = HANDLES
                     .write(token.token())
-                    .install_filetable_switch(id, number, context)?;
+                    .install_filetable_switch(id, number, context);
+                if let Err((err, lease)) = switch_res {
+                    if let Some(lease) = lease {
+                        lease.release(token);
+                    }
+                    return Err(err);
+                }
 
                 Ok(size_of::<usize>())
             }
@@ -2319,29 +2338,31 @@ impl TransientContextHandle {
 
                 match op {
                     FileTableVerb::Close => {
-                        let files = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
-                        let max_payload_bytes =
-                            crate::context::CONTEXT_MAX_FILES * size_of::<usize>();
-                        if !payload.len().is_multiple_of(size_of::<usize>())
-                            || payload.len() > max_payload_bytes
-                        {
-                            return Err(Error::new(EINVAL));
-                        }
-                        let fd_count = payload.len() / size_of::<usize>();
-                        let mut fds = Vec::new();
-                        crate::percpu::user_charged(|| fds.try_reserve_exact(fd_count))
-                            .map_err(|_| Error::new(ENOMEM))?;
-                        for chunk in payload.in_exact_chunks(size_of::<usize>()) {
-                            let fd = chunk.read_usize()?;
-                            fds.push(FileHandle::from(fd));
-                        }
-                        assert_eq!(fds.len(), fd_count);
-                        let num_fds = fds.len();
-                        let files_to_close = files.write(token.token()).bulk_remove_files(&fds)?;
-                        files_to_close.into_iter().for_each(|file| {
-                            let _ = file.close(token);
-                        });
-                        Ok(num_fds)
+                        FdTblLease::with_weak(filetable, token, |files, token| {
+                            let max_payload_bytes =
+                                crate::context::CONTEXT_MAX_FILES * size_of::<usize>();
+                            if !payload.len().is_multiple_of(size_of::<usize>())
+                                || payload.len() > max_payload_bytes
+                            {
+                                return Err(Error::new(EINVAL));
+                            }
+                            let fd_count = payload.len() / size_of::<usize>();
+                            let mut fds = Vec::new();
+                            crate::percpu::user_charged(|| fds.try_reserve_exact(fd_count))
+                                .map_err(|_| Error::new(ENOMEM))?;
+                            for chunk in payload.in_exact_chunks(size_of::<usize>()) {
+                                let fd = chunk.read_usize()?;
+                                fds.push(FileHandle::from(fd));
+                            }
+                            assert_eq!(fds.len(), fd_count);
+                            let num_fds = fds.len();
+                            let files_to_close =
+                                files.write(token.token()).bulk_remove_files(&fds)?;
+                            files_to_close.into_iter().for_each(|file| {
+                                let _ = file.close(token);
+                            });
+                            Ok(num_fds)
+                        })
                     }
                     FileTableVerb::Dup2 | FileTableVerb::Move => {
                         let mut it = payload.usizes();
@@ -2400,19 +2421,21 @@ impl TransientContextHandle {
                         Ok(0)
                     }
                     FileTableVerb::Resize => {
-                        let files = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
-                        let Some(&[which, size]) = metadata.get(1..3) else {
-                            return Err(Error::new(EINVAL));
-                        };
-                        files
-                            .write(token.token())
-                            .resize(which as usize, size as usize)?;
-                        Ok(size as usize)
+                        FdTblLease::with_weak(filetable, token, |files, token| {
+                            let Some(&[which, size]) = metadata.get(1..3) else {
+                                return Err(Error::new(EINVAL));
+                            };
+                            files
+                                .write(token.token())
+                                .resize(which as usize, size as usize)?;
+                            Ok(size as usize)
+                        })
                     }
                     FileTableVerb::Refresh => {
-                        let filetable = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
-
-                        let new_data = build_filetable_data(&filetable, *binary_format, token)?;
+                        let new_data =
+                            FdTblLease::with_weak(filetable, token, |filetable, token| {
+                                build_filetable_data(filetable, *binary_format, token)
+                            })?;
 
                         let mut handles = HANDLES.write(token.token());
                         handles

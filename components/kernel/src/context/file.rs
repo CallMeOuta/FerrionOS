@@ -1,7 +1,11 @@
 //! File structs
 
 use crate::{
-    context::{self, context::FdTbl, ContextLock},
+    context::{
+        self,
+        context::{FdTbl, LockedFdTbl},
+        ContextLock,
+    },
     event,
     scheme::{
         user::{UserInner, UserScheme, UserTodoSlot},
@@ -13,14 +17,17 @@ use crate::{
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use syscall::{
-    schemev2::NewFdFlags, Error, GlobalSchemes, RwFlags, ENODEV, ENOMEM, O_APPEND, O_NONBLOCK,
+    schemev2::NewFdFlags, Error, GlobalSchemes, RwFlags, ENODEV, ENOMEM, EOWNERDEAD, O_APPEND,
+    O_NONBLOCK,
 };
 
 static LIVE_FILE_DESCRIPTIONS: AtomicUsize = AtomicUsize::new(0);
 static CREATED_FILE_DESCRIPTIONS: AtomicUsize = AtomicUsize::new(0);
 static DESCRIPTIONS_DROPPED_UNCLOSED: AtomicUsize = AtomicUsize::new(0);
 static DESCRIPTIONS_DROPPED_SCHEME_GONE: AtomicUsize = AtomicUsize::new(0);
+static FILE_TABLE_LEASES_DROPPED_UNRELEASED: AtomicUsize = AtomicUsize::new(0);
 static UNCLOSED_DROP_LOGGED: AtomicBool = AtomicBool::new(false);
+static UNRELEASED_FDTBL_LEASE_LOGGED: AtomicBool = AtomicBool::new(false);
 const MAX_CLOSE_FANOUT: usize = crate::context::CONTEXT_MAX_FILES;
 
 pub fn live_file_descriptions() -> usize {
@@ -37,6 +44,10 @@ pub fn descriptions_dropped_unclosed() -> usize {
 
 pub fn descriptions_dropped_scheme_gone() -> usize {
     DESCRIPTIONS_DROPPED_SCHEME_GONE.load(Ordering::Relaxed)
+}
+
+pub fn file_table_leases_dropped_unreleased() -> usize {
+    FILE_TABLE_LEASES_DROPPED_UNRELEASED.load(Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -401,8 +412,9 @@ impl FileDescriptor {
                 KernelSchemeRef::User(ref weak) => UserTodoSlot::from_committed(Weak::clone(weak)),
                 _ => UserTodoSlot::empty(),
             };
-            let scheme = scheme_ref.upgrade()?;
-            if internal_flags.contains(InternalFlags::NOTIFY_ON_NEXT_DETACH) {
+            if let Ok(scheme) = scheme_ref.upgrade()
+                && internal_flags.contains(InternalFlags::NOTIFY_ON_NEXT_DETACH)
+            {
                 match scheme {
                     KernelSchemes::User(user) => {
                         user.detach_with_slot(number, detach_slot, token)?;
@@ -433,6 +445,115 @@ impl FileDescriptor {
             },
             token,
         );
+    }
+}
+
+#[derive(Debug)]
+#[must_use = "FileDescLease must be released with a lock token"]
+pub struct FileDescLease {
+    file: Option<FileDescriptor>,
+}
+
+impl FileDescLease {
+    pub fn new(file: FileDescriptor) -> Self {
+        Self { file: Some(file) }
+    }
+
+    pub fn from_description(description: Arc<LockedFileDescription>) -> Self {
+        Self::new(FileDescriptor { description })
+    }
+
+    pub fn description(&self) -> &Arc<LockedFileDescription> {
+        &self
+            .file
+            .as_ref()
+            .expect("FileDescLease accessed after release")
+            .description
+    }
+
+    pub fn release(mut self, token: &mut CleanLockToken) {
+        if let Some(file) = self.file.take() {
+            file.close_in_flight(token);
+        }
+    }
+}
+
+impl Drop for FileDescLease {
+    fn drop(&mut self) {
+        if self.file.is_some() {
+            #[cfg(feature = "drop_panic")]
+            {
+                panic!("FileDescLease dropped without release");
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+#[must_use = "FdTblLease must be released with a lock token"]
+pub struct FdTblLease {
+    table: Option<Arc<LockedFdTbl>>,
+}
+
+impl FdTblLease {
+    pub fn from_arc(table: Arc<LockedFdTbl>) -> Self {
+        Self { table: Some(table) }
+    }
+
+    pub fn with_weak<R>(
+        weak: &Weak<LockedFdTbl>,
+        token: &mut CleanLockToken,
+        f: impl FnOnce(&LockedFdTbl, &mut CleanLockToken) -> Result<R>,
+    ) -> Result<R> {
+        let table = weak.upgrade().ok_or(Error::new(EOWNERDEAD))?;
+        let lease = Self::from_arc(table);
+        let res = if lease.as_table().owners() == 0 {
+            Err(Error::new(EOWNERDEAD))
+        } else {
+            f(lease.as_table(), token)
+        };
+        lease.release(token);
+        res
+    }
+
+    fn as_table(&self) -> &LockedFdTbl {
+        self.table
+            .as_ref()
+            .expect("FdTblLease accessed after release")
+    }
+
+    pub fn release(mut self, token: &mut CleanLockToken) {
+        if let Some(table) = self.table.take()
+            && let Some(locked) = Arc::into_inner(table)
+        {
+            assert!(
+                locked.owners() == 0,
+                "FdTblLease ended last with live owners"
+            );
+            let _ = close_item(
+                CloseItem::Filetable {
+                    table: locked.into_inner(),
+                    detach: false,
+                },
+                token,
+            );
+        }
+    }
+}
+
+impl Drop for FdTblLease {
+    fn drop(&mut self) {
+        if self.table.is_some() {
+            let prev = FILE_TABLE_LEASES_DROPPED_UNRELEASED.fetch_add(1, Ordering::Relaxed);
+            assert!(prev < usize::MAX);
+            if !UNRELEASED_FDTBL_LEASE_LOGGED.swap(true, Ordering::Relaxed) {
+                warn!("file_table_leases_dropped_unreleased");
+            }
+            #[cfg(feature = "drop_panic")]
+            {
+                panic!("FdTblLease dropped without release");
+            }
+        }
     }
 }
 

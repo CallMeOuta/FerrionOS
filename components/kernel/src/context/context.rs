@@ -3,7 +3,7 @@ use arrayvec::ArrayString;
 use core::{
     mem::{self, size_of, ManuallyDrop},
     num::NonZeroUsize,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 use syscall::{SigProcControl, Sigcontrol, UPPER_FDTBL_TAG};
 
@@ -22,7 +22,9 @@ use crate::{
     },
     percpu::PercpuBlock,
     scheme::{CallerCtx, FileHandle, SchemeId},
-    sync::{CleanLockToken, LockToken, RwLock, L1, L3, L4, L5},
+    sync::{
+        CleanLockToken, LockToken, Lower, RwLock, RwLockReadGuard, RwLockWriteGuard, L1, L3, L4, L5,
+    },
     syscall::usercopy::UserSliceRw,
 };
 
@@ -264,7 +266,7 @@ impl Context {
             kstack,
             addr_space: None,
             name: ArrayString::new(),
-            files: Arc::new(RwLock::new(FdTbl::new())),
+            files: Arc::new(LockedFdTbl::new(FdTbl::new())),
             files_closed: false,
             deferred_closes: alloc::collections::VecDeque::new(),
             draining_closes: false,
@@ -697,7 +699,67 @@ pub struct FdTbl {
     active_count: usize,
 }
 
-pub type LockedFdTbl = RwLock<L5, FdTbl>;
+#[derive(Debug)]
+pub struct LockedFdTbl {
+    owners: AtomicUsize,
+    tbl: RwLock<L5, FdTbl>,
+}
+
+impl LockedFdTbl {
+    pub fn new(ft: FdTbl) -> Self {
+        Self {
+            owners: AtomicUsize::new(1),
+            tbl: RwLock::new(ft),
+        }
+    }
+
+    pub fn ownerless() -> Self {
+        Self {
+            owners: AtomicUsize::new(0),
+            tbl: RwLock::new(FdTbl::new()),
+        }
+    }
+
+    pub fn read<'a, LP: Lower<L5> + 'a>(
+        &'a self,
+        token: LockToken<'a, LP>,
+    ) -> RwLockReadGuard<'a, L5, FdTbl> {
+        self.tbl.read(token)
+    }
+
+    pub fn write<'a, LP: Lower<L5> + 'a>(
+        &'a self,
+        token: LockToken<'a, LP>,
+    ) -> RwLockWriteGuard<'a, L5, FdTbl> {
+        self.tbl.write(token)
+    }
+
+    pub fn into_inner(self) -> FdTbl {
+        self.tbl.into_inner()
+    }
+
+    pub fn owners(&self) -> usize {
+        self.owners.load(Ordering::Acquire)
+    }
+
+    pub fn try_add_owner(&self) -> bool {
+        self.owners
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n > 0).then(|| n.checked_add(1).expect("filetable owner count overflow"))
+            })
+            .is_ok()
+    }
+
+    pub fn release_owner(self: Arc<Self>, token: &mut CleanLockToken) -> Option<FdTbl> {
+        let prev = self.owners.fetch_sub(1, Ordering::AcqRel);
+        assert!(prev > 0, "filetable owner count underflow");
+        if prev == 1 {
+            Some(core::mem::take(&mut *self.tbl.write(token.token())))
+        } else {
+            None
+        }
+    }
+}
 
 impl FdTbl {
     pub fn new() -> Self {
@@ -720,7 +782,7 @@ impl FdTbl {
         table: &LockedFdTbl,
         token: &mut CleanLockToken,
     ) -> Result<Self> {
-        let cloned = table.read(token.token()).try_clone()?;
+        let mut cloned = table.read(token.token()).try_clone()?;
         let mut reserved_count = 0usize;
         let mut err_out = None;
         cloned.for_each(|file_opt| {
@@ -758,6 +820,7 @@ impl FdTbl {
                 );
                 released += 1;
             });
+            cloned.drain_with(|file| file.close_in_flight(token));
             return Err(err);
         }
         Ok(cloned)

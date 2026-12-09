@@ -1,51 +1,98 @@
 use crate::{
     context::{
         self,
+        file::FileDescLease,
         memory::{handle_notify_files, AddrSpace, Grant, PageSpan},
     },
     memory::PAGE_SIZE,
     scheme::SchemeId,
     sync::CleanLockToken,
     syscall::{
-        error::Result,
+        error::{Error, Result, ENOMEM},
         flag::MapFlags,
         usercopy::{UserSlice, UserSliceRw},
     },
 };
 use alloc::{string::String, vec::Vec};
+use arrayvec::ArrayString;
 use core::{fmt::Write, num::NonZeroUsize, str};
+
+struct IostatRow {
+    pid: usize,
+    name: ArrayString<{ context::context::CONTEXT_NAME_CAPAC }>,
+    files: Vec<(usize, FileDescLease)>,
+}
+
+fn release_rows(rows: Vec<IostatRow>, token: &mut CleanLockToken) {
+    for row in rows {
+        for (_, lease) in row.files {
+            lease.release(token);
+        }
+    }
+}
 
 fn inner(caller_uid: u32, fpath_user: UserSliceRw, token: &mut CleanLockToken) -> Result<Vec<u8>> {
     let mut string = String::new();
     let mut fpath_kernel = [0; PAGE_SIZE];
 
-    {
-        let mut rows = Vec::new();
-        {
-            let mut contexts = context::contexts(token.downgrade());
-            let (contexts, mut token) = contexts.token_split();
-            for context_ref in contexts.iter() {
-                let mut current = context_ref.read(token.token());
-                let (context, mut token) = current.token_split();
-                if !super::context_visible_to(context, caller_uid) {
-                    continue;
+    let mut rows = Vec::new();
+    let mut overflow_files: Option<Vec<(usize, FileDescLease)>> = None;
+    let collect_res: Result<()> = {
+        let mut contexts = context::contexts(token.downgrade());
+        let (contexts, mut token) = contexts.token_split();
+        let mut res = Ok(());
+        for context_ref in contexts.iter() {
+            let mut current = context_ref.read(token.token());
+            let (context, mut token) = current.token_split();
+            if !super::context_visible_to(context, caller_uid) {
+                continue;
+            }
+            let files_guard = context.files.read(token.token());
+            let mut files = Vec::new();
+            let mut row_res = Ok(());
+            for (fd, f) in files_guard.enumerate_fds() {
+                if crate::percpu::user_charged(|| files.try_reserve(1)).is_err() {
+                    row_res = Err(Error::new(ENOMEM));
+                    break;
                 }
-                rows.push((
-                    context.pid,
-                    context.name,
-                    context.files.read(token.token()).try_clone()?,
-                ));
+                files.push((fd, FileDescLease::new(f.clone())));
+            }
+            if crate::percpu::user_charged(|| rows.try_reserve(1)).is_err() {
+                overflow_files = Some(files);
+                res = Err(Error::new(ENOMEM));
+                break;
+            }
+            rows.push(IostatRow {
+                pid: context.pid,
+                name: context.name,
+                files,
+            });
+            if let Err(err) = row_res {
+                res = Err(err);
+                break;
             }
         }
-        rows.sort_by_key(|row| row.0);
+        res
+    };
+    if let Err(err) = collect_res {
+        if let Some(files) = overflow_files {
+            for (_, lease) in files {
+                lease.release(token);
+            }
+        }
+        release_rows(rows, token);
+        return Err(err);
+    }
 
-        for (id, name, fs) in rows.iter() {
-            let _ = writeln!(string, "{}: {}", id, name);
+    rows.sort_by_key(|row| row.pid);
 
-            for (fd, f) in fs.enumerate_fds() {
-                let file = f.clone();
+    let format_res: Result<()> = (|| {
+        for row in &rows {
+            let _ = writeln!(string, "{}: {}", row.pid, row.name);
+
+            for (fd, lease) in &row.files {
                 let (scheme_res, number, flags) = {
-                    let desc = file.description.read(token.token());
+                    let desc = lease.description().read(token.token());
                     (desc.scheme_ref.upgrade(), desc.number, desc.flags)
                 };
 
@@ -56,12 +103,12 @@ fn inner(caller_uid: u32, fpath_user: UserSliceRw, token: &mut CleanLockToken) -
                 let _ = write!(
                     string,
                     "{} {:>4}: {:>8} {:>8} {:>08X}: ",
-                    if fd & syscall::UPPER_FDTBL_TAG == 0 {
+                    if *fd & syscall::UPPER_FDTBL_TAG == 0 {
                         " "
                     } else {
                         "U"
                     },
-                    fd & !syscall::UPPER_FDTBL_TAG,
+                    *fd & !syscall::UPPER_FDTBL_TAG,
                     scheme_id.get(),
                     number,
                     flags
@@ -84,7 +131,11 @@ fn inner(caller_uid: u32, fpath_user: UserSliceRw, token: &mut CleanLockToken) -
                 }
             }
         }
-    }
+        Ok(())
+    })();
+
+    release_rows(rows, token);
+    format_res?;
 
     Ok(string.into_bytes())
 }
