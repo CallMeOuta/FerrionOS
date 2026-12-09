@@ -67,11 +67,15 @@ fn parse_server_name(addr: &str) -> Result<ServerName<'static>, String> {
 fn build_client_config(ca_path: &str, provider_name: &str) -> Result<Arc<ClientConfig>, String> {
     let provider = select_provider(provider_name)?;
     let roots = load_roots(ca_path)?;
-    let config = ClientConfig::builder_with_provider(provider)
+    let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(rustls::ALL_VERSIONS)
         .map_err(|e| format!("protocol config: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    if provider_name != "ring" {
+        config.resumption =
+            rustls::client::Resumption::store(ferrion_rustls_policy::session_store());
+    }
     Ok(Arc::new(config))
 }
 

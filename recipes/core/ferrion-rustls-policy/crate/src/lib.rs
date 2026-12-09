@@ -3,11 +3,15 @@ use std::sync::Arc;
 
 use ml_kem::kem::{Decapsulate, Encapsulate, Kem};
 use ml_kem::{Ciphertext, DecapsulationKey, EncapsulationKey, Key, KeyExport, MlKem768};
+use rustls::client::{
+    ClientSessionMemoryCache, ClientSessionStore, Tls12ClientSessionValue, Tls13ClientSessionValue,
+};
 use rustls::crypto::ring;
 use rustls::crypto::{
     ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup,
 };
 use rustls::ffdhe_groups::FfdheGroup;
+use rustls::pki_types::ServerName;
 use rustls::{Error, NamedGroup, PeerMisbehaved, ProtocolVersion};
 use zeroize::Zeroize;
 
@@ -19,6 +23,7 @@ pub const X25519_SS_LEN: usize = 32;
 pub const CLIENT_SHARE_LEN: usize = MLKEM768_EK_LEN + X25519_PUBKEY_LEN;
 pub const SERVER_SHARE_LEN: usize = MLKEM768_CT_LEN + X25519_PUBKEY_LEN;
 pub const COMBINED_SS_LEN: usize = MLKEM768_SS_LEN + X25519_SS_LEN;
+pub const CLIENT_SESSION_CACHE_CAPACITY: usize = 256;
 
 #[derive(Debug)]
 struct X25519MlKem768Group;
@@ -199,4 +204,63 @@ pub fn provider() -> Arc<CryptoProvider> {
 
 pub fn install_default() -> Result<(), Arc<CryptoProvider>> {
     build_provider(has_hardware_aes()).install_default()
+}
+
+#[derive(Debug)]
+pub struct NoKxHintSessionStore {
+    inner: ClientSessionMemoryCache,
+}
+
+impl NoKxHintSessionStore {
+    pub fn new() -> Self {
+        Self {
+            inner: ClientSessionMemoryCache::new(CLIENT_SESSION_CACHE_CAPACITY),
+        }
+    }
+}
+
+impl Default for NoKxHintSessionStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClientSessionStore for NoKxHintSessionStore {
+    fn set_kx_hint(&self, _server_name: ServerName<'static>, _group: NamedGroup) {}
+
+    fn kx_hint(&self, _server_name: &ServerName<'_>) -> Option<NamedGroup> {
+        None
+    }
+
+    fn set_tls12_session(
+        &self,
+        _server_name: ServerName<'static>,
+        _value: Tls12ClientSessionValue,
+    ) {
+    }
+
+    fn tls12_session(&self, _server_name: &ServerName<'_>) -> Option<Tls12ClientSessionValue> {
+        None
+    }
+
+    fn remove_tls12_session(&self, _server_name: &ServerName<'static>) {}
+
+    fn insert_tls13_ticket(
+        &self,
+        server_name: ServerName<'static>,
+        value: Tls13ClientSessionValue,
+    ) {
+        self.inner.insert_tls13_ticket(server_name, value);
+    }
+
+    fn take_tls13_ticket(
+        &self,
+        server_name: &ServerName<'static>,
+    ) -> Option<Tls13ClientSessionValue> {
+        self.inner.take_tls13_ticket(server_name)
+    }
+}
+
+pub fn session_store() -> Arc<dyn ClientSessionStore> {
+    Arc::new(NoKxHintSessionStore::new())
 }
