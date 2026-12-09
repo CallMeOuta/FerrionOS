@@ -1,6 +1,6 @@
 FerrionOS change to pkgutils 0.3.3 (MIT license, kept):
-- pkg-lib/Cargo.toml and pkgar-repo/Cargo.toml switch ureq from feature "rustls" to "rustls-no-provider" + "rustls-webpki-roots" and depend on ferrion-rustls-policy so missing explicit providers panic instead of falling back to stock ring.
-- pkg-lib/src/net_backend/ureq_backend.rs passes ferrion_rustls_policy::provider() explicitly to ureq TlsConfig and honours SSL_CERT_FILE (bounded read <= 256 KiB / <= 256 certs, fail-closed on I/O or parse error, never disabling verification, replacing built-in webpki roots when set).
+- pkg-lib/Cargo.toml enables ferrion-rustls-policy's ureq-connector feature and switches ureq from feature "rustls" to "rustls-no-provider" + "rustls-webpki-roots" (pkgar-repo/Cargo.toml also switches ureq and depends on ferrion-rustls-policy) so missing explicit providers panic instead of falling back to stock ring.
+- pkg-lib/src/net_backend/ureq_backend.rs builds the ureq Agent via ferrion_rustls_policy::ureq_connector::new_agent() (installing NoKxHintSessionStore to prevent classical kx_hint downgrades), passes ferrion_rustls_policy::provider() explicitly to ureq TlsConfig, and honours SSL_CERT_FILE (bounded read <= 256 KiB / <= 256 certs, fail-closed on I/O or parse error, never disabling verification, replacing built-in webpki roots when set).
 - pkgar-repo/src/lib.rs passes ferrion_rustls_policy::provider() explicitly in new_client().
 - Cargo.lock updated for offline --locked builds.
 
@@ -82,7 +82,7 @@ index 9ff63fa..a835d20 100644
  [[package]]
  name = "digest"
  version = "0.11.3"
-@@ -402,6 +441,15 @@ version = "2.5.0"
+@@ -402,6 +441,18 @@ version = "2.5.0"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
  
@@ -92,6 +92,9 @@ index 9ff63fa..a835d20 100644
 +dependencies = [
 + "ml-kem",
 + "rustls",
++ "rustls-pki-types",
++ "ureq",
++ "webpki-roots",
 + "zeroize",
 +]
 +
@@ -254,7 +257,7 @@ index 1ac9d8d..9e21589 100644
  
  [dependencies]
  dirs = { version = "7.0.0", optional = true }
-+ferrion-rustls-policy = { path = "../../../ferrion-rustls-policy/crate", optional = true }
++ferrion-rustls-policy = { path = "../../../ferrion-rustls-policy/crate", features = ["ureq-connector"], optional = true }
  hex = { version = "0.4", features = ["serde"] }
  indicatif = { version = "0.18", optional = true, default-features = false }
  pkgar = { path = "../pkgar", optional = true, version = "0.3.3" }
@@ -354,7 +357,8 @@ index fa6ba90..f1e4b8a 100644
 +                tls_builder = tls_builder.root_certs(RootCerts::new_with_certs(&certs));
 +            }
 +        }
-         let client = Agent::new_with_config(
+-        let client = Agent::new_with_config(
++        let client = ferrion_rustls_policy::ureq_connector::new_agent(
              Agent::config_builder()
 +                .tls_config(tls_builder.build())
                  .timeout_connect(Some(Duration::new(5, 0)))

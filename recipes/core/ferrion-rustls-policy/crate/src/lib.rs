@@ -1,6 +1,9 @@
 use std::fmt;
 use std::sync::Arc;
 
+#[cfg(feature = "ureq-connector")]
+pub mod ureq_connector;
+
 use ml_kem::kem::{Decapsulate, Encapsulate, Kem};
 use ml_kem::{Ciphertext, DecapsulationKey, EncapsulationKey, Key, KeyExport, MlKem768};
 use rustls::client::{

@@ -6,9 +6,16 @@ license = "MIT"
 publish = false
 description = "FerrionOS TLS 1.3 and X25519MLKEM768 rustls CryptoProvider"
 
+[features]
+default = []
+ureq-connector = ["dep:rustls-pki-types", "dep:ureq", "dep:webpki-roots"]
+
 [dependencies]
 ml-kem = { version = "=0.3.3", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = { version = "1.14", default-features = false, features = ["std"], optional = true }
+ureq = { version = "=3.4.2", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+webpki-roots = { version = "1.0.6", optional = true }
 zeroize = { version = "1.8.1", default-features = false }
 
 [patch.crates-io]
