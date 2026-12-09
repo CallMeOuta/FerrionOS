@@ -47,6 +47,9 @@ const MAX_NEXT_EVENT_EINTR_RETRIES: usize = 64;
 const UNHANDLED_EXCP_MIN_READ: usize =
     core::mem::size_of::<usize>() + core::mem::size_of::<Exception>();
 const _: () = assert!(core::mem::size_of::<CtxtStsBuf>() >= UNHANDLED_EXCP_MIN_READ);
+const RLIMIT_NOFILE: usize = 7;
+const DEFAULT_NOFILE_SOFT: u64 = 1024;
+const CONTEXT_MAX_FILES: u64 = 65_536;
 
 fn unhandled_excp_signal(excp: &Exception) -> usize {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -79,6 +82,17 @@ fn unhandled_excp_signal(excp: &Exception) -> usize {
 
     assert!(matches!(sig, 1..=64));
     sig
+}
+
+fn default_rlimits() -> [Rlimit; 16] {
+    let mut rlim = [Rlimit::const_default(); 16];
+    rlim[RLIMIT_NOFILE] = Rlimit {
+        rlim_cur: DEFAULT_NOFILE_SOFT,
+        rlim_max: CONTEXT_MAX_FILES,
+    };
+    assert!(rlim[RLIMIT_NOFILE].rlim_max <= CONTEXT_MAX_FILES);
+    assert!(rlim[RLIMIT_NOFILE].rlim_cur <= rlim[RLIMIT_NOFILE].rlim_max);
+    rlim
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -954,7 +968,7 @@ impl<'a> ProcScheme<'a> {
                     sig_pctl: None,
                     rtqs: Vec::new(),
 
-                    rlim: [Rlimit::const_default(); 16],
+                    rlim: default_rlimits(),
                 }));
                 self.groups.insert(
                     INIT_PID,
@@ -1994,12 +2008,13 @@ impl<'a> ProcScheme<'a> {
         resource: usize,
         new_rlim: &Rlimit,
     ) -> Result<()> {
-        let current_rlimits = &mut self
+        let mut proc = self
             .processes
             .get(&caller_pid)
             .ok_or(Error::new(ESRCH))?
-            .borrow_mut()
-            .rlim;
+            .borrow_mut();
+        let euid = proc.euid;
+        let current_rlimits = &mut proc.rlim;
         let size = current_rlimits.len();
 
         // POSIX: "[return EINVAL if] an invalid resource was specified"
@@ -2013,8 +2028,22 @@ impl<'a> ProcScheme<'a> {
         if new_rlim.rlim_cur > new_rlim.rlim_max {
             return Err(Error::new(EINVAL));
         }
+        if new_rlim.rlim_max > x.rlim_max && euid != 0 {
+            return Err(Error::new(EPERM));
+        }
         // TODO: EINVAL if current usage higher than the new limit.
-        *x = *new_rlim;
+        *x = if resource == RLIMIT_NOFILE {
+            Rlimit {
+                rlim_cur: new_rlim.rlim_cur.min(CONTEXT_MAX_FILES),
+                rlim_max: new_rlim.rlim_max.min(CONTEXT_MAX_FILES),
+            }
+        } else {
+            *new_rlim
+        };
+        if resource == RLIMIT_NOFILE {
+            assert!(x.rlim_max <= CONTEXT_MAX_FILES);
+            assert!(x.rlim_cur <= x.rlim_max);
+        }
         Ok(())
     }
 
