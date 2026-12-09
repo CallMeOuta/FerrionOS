@@ -16,6 +16,7 @@ if [ "${TARGET%%-*}" != x86_64 ]; then
     exit 1
 fi
 rsync -a --delete "${COOKBOOK_SOURCE}/drivers/" "${COOKBOOK_BUILD}/drivers/"
+rsync -a --delete "${COOKBOOK_SOURCE}/vendor/" "${COOKBOOK_BUILD}/vendor/"
 cp "${COOKBOOK_ROOT}/recipes/core/drivers/Cargo.lock" "${COOKBOOK_BUILD}/drivers/Cargo.lock"
 "${COOKBOOK_ROOT}/scripts/drivers-lock.sh" patch "${COOKBOOK_ROOT}" > "${COOKBOOK_BUILD}/ferrion.toml"
 "${COOKBOOK_MAKE}" -C "${COOKBOOK_BUILD}/drivers" install \
