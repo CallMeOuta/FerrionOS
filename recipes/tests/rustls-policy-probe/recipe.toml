@@ -1,0 +1,9 @@
+[package]
+description = "Checks rustls TLS 1.3 and X25519MLKEM768 policy negotiation"
+
+[build]
+template = "custom"
+script = """
+COOKBOOK_SOURCE="${COOKBOOK_RECIPE}/crate"
+cookbook_cargo
+"""
