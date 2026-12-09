@@ -1,0 +1,343 @@
+FerrionOS change to pop-os cosmic-term (GPL-3.0-only license, kept), made against pinned commit b209f70c3f0a53dc578df4aac01594c3ccc90449.
+
+Point pop-os libcosmic, winit, softbuffer, and window_clipboard at the pinned ferrion-vendor/ checkouts patched for Wayland on FerrionOS and update Cargo.lock so cargo --locked builds cleanly.
+
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -786,7 +786,6 @@ dependencies = [
+ [[package]]
+ name = "build_helpers"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "cfg_aliases",
+ ]
+@@ -987,7 +986,6 @@ dependencies = [
+ [[package]]
+ name = "clipboard_macos"
+ version = "0.1.0"
+-source = "git+https://github.com/pop-os/window_clipboard.git?tag=sctk-0.20#f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c"
+ dependencies = [
+  "objc",
+  "objc-foundation",
+@@ -997,7 +995,6 @@ dependencies = [
+ [[package]]
+ name = "clipboard_wayland"
+ version = "0.2.2"
+-source = "git+https://github.com/pop-os/window_clipboard.git?tag=sctk-0.20#f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c"
+ dependencies = [
+  "dnd",
+  "mime 0.1.0",
+@@ -1007,7 +1004,6 @@ dependencies = [
+ [[package]]
+ name = "clipboard_x11"
+ version = "0.4.2"
+-source = "git+https://github.com/pop-os/window_clipboard.git?tag=sctk-0.20#f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c"
+ dependencies = [
+  "thiserror 1.0.69",
+  "x11rb",
+@@ -1328,7 +1324,6 @@ dependencies = [
+ [[package]]
+ name = "cosmic-config"
+ version = "1.0.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "atomicwrites",
+  "cosmic-config-derive",
+@@ -1349,7 +1344,6 @@ dependencies = [
+ [[package]]
+ name = "cosmic-config-derive"
+ version = "1.0.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "quote",
+  "syn 3.0.9",
+@@ -1431,7 +1425,6 @@ dependencies = [
+ [[package]]
+ name = "cosmic-launch"
+ version = "0.1.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "bstr",
+  "cosmic-settings-config",
+@@ -1541,7 +1534,6 @@ dependencies = [
+ [[package]]
+ name = "cosmic-theme"
+ version = "1.0.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "almost",
+  "configparser",
+@@ -1941,7 +1933,6 @@ dependencies = [
+ [[package]]
+ name = "dnd"
+ version = "0.1.0"
+-source = "git+https://github.com/pop-os/window_clipboard.git?tag=sctk-0.20#f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c"
+ dependencies = [
+  "bitflags 2.13.2",
+  "mime 0.1.0",
+@@ -1968,7 +1959,6 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
+ [[package]]
+ name = "dpi"
+ version = "0.1.2"
+-source = "git+https://github.com/pop-os/winit.git?rev=9567503#9567503d34130113e36b0167a2b8829c3756e429"
+ 
+ [[package]]
+ name = "drm"
+@@ -2999,7 +2989,6 @@ dependencies = [
+ [[package]]
+ name = "iced"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "build_helpers",
+  "dnd",
+@@ -3021,7 +3010,6 @@ dependencies = [
+ [[package]]
+ name = "iced_accessibility"
+ version = "0.1.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "accesskit",
+  "accesskit_winit",
+@@ -3030,7 +3018,6 @@ dependencies = [
+ [[package]]
+ name = "iced_core"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "bitflags 2.13.2",
+  "build_helpers",
+@@ -3056,7 +3043,6 @@ dependencies = [
+ [[package]]
+ name = "iced_debug"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "iced_core",
+  "iced_futures",
+@@ -3066,7 +3052,6 @@ dependencies = [
+ [[package]]
+ name = "iced_futures"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "futures",
+  "iced_core",
+@@ -3080,7 +3065,6 @@ dependencies = [
+ [[package]]
+ name = "iced_graphics"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "bitflags 2.13.2",
+  "bytemuck",
+@@ -3101,7 +3085,6 @@ dependencies = [
+ [[package]]
+ name = "iced_program"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "iced_graphics",
+  "iced_runtime",
+@@ -3110,7 +3093,6 @@ dependencies = [
+ [[package]]
+ name = "iced_renderer"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "iced_graphics",
+  "iced_tiny_skia",
+@@ -3122,7 +3104,6 @@ dependencies = [
+ [[package]]
+ name = "iced_runtime"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "build_helpers",
+  "bytes",
+@@ -3138,7 +3119,6 @@ dependencies = [
+ [[package]]
+ name = "iced_tiny_skia"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "bytemuck",
+  "cosmic-text",
+@@ -3155,7 +3135,6 @@ dependencies = [
+ [[package]]
+ name = "iced_wgpu"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "as-raw-xcb-connection",
+  "bitflags 2.13.2",
+@@ -3187,7 +3166,6 @@ dependencies = [
+ [[package]]
+ name = "iced_widget"
+ version = "0.14.2"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "build_helpers",
+  "cosmic-client-toolkit",
+@@ -3206,7 +3184,6 @@ dependencies = [
+ [[package]]
+ name = "iced_winit"
+ version = "0.14.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "build_helpers",
+  "cosmic-client-toolkit",
+@@ -4318,7 +4295,6 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+ [[package]]
+ name = "libcosmic"
+ version = "1.0.0"
+-source = "git+https://github.com/pop-os/libcosmic.git#dd108aa99d7306110eef06da43eafc109e1ab151"
+ dependencies = [
+  "apply",
+  "ashpd",
+@@ -4654,7 +4630,6 @@ dependencies = [
+ [[package]]
+ name = "mime"
+ version = "0.1.0"
+-source = "git+https://github.com/pop-os/window_clipboard.git?tag=sctk-0.20#f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c"
+ dependencies = [
+  "smithay-clipboard",
+ ]
+@@ -6741,7 +6716,6 @@ dependencies = [
+ [[package]]
+ name = "softbuffer"
+ version = "0.4.1"
+-source = "git+https://github.com/pop-os/softbuffer?tag=cosmic-4.0#c2b2c19ddb38ff17495643699f97cb1f2064a1be"
+ dependencies = [
+  "as-raw-xcb-connection",
+  "bytemuck",
+@@ -7992,7 +7966,6 @@ checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
+ [[package]]
+ name = "window_clipboard"
+ version = "0.4.1"
+-source = "git+https://github.com/pop-os/window_clipboard.git?tag=sctk-0.20#f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c"
+ dependencies = [
+  "clipboard-win",
+  "clipboard_macos",
+@@ -8437,7 +8410,6 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
+ [[package]]
+ name = "winit"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?rev=9567503#9567503d34130113e36b0167a2b8829c3756e429"
+ dependencies = [
+  "bitflags 2.13.2",
+  "cfg_aliases",
+@@ -8463,7 +8435,6 @@ dependencies = [
+ [[package]]
+ name = "winit-android"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?rev=9567503#9567503d34130113e36b0167a2b8829c3756e429"
+ dependencies = [
+  "android-activity",
+  "bitflags 2.13.2",
+@@ -8478,7 +8449,6 @@ dependencies = [
+ [[package]]
+ name = "winit-appkit"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?rev=9567503#9567503d34130113e36b0167a2b8829c3756e429"
+ dependencies = [
+  "bitflags 2.13.2",
+  "block2 0.6.2",
+@@ -8500,7 +8470,6 @@ dependencies = [
+ [[package]]
+ name = "winit-common"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?rev=9567503#9567503d34130113e36b0167a2b8829c3756e429"
+ dependencies = [
+  "memmap2 0.9.12",
+  "objc2 0.6.5",
+@@ -8515,7 +8484,6 @@ dependencies = [
+ [[package]]
+ name = "winit-core"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?rev=9567503#9567503d34130113e36b0167a2b8829c3756e429"
+ dependencies = [
+  "bitflags 2.13.2",
+  "cursor-icon",
+@@ -8529,7 +8497,6 @@ dependencies = [
+ [[package]]
+ name = "winit-orbital"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?rev=9567503#9567503d34130113e36b0167a2b8829c3756e429"
+ dependencies = [
+  "bitflags 2.13.2",
+  "dpi",
+@@ -8545,7 +8512,6 @@ dependencies = [
+ [[package]]
+ name = "winit-uikit"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?rev=9567503#9567503d34130113e36b0167a2b8829c3756e429"
+ dependencies = [
+  "bitflags 2.13.2",
+  "block2 0.6.2",
+@@ -8565,7 +8531,6 @@ dependencies = [
+ [[package]]
+ name = "winit-wayland"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?rev=9567503#9567503d34130113e36b0167a2b8829c3756e429"
+ dependencies = [
+  "ahash",
+  "bitflags 2.13.2",
+@@ -8591,7 +8556,6 @@ dependencies = [
+ [[package]]
+ name = "winit-web"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?rev=9567503#9567503d34130113e36b0167a2b8829c3756e429"
+ dependencies = [
+  "atomic-waker",
+  "bitflags 2.13.2",
+@@ -8613,7 +8577,6 @@ dependencies = [
+ [[package]]
+ name = "winit-win32"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?rev=9567503#9567503d34130113e36b0167a2b8829c3756e429"
+ dependencies = [
+  "bitflags 2.13.2",
+  "cursor-icon",
+@@ -8629,7 +8592,6 @@ dependencies = [
+ [[package]]
+ name = "winit-x11"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?rev=9567503#9567503d34130113e36b0167a2b8829c3756e429"
+ dependencies = [
+  "bitflags 2.13.2",
+  "bytemuck",
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -84,3 +84,30 @@ debug = true
+ # cosmic-theme = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
+ # iced_futures = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
+ # iced_winit = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
++
++[patch."https://github.com/pop-os/libcosmic"]
++libcosmic = { path = "ferrion-vendor/libcosmic" }
++cosmic-config = { path = "ferrion-vendor/libcosmic/cosmic-config" }
++cosmic-theme = { path = "ferrion-vendor/libcosmic/cosmic-theme" }
++iced = { path = "ferrion-vendor/libcosmic/iced" }
++iced_core = { path = "ferrion-vendor/libcosmic/iced/core" }
++iced_runtime = { path = "ferrion-vendor/libcosmic/iced/runtime" }
++iced_widget = { path = "ferrion-vendor/libcosmic/iced/widget" }
++iced_winit = { path = "ferrion-vendor/libcosmic/iced/winit" }
++iced_wgpu = { path = "ferrion-vendor/libcosmic/iced/wgpu" }
++iced_tiny_skia = { path = "ferrion-vendor/libcosmic/iced/tiny_skia" }
++
++[patch."https://github.com/pop-os/winit"]
++winit = { path = "ferrion-vendor/winit/winit" }
++winit-core = { path = "ferrion-vendor/winit/winit-core" }
++winit-common = { path = "ferrion-vendor/winit/winit-common" }
++winit-wayland = { path = "ferrion-vendor/winit/winit-wayland" }
++winit-orbital = { path = "ferrion-vendor/winit/winit-orbital" }
++
++[patch."https://github.com/pop-os/softbuffer"]
++softbuffer = { path = "ferrion-vendor/softbuffer" }
++
++[patch."https://github.com/pop-os/window_clipboard"]
++window_clipboard = { path = "ferrion-vendor/window_clipboard" }
++dnd = { path = "ferrion-vendor/window_clipboard/dnd" }
++mime = { path = "ferrion-vendor/window_clipboard/mime" }

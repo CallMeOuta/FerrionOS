@@ -1,12 +1,52 @@
 [source]
 git = "https://github.com/pop-os/cosmic-term.git"
 rev = "b209f70c3f0a53dc578df4aac01594c3ccc90449"
+patches = ["ferrion-wayland.patch"]
+script = """
+mkdir -p ferrion-vendor
+if [ ! -d ferrion-vendor/libcosmic/.git ]; then
+    git clone https://github.com/pop-os/libcosmic.git ferrion-vendor/libcosmic
+fi
+git -C ferrion-vendor/libcosmic checkout --force dd108aa99d7306110eef06da43eafc109e1ab151
+git -C ferrion-vendor/libcosmic reset --hard dd108aa99d7306110eef06da43eafc109e1ab151
+git -C ferrion-vendor/libcosmic clean -fd
+git -C ferrion-vendor/libcosmic submodule update --init --recursive
+git -C ferrion-vendor/libcosmic submodule foreach --recursive 'git reset --hard && git clean -fd'
+patch --fuzz=0 --directory=ferrion-vendor/libcosmic --strip=1 < "${COOKBOOK_ROOT}/recipes/cosmic/wayland-patches/ferrion-libcosmic-wayland.patch"
+
+if [ ! -d ferrion-vendor/winit/.git ]; then
+    git clone https://github.com/pop-os/winit.git ferrion-vendor/winit
+fi
+git -C ferrion-vendor/winit checkout --force 9567503d34130113e36b0167a2b8829c3756e429
+git -C ferrion-vendor/winit reset --hard 9567503d34130113e36b0167a2b8829c3756e429
+git -C ferrion-vendor/winit clean -fd
+patch --fuzz=0 --directory=ferrion-vendor/winit --strip=1 < "${COOKBOOK_ROOT}/recipes/cosmic/wayland-patches/ferrion-winit-0.31-wayland.patch"
+
+if [ ! -d ferrion-vendor/softbuffer/.git ]; then
+    git clone https://github.com/pop-os/softbuffer.git ferrion-vendor/softbuffer
+fi
+git -C ferrion-vendor/softbuffer checkout --force c2b2c19ddb38ff17495643699f97cb1f2064a1be
+git -C ferrion-vendor/softbuffer reset --hard c2b2c19ddb38ff17495643699f97cb1f2064a1be
+git -C ferrion-vendor/softbuffer clean -fd
+patch --fuzz=0 --directory=ferrion-vendor/softbuffer --strip=1 < "${COOKBOOK_ROOT}/recipes/cosmic/wayland-patches/ferrion-softbuffer-0.4-wayland.patch"
+
+if [ ! -d ferrion-vendor/window_clipboard/.git ]; then
+    git clone https://github.com/pop-os/window_clipboard.git ferrion-vendor/window_clipboard
+fi
+git -C ferrion-vendor/window_clipboard checkout --force f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c
+git -C ferrion-vendor/window_clipboard reset --hard f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c
+git -C ferrion-vendor/window_clipboard clean -fd
+patch --fuzz=0 --directory=ferrion-vendor/window_clipboard --strip=1 < "${COOKBOOK_ROOT}/recipes/cosmic/wayland-patches/ferrion-window-clipboard-wayland.patch"
+"""
 
 [build]
 template = "custom"
+dependencies = [
+    "libxkbcommon",
+]
 script = """
 DYNAMIC_INIT
-cookbook_cargo --no-default-features
+cookbook_cargo --no-default-features --features wayland
 
 mkdir -pv "${COOKBOOK_STAGE}/usr/share/ui/apps"
 cp -v "${COOKBOOK_RECIPE}/manifest" "${COOKBOOK_STAGE}/usr/share/ui/apps/10_cosmic-term"
@@ -18,10 +58,18 @@ mkdir -pv "${COOKBOOK_STAGE}/usr/share/metainfo/"
 cp -v "${COOKBOOK_SOURCE}/res/${APPID}.metainfo.xml" "${COOKBOOK_STAGE}/usr/share/metainfo/"
 mkdir -pv "${COOKBOOK_STAGE}/usr/share/icons/"
 cp -rv "${COOKBOOK_SOURCE}/res/icons/hicolor/" "${COOKBOOK_STAGE}/usr/share/icons/"
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/licenses/cosmic-term"
+cp -v "${COOKBOOK_SOURCE}/LICENSE" "${COOKBOOK_STAGE}/usr/share/licenses/cosmic-term/LICENSE"
+cp -v "${COOKBOOK_SOURCE}/ferrion-vendor/libcosmic/LICENSE" "${COOKBOOK_STAGE}/usr/share/licenses/cosmic-term/libcosmic-MPL-2.0.txt"
+cp -v "${COOKBOOK_SOURCE}/ferrion-vendor/winit/LICENSE" "${COOKBOOK_STAGE}/usr/share/licenses/cosmic-term/winit-Apache-2.0.txt"
+cp -v "${COOKBOOK_SOURCE}/ferrion-vendor/softbuffer/LICENSE-MIT" "${COOKBOOK_STAGE}/usr/share/licenses/cosmic-term/softbuffer-MIT.txt"
+cp -v "${COOKBOOK_SOURCE}/ferrion-vendor/softbuffer/LICENSE-APACHE" "${COOKBOOK_STAGE}/usr/share/licenses/cosmic-term/softbuffer-Apache-2.0.txt"
+cp -v "${COOKBOOK_SOURCE}/ferrion-vendor/window_clipboard/LICENSE" "${COOKBOOK_STAGE}/usr/share/licenses/cosmic-term/window_clipboard-MIT.txt"
 """
 
 [package]
 description = "Graphical terminal emulator from COSMIC desktop"
 dependencies = [
     "libxkbcommon",
+    "libwayland",
 ]

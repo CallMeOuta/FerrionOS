@@ -1,16 +1,54 @@
 [source]
 git = "https://github.com/pop-os/cosmic-edit.git"
 rev = "ec8375c65090ee9547885a2d9bf94a6630f5fbd9"
+patches = ["ferrion-wayland.patch"]
+script = """
+mkdir -p ferrion-vendor
+if [ ! -d ferrion-vendor/libcosmic/.git ]; then
+    git clone https://github.com/pop-os/libcosmic.git ferrion-vendor/libcosmic
+fi
+git -C ferrion-vendor/libcosmic checkout --force 430f3d48a97d8779f9c1985473912e594ccca1ae
+git -C ferrion-vendor/libcosmic reset --hard 430f3d48a97d8779f9c1985473912e594ccca1ae
+git -C ferrion-vendor/libcosmic clean -fd
+git -C ferrion-vendor/libcosmic submodule update --init --recursive
+git -C ferrion-vendor/libcosmic submodule foreach --recursive 'git reset --hard && git clean -fd'
+patch --fuzz=0 --directory=ferrion-vendor/libcosmic --strip=1 < "${COOKBOOK_ROOT}/recipes/cosmic/wayland-patches/ferrion-libcosmic-wayland.patch"
+
+if [ ! -d ferrion-vendor/winit/.git ]; then
+    git clone https://github.com/pop-os/winit.git ferrion-vendor/winit
+fi
+git -C ferrion-vendor/winit checkout --force 9567503d34130113e36b0167a2b8829c3756e429
+git -C ferrion-vendor/winit reset --hard 9567503d34130113e36b0167a2b8829c3756e429
+git -C ferrion-vendor/winit clean -fd
+patch --fuzz=0 --directory=ferrion-vendor/winit --strip=1 < "${COOKBOOK_ROOT}/recipes/cosmic/wayland-patches/ferrion-winit-0.31-wayland.patch"
+
+if [ ! -d ferrion-vendor/softbuffer/.git ]; then
+    git clone https://github.com/pop-os/softbuffer.git ferrion-vendor/softbuffer
+fi
+git -C ferrion-vendor/softbuffer checkout --force c2b2c19ddb38ff17495643699f97cb1f2064a1be
+git -C ferrion-vendor/softbuffer reset --hard c2b2c19ddb38ff17495643699f97cb1f2064a1be
+git -C ferrion-vendor/softbuffer clean -fd
+patch --fuzz=0 --directory=ferrion-vendor/softbuffer --strip=1 < "${COOKBOOK_ROOT}/recipes/cosmic/wayland-patches/ferrion-softbuffer-0.4-wayland.patch"
+
+if [ ! -d ferrion-vendor/window_clipboard/.git ]; then
+    git clone https://github.com/pop-os/window_clipboard.git ferrion-vendor/window_clipboard
+fi
+git -C ferrion-vendor/window_clipboard checkout --force f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c
+git -C ferrion-vendor/window_clipboard reset --hard f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c
+git -C ferrion-vendor/window_clipboard clean -fd
+patch --fuzz=0 --directory=ferrion-vendor/window_clipboard --strip=1 < "${COOKBOOK_ROOT}/recipes/cosmic/wayland-patches/ferrion-window-clipboard-wayland.patch"
+"""
 
 [build]
 template = "custom"
 dependencies = [
     "libonig",
+    "libxkbcommon",
 ]
 script = """
 DYNAMIC_INIT
 export RUSTONIG_DYNAMIC_LIBONIG=1
-cookbook_cargo --no-default-features
+cookbook_cargo --no-default-features --features wayland
 
 mkdir -pv "${COOKBOOK_STAGE}/usr/share/ui/apps"
 cp -v "${COOKBOOK_RECIPE}/manifest" "${COOKBOOK_STAGE}/usr/share/ui/apps/30_cosmic-edit"
@@ -21,10 +59,18 @@ mkdir -pv "${COOKBOOK_STAGE}/usr/share/metainfo/"
 cp -v "${COOKBOOK_SOURCE}/res/${APPID}.metainfo.xml" "${COOKBOOK_STAGE}/usr/share/metainfo/"
 mkdir -pv "${COOKBOOK_STAGE}/usr/share/icons/"
 cp -rv "${COOKBOOK_SOURCE}/res/icons/hicolor/" "${COOKBOOK_STAGE}/usr/share/icons/"
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/licenses/cosmic-edit"
+cp -v "${COOKBOOK_SOURCE}/LICENSE" "${COOKBOOK_STAGE}/usr/share/licenses/cosmic-edit/LICENSE"
+cp -v "${COOKBOOK_SOURCE}/ferrion-vendor/libcosmic/LICENSE" "${COOKBOOK_STAGE}/usr/share/licenses/cosmic-edit/libcosmic-MPL-2.0.txt"
+cp -v "${COOKBOOK_SOURCE}/ferrion-vendor/winit/LICENSE" "${COOKBOOK_STAGE}/usr/share/licenses/cosmic-edit/winit-Apache-2.0.txt"
+cp -v "${COOKBOOK_SOURCE}/ferrion-vendor/softbuffer/LICENSE-MIT" "${COOKBOOK_STAGE}/usr/share/licenses/cosmic-edit/softbuffer-MIT.txt"
+cp -v "${COOKBOOK_SOURCE}/ferrion-vendor/softbuffer/LICENSE-APACHE" "${COOKBOOK_STAGE}/usr/share/licenses/cosmic-edit/softbuffer-Apache-2.0.txt"
+cp -v "${COOKBOOK_SOURCE}/ferrion-vendor/window_clipboard/LICENSE" "${COOKBOOK_STAGE}/usr/share/licenses/cosmic-edit/window_clipboard-MIT.txt"
 """
 
 [package]
 description = "Graphical text editor from COSMIC desktop"
 dependencies = [
     "libxkbcommon",
+    "libwayland",
 ]
