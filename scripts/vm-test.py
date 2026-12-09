@@ -5116,6 +5116,13 @@ def run_desktop_gpu(args, out):
     return check(args, out, VM, root_shell, run_status)
 
 
+def run_cursor_cache(args, out):
+    """Checks that ferrion-wm reads the hardware cursor back only when its image, hotspot or scale changes; use --config wm-columns."""
+    from gpu_cursor_cache import run_cursor_cache as check
+
+    return check(args, out, VM, root_shell, run_status)
+
+
 def run_gpu_dmabuf_client(args, out):
     """Checks zwp_linux_dmabuf_v1 and wp_linux_drm_syncobj_v1 client import, explicit sync, bounds and disconnect cleanup on Venus; use --config wm-columns."""
     from gpu_dmabuf_client import run_gpu_dmabuf_client as check
@@ -16401,6 +16408,7 @@ OWN_IMAGE["wm-display-modes"] = run_wm_display_modes
 OWN_IMAGE["wm-input-flood"] = run_wm_input_flood
 OWN_IMAGE["gpu-heads"] = run_gpu_heads
 OWN_IMAGE["desktop-gpu"] = run_desktop_gpu
+OWN_IMAGE["cursor-cache"] = run_cursor_cache
 OWN_IMAGE["gpu-dmabuf-client"] = run_gpu_dmabuf_client
 OWN_IMAGE["vkcube"] = run_vkcube
 OWN_IMAGE["wgpu-window"] = run_wgpu_window

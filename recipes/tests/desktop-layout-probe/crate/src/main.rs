@@ -15,6 +15,23 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 const DEFAULT_SLOT_BYTES: usize = 1280 * 800 * 4;
 const MAX_SLOT_BYTES: usize = 3840 * 2160 * 4;
 const SLOT_COUNT: usize = 3;
+const CURSOR_SIZE: i32 = 16;
+const CURSOR_SLOT_BYTES: usize = (CURSOR_SIZE as usize) * (CURSOR_SIZE as usize) * 4;
+const CURSOR_BUFFER_COUNT: usize = 2;
+const CURSOR_BUFFER_TAG_BASE: u64 = 1000;
+const CURSOR_HOTSPOT_INITIAL: (i32, i32) = (2, 2);
+const CURSOR_HOTSPOT_ALT: (i32, i32) = (8, 8);
+const CURSOR_COLORS: [u32; CURSOR_BUFFER_COUNT] = [0xff00c8ff, 0xffff40b0];
+
+struct CursorSurface {
+    surface: wl_surface::WlSurface,
+    _pool: wl_shm_pool::WlShmPool,
+    _storage: shm_storage::Storage,
+    buffers: [wl_buffer::WlBuffer; CURSOR_BUFFER_COUNT],
+    active_buf: usize,
+    enter_serial: Option<u32>,
+    step: u32,
+}
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 struct State {
@@ -27,6 +44,8 @@ struct State {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     log_input: bool,
+    cursor_surface_mode: bool,
+    cursor_surface: Option<CursorSurface>,
     pointer_x: f64,
     pointer_y: f64,
     pointer_moves: u64,
@@ -55,6 +74,15 @@ fn now_ns() -> u64 {
         0
     );
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+fn cursor_pixels(argb: u32) -> Vec<u8> {
+    let mut data = Vec::with_capacity(CURSOR_SLOT_BYTES);
+    let px = argb.to_le_bytes();
+    for _ in 0..(CURSOR_SIZE * CURSOR_SIZE) {
+        data.extend_from_slice(&px);
+    }
+    assert_eq!(data.len(), CURSOR_SLOT_BYTES);
+    data
 }
 fn pixels(role: &str, width: i32, height: i32, key: u64) -> Vec<u8> {
     let mut data = Vec::with_capacity(width as usize * height as usize * 4);
@@ -188,6 +216,9 @@ fn main() -> Result<()> {
         keyboard: None,
         pointer: None,
         log_input: std::env::var_os("FERRION_PROBE_LOG_INPUT").is_some_and(|v| v == "1"),
+        cursor_surface_mode: std::env::var_os("FERRION_PROBE_CURSOR_SURFACE")
+            .is_some_and(|v| v == "1"),
+        cursor_surface: None,
         pointer_x: 0.0,
         pointer_y: 0.0,
         pointer_moves: 0,
@@ -213,6 +244,51 @@ fn main() -> Result<()> {
         (),
     );
     state.pool = Some((pool, file));
+    if state.cursor_surface_mode {
+        let mut cursor_storage =
+            shm_storage::Storage::new(CURSOR_SLOT_BYTES * CURSOR_BUFFER_COUNT)?;
+        for (idx, color) in CURSOR_COLORS.iter().enumerate() {
+            cursor_storage.write(idx * CURSOR_SLOT_BYTES, &cursor_pixels(*color));
+        }
+        let cursor_pool = state.shm.as_ref().ok_or("no shared memory")?.create_pool(
+            cursor_storage.fd(),
+            (CURSOR_SLOT_BYTES * CURSOR_BUFFER_COUNT) as i32,
+            &qh,
+            (),
+        );
+        let buf0 = cursor_pool.create_buffer(
+            0,
+            CURSOR_SIZE,
+            CURSOR_SIZE,
+            CURSOR_SIZE * 4,
+            wl_shm::Format::Argb8888,
+            &qh,
+            CURSOR_BUFFER_TAG_BASE,
+        );
+        let buf1 = cursor_pool.create_buffer(
+            CURSOR_SLOT_BYTES as i32,
+            CURSOR_SIZE,
+            CURSOR_SIZE,
+            CURSOR_SIZE * 4,
+            wl_shm::Format::Argb8888,
+            &qh,
+            CURSOR_BUFFER_TAG_BASE + 1,
+        );
+        let cursor_wl_surface = state
+            .compositor
+            .as_ref()
+            .ok_or("no compositor")?
+            .create_surface(&qh, ());
+        state.cursor_surface = Some(CursorSurface {
+            surface: cursor_wl_surface,
+            _pool: cursor_pool,
+            _storage: cursor_storage,
+            buffers: [buf0, buf1],
+            active_buf: 0,
+            enter_serial: None,
+            step: 0,
+        });
+    }
     let surface = state
         .compositor
         .as_ref()
@@ -364,7 +440,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
             if c.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
                 state.keyboard = Some(seat.get_keyboard(qh, ()));
             }
-            if state.log_input
+            if (state.log_input || state.cursor_surface_mode)
                 && c.contains(wl_seat::Capability::Pointer)
                 && state.pointer.is_none()
             {
@@ -421,20 +497,40 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(
         state: &mut Self,
-        _: &wl_pointer::WlPointer,
+        pointer: &wl_pointer::WlPointer,
         event: wl_pointer::Event,
         _: &(),
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
             wl_pointer::Event::Enter {
+                serial,
                 surface_x,
                 surface_y,
                 ..
             } => {
                 state.pointer_x = surface_x;
                 state.pointer_y = surface_y;
+                if let Some(cs) = state.cursor_surface.as_mut() {
+                    cs.active_buf = 0;
+                    cs.enter_serial = Some(serial);
+                    cs.step = 0;
+                    cs.surface.attach(Some(&cs.buffers[0]), 0, 0);
+                    cs.surface.damage(0, 0, CURSOR_SIZE, CURSOR_SIZE);
+                    cs.surface.commit();
+                    pointer.set_cursor(
+                        serial,
+                        Some(&cs.surface),
+                        CURSOR_HOTSPOT_INITIAL.0,
+                        CURSOR_HOTSPOT_INITIAL.1,
+                    );
+                    let _ = conn.flush();
+                    println!(
+                        "DD2_CURSOR action=enter serial={} buf=0 hotspot={},{}",
+                        serial, CURSOR_HOTSPOT_INITIAL.0, CURSOR_HOTSPOT_INITIAL.1
+                    );
+                }
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -459,6 +555,72 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                         state.pointer_x,
                         state.pointer_y
                     );
+                }
+                if pressed {
+                    if let Some(cs) = state.cursor_surface.as_mut() {
+                        if let Some(serial) = cs.enter_serial {
+                            match cs.step {
+                                0 => {
+                                    pointer.set_cursor(
+                                        serial,
+                                        Some(&cs.surface),
+                                        CURSOR_HOTSPOT_ALT.0,
+                                        CURSOR_HOTSPOT_ALT.1,
+                                    );
+                                    let _ = conn.flush();
+                                    cs.step = 1;
+                                    println!(
+                                        "DD2_CURSOR action=hotspot serial={} buf={} hotspot={},{}",
+                                        serial,
+                                        cs.active_buf,
+                                        CURSOR_HOTSPOT_ALT.0,
+                                        CURSOR_HOTSPOT_ALT.1
+                                    );
+                                }
+                                1 => {
+                                    cs.active_buf = 1 - cs.active_buf;
+                                    cs.surface.attach(Some(&cs.buffers[cs.active_buf]), 0, 0);
+                                    cs.surface.damage(0, 0, CURSOR_SIZE, CURSOR_SIZE);
+                                    cs.surface.commit();
+                                    let _ = conn.flush();
+                                    cs.step = 2;
+                                    println!(
+                                        "DD2_CURSOR action=commit serial={} buf={} hotspot={},{}",
+                                        serial,
+                                        cs.active_buf,
+                                        CURSOR_HOTSPOT_ALT.0,
+                                        CURSOR_HOTSPOT_ALT.1
+                                    );
+                                }
+                                2 => {
+                                    pointer.set_cursor(serial, None, 0, 0);
+                                    let _ = conn.flush();
+                                    cs.step = 3;
+                                    println!(
+                                        "DD2_CURSOR action=hide serial={} buf={} hotspot=0,0",
+                                        serial, cs.active_buf
+                                    );
+                                }
+                                _ => {
+                                    pointer.set_cursor(
+                                        serial,
+                                        Some(&cs.surface),
+                                        CURSOR_HOTSPOT_INITIAL.0,
+                                        CURSOR_HOTSPOT_INITIAL.1,
+                                    );
+                                    let _ = conn.flush();
+                                    cs.step = 0;
+                                    println!(
+                                        "DD2_CURSOR action=show serial={} buf={} hotspot={},{}",
+                                        serial,
+                                        cs.active_buf,
+                                        CURSOR_HOTSPOT_INITIAL.0,
+                                        CURSOR_HOTSPOT_INITIAL.1
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
             _ => (),

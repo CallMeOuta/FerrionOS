@@ -1,0 +1,187 @@
+From: FerrionOS contributors <contributors@ferrion.invalid>
+Subject: [PATCH] ferrion: Log hardware cursor readback telemetry
+
+Count per-head hardware cursor GPU readbacks, log FERRION_CURSOR_READBACK
+on every readback, and report cursor_readbacks=0|1 on each FERRION_FRAME
+line without changing cursor rendering behaviour.
+---
+--- a/src/backend/ferrion.rs
++++ b/src/backend/ferrion.rs
+@@ -1,7 +1,8 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ // Added for FerrionOS on 2026-11-21, modified 2026-11-22, 2026-11-23, 2026-11-24, 2026-11-25,
+-// 2026-11-27, 2026-11-28 and 2026-12-06, to niri's backend interface. Input adapter follows
+-// FerrionOS's MIT ferrion-wm-backend; its notices are retained in ferrion-vendor/backend/LICENSE.
++// 2026-11-27, 2026-11-28, 2026-12-06 and 2026-12-08, to niri's backend interface. Input adapter
++// follows FerrionOS's MIT ferrion-wm-backend; its notices are retained in
++// ferrion-vendor/backend/LICENSE.
+ use std::cell::RefCell;
+ use std::collections::{HashMap, VecDeque};
+ use std::ffi::{c_char, CStr};
+@@ -463,6 +464,7 @@
+     readback_us: u64,
+     clock_now_ns: u64,
+     target_ns: u64,
++    cursor_readbacks: u32,
+     inputs: Vec<u64>,
+     feedbacks: OutputPresentationFeedback,
+     swapchain_slot: Option<(u64, usize)>,
+@@ -493,6 +495,7 @@
+     damage: OutputDamageTracker,
+     buffer_valid: bool,
+     cursor: CursorPlane,
++    cursor_readbacks: u64,
+     scheduler: FrameScheduler,
+     pacing: Pacing,
+     consecutive_flip_busy: u32,
+@@ -767,6 +770,7 @@
+         damage,
+         buffer_valid: false,
+         cursor: CursorPlane::Unknown,
++        cursor_readbacks: 0,
+         scheduler: mode.build_scheduler(),
+         pacing: Pacing::Idle,
+         consecutive_flip_busy: 0,
+@@ -1769,7 +1773,7 @@
+             .as_nanos()
+             .min(u128::from(u64::MAX)) as u64;
+         info!(
+-            "FERRION_FRAME frame={} started_us={} completed_us={} mode=flip composite_us={} sync_wait_us={} copy_us={} readback_us={} present_us={} output={} clock_now_ns={} target_ns={} period_ns={}",
++            "FERRION_FRAME frame={} started_us={} completed_us={} mode=flip composite_us={} sync_wait_us={} copy_us={} readback_us={} present_us={} output={} clock_now_ns={} target_ns={} period_ns={} cursor_readbacks={}",
+             pending.frame,
+             pending.started_us,
+             flip.completed_us,
+@@ -1781,7 +1785,8 @@
+             head.output.name(),
+             pending.clock_now_ns,
+             pending.target_ns,
+-            period_ns
++            period_ns,
++            pending.cursor_readbacks
+         );
+         for read_us in pending.inputs {
+             info!(
+@@ -1806,7 +1811,7 @@
+         Ok(())
+     }
+ 
+-    fn update_cursor(&mut self, niri: &Niri, head_idx: usize) -> anyhow::Result<bool> {
++    fn update_cursor(&mut self, niri: &Niri, head_idx: usize) -> anyhow::Result<(bool, bool)> {
+         let head_id = self.heads[head_idx].id;
+         let output = self.heads[head_idx].output.clone();
+         let pointer_loc = niri.seat.get_pointer().unwrap().current_location();
+@@ -1827,7 +1832,7 @@
+                 }
+                 self.heads[head_idx].cursor = CursorPlane::Hidden;
+             }
+-            return Ok(false);
++            return Ok((false, false));
+         }
+         if output.current_transform() != Transform::Normal {
+             let needs_hide = !matches!(self.heads[head_idx].cursor, CursorPlane::Hidden);
+@@ -1839,13 +1844,13 @@
+                 }
+                 self.heads[head_idx].cursor = CursorPlane::Hidden;
+             }
+-            return Ok(true);
++            return Ok((true, false));
+         }
+         let capacity = match self.native.cursor_size_for(head_id) {
+             Ok(capacity) => capacity,
+             Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                 self.heads[head_idx].cursor = CursorPlane::Hidden;
+-                return Ok(true);
++                return Ok((true, false));
+             }
+             Err(err) => return Err(err.into()),
+         };
+@@ -1877,7 +1882,7 @@
+                 }
+                 self.heads[head_idx].cursor = CursorPlane::Hidden;
+             }
+-            return Ok(true);
++            return Ok((true, false));
+         }
+         sync.wait()?;
+         let texture_size = texture.size();
+@@ -1888,6 +1893,18 @@
+             Fourcc::Argb8888,
+         )?;
+         let pixels = self.renderer.map_texture(&mapping)?.to_vec();
++        self.heads[head_idx].cursor_readbacks =
++            self.heads[head_idx].cursor_readbacks.saturating_add(1);
++        let readback_count = self.heads[head_idx].cursor_readbacks;
++        info!(
++            "FERRION_CURSOR_READBACK output={} count={} width={} height={} hotspot={},{}",
++            output.name(),
++            readback_count,
++            size.0,
++            size.1,
++            hotspot.x,
++            hotspot.y
++        );
+         let next = CursorPlane::Shown(pixels, size, (hotspot.x, hotspot.y));
+         if self.heads[head_idx].cursor != next {
+             if let CursorPlane::Shown(ref bytes, sz, hs) = next {
+@@ -1895,14 +1912,14 @@
+                     Ok(()) => {}
+                     Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                         self.heads[head_idx].cursor = CursorPlane::Hidden;
+-                        return Ok(true);
++                        return Ok((true, true));
+                     }
+                     Err(err) => return Err(err.into()),
+                 }
+             }
+             self.heads[head_idx].cursor = next;
+         }
+-        Ok(false)
++        Ok((false, true))
+     }
+ 
+     pub fn render(
+@@ -2003,7 +2020,8 @@
+         target_ns: u64,
+     ) -> anyhow::Result<RenderResult> {
+         assert!(!self.change_pending);
+-        let software_cursor = self.update_cursor(niri, head_idx)?;
++        let (software_cursor, cursor_readback) = self.update_cursor(niri, head_idx)?;
++        let cursor_readbacks = u32::from(cursor_readback);
+         let composite_started = Instant::now();
+         let elements = niri.render_to_vec(
+             RenderCtx {
+@@ -2110,6 +2128,7 @@
+                 readback_us,
+                 clock_now_ns,
+                 target_ns,
++                cursor_readbacks,
+                 inputs,
+                 feedbacks,
+                 swapchain_slot: Some((swapchain_gen, slot_idx)),
+@@ -2195,6 +2214,7 @@
+                 readback_us,
+                 clock_now_ns,
+                 target_ns,
++                cursor_readbacks,
+                 inputs,
+                 feedbacks,
+                 swapchain_slot: None,
+@@ -2217,7 +2237,7 @@
+         }
+         let present_us = presented.completed_us.saturating_sub(presented.started_us);
+         info!(
+-            "FERRION_FRAME frame={} started_us={} completed_us={} mode={} composite_us={} sync_wait_us={} copy_us={} readback_us={} present_us={} output={} clock_now_ns={} target_ns={} period_ns={}",
++            "FERRION_FRAME frame={} started_us={} completed_us={} mode={} composite_us={} sync_wait_us={} copy_us={} readback_us={} present_us={} output={} clock_now_ns={} target_ns={} period_ns={} cursor_readbacks={}",
+             frame_no,
+             presented.started_us,
+             presented.completed_us,
+@@ -2230,7 +2250,8 @@
+             output_name,
+             clock_now_ns,
+             target_ns,
+-            period_ns
++            period_ns,
++            cursor_readbacks
+         );
+         for read_us in self.pending_inputs.drain(..) {
+             info!(

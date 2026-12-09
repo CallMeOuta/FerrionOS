@@ -26,6 +26,7 @@ patches = [
     "0012-ferrion-transform-cursor.patch",
     "0013-ferrion-surface-buffers-role.patch",
     "0014-ferrion-edid-identity-and-integer-scale.patch",
+    "0015-ferrion-cursor-telemetry.patch",
 ]
 script = """
 mkdir -p ferrion-vendor
