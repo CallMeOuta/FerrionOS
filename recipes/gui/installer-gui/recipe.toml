@@ -1,16 +1,68 @@
 [package]
 description = "Graphical FerrionOS installer"
-dependencies = ["redoxfs"]
+dependencies = ["redoxfs", "libxkbcommon", "libwayland"]
 
 [source]
-same_as = "../../core/installer"
+git = "https://gitlab.redox-os.org/redox-os/installer.git"
+rev = "16d39fe1f20f15fc97fa3aaa216ac7e449637d41"
+patches = [
+    "../../core/installer/ferrion-live-disk.patch",
+    "../../core/installer/ferrion-install-recovery.patch",
+    "../../core/installer/ferrion-install-clear-ring.patch",
+    "../../core/installer/ferrion-install-file-copy.patch",
+    "../../core/installer/ferrion-one-password.patch",
+    "../../core/installer/ferrion-font-cache.patch",
+    "../../core/installer/ferrion-private-accounts.patch",
+    "../../core/installer/ferrion-gsettings-schemas.patch",
+    "../../core/installer/ferrion-passwd-hash.patch",
+    "../../core/installer/ferrion-tls-policy.patch",
+    "../../core/installer/ferrion-no-remote-fallback.patch",
+    "ferrion-install-helper.patch",
+    "ferrion-wayland.patch",
+]
+script = """
+mkdir -p ferrion-vendor
+if [ ! -d ferrion-vendor/winit/.git ]; then
+    git clone https://github.com/pop-os/winit.git ferrion-vendor/winit
+fi
+git -C ferrion-vendor/winit checkout --force 71ce08c043814514a8fd92d9d0599f115ae854e8
+git -C ferrion-vendor/winit reset --hard 71ce08c043814514a8fd92d9d0599f115ae854e8
+git -C ferrion-vendor/winit clean -fd
+patch --fuzz=0 --directory=ferrion-vendor/winit --strip=1 < "${COOKBOOK_ROOT}/recipes/cosmic/wayland-patches/ferrion-winit-0.31-wayland.patch"
+
+if [ ! -d ferrion-vendor/softbuffer/.git ]; then
+    git clone https://github.com/pop-os/softbuffer.git ferrion-vendor/softbuffer
+fi
+git -C ferrion-vendor/softbuffer checkout --force c2b2c19ddb38ff17495643699f97cb1f2064a1be
+git -C ferrion-vendor/softbuffer reset --hard c2b2c19ddb38ff17495643699f97cb1f2064a1be
+git -C ferrion-vendor/softbuffer clean -fd
+patch --fuzz=0 --directory=ferrion-vendor/softbuffer --strip=1 < "${COOKBOOK_ROOT}/recipes/cosmic/wayland-patches/ferrion-softbuffer-0.4-wayland.patch"
+
+if [ ! -d ferrion-vendor/window_clipboard/.git ]; then
+    git clone https://github.com/pop-os/window_clipboard.git ferrion-vendor/window_clipboard
+fi
+git -C ferrion-vendor/window_clipboard checkout --force f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c
+git -C ferrion-vendor/window_clipboard reset --hard f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c
+git -C ferrion-vendor/window_clipboard clean -fd
+patch --fuzz=0 --directory=ferrion-vendor/window_clipboard --strip=1 < "${COOKBOOK_ROOT}/recipes/cosmic/wayland-patches/ferrion-window-clipboard-wayland.patch"
+"""
 
 [build]
 template = "custom"
+dependencies = ["libxkbcommon"]
 script = """
 DYNAMIC_INIT
 COOKBOOK_CARGO_PATH="gui" cookbook_cargo
+"${COOKBOOK_CARGO}" build --manifest-path "${COOKBOOK_SOURCE}/gui/Cargo.toml" --package ferrion-install-helper ${build_flags} -j "${COOKBOOK_MAKE_JOBS}" ${COOKBOOK_CARGO_FLAGS[@]}
+mkdir -pv "${COOKBOOK_STAGE}/usr/libexec"
+install -m 0755 "target/${TARGET}/${build_type}/ferrion-install-helper" "${COOKBOOK_STAGE}/usr/libexec/ferrion-install-helper"
 
 mkdir -pv "${COOKBOOK_STAGE}/usr/share/ui/apps"
 cp -v "${COOKBOOK_RECIPE}/manifest" "${COOKBOOK_STAGE}/usr/share/ui/apps/redox-installer-gui"
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/licenses/installer-gui"
+cp -v "${COOKBOOK_SOURCE}/LICENSE" "${COOKBOOK_STAGE}/usr/share/licenses/installer-gui/LICENSE"
+cp -v "${COOKBOOK_SOURCE}/ferrion-vendor/winit/LICENSE" "${COOKBOOK_STAGE}/usr/share/licenses/installer-gui/winit-Apache-2.0.txt"
+cp -v "${COOKBOOK_SOURCE}/ferrion-vendor/softbuffer/LICENSE-MIT" "${COOKBOOK_STAGE}/usr/share/licenses/installer-gui/softbuffer-MIT.txt"
+cp -v "${COOKBOOK_SOURCE}/ferrion-vendor/softbuffer/LICENSE-APACHE" "${COOKBOOK_STAGE}/usr/share/licenses/installer-gui/softbuffer-Apache-2.0.txt"
+cp -v "${COOKBOOK_SOURCE}/ferrion-vendor/window_clipboard/LICENSE" "${COOKBOOK_STAGE}/usr/share/licenses/installer-gui/window_clipboard-MIT.txt"
 """

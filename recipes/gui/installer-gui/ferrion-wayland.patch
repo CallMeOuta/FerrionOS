@@ -1,0 +1,319 @@
+FerrionOS change to upstream installer GUI (MIT license, kept), made against upstream commit 16d39fe1f20f15fc97fa3aaa216ac7e449637d41 after ferrion-install-helper.patch.
+
+Enable libcosmic's iced-wayland feature in gui/Cargo.toml, point pop-os winit, softbuffer, and window_clipboard at the pinned ../ferrion-vendor/ checkouts patched for Wayland on FerrionOS, and update gui/Cargo.lock so cargo --locked builds cleanly.
+
+diff --git a/gui/Cargo.lock b/gui/Cargo.lock
+index ca48bcb..1fc38c4 100644
+--- a/gui/Cargo.lock
++++ b/gui/Cargo.lock
+@@ -290,6 +290,25 @@ dependencies = [
+  "zbus 4.4.0",
+ ]
+ 
++[[package]]
++name = "ashpd"
++version = "0.12.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "33a3c86f3fd70c0ffa500ed189abfa90b5a52398a45d5dc372fcc38ebeb7a645"
++dependencies = [
++ "enumflags2",
++ "futures-channel",
++ "futures-util",
++ "rand 0.9.5",
++ "serde",
++ "serde_repr",
++ "url",
++ "wayland-backend",
++ "wayland-client",
++ "wayland-protocols",
++ "zbus 5.17.0",
++]
++
+ [[package]]
+ name = "async-broadcast"
+ version = "0.7.2"
+@@ -814,7 +833,6 @@ dependencies = [
+ [[package]]
+ name = "clipboard_macos"
+ version = "0.1.0"
+-source = "git+https://github.com/pop-os/window_clipboard.git?tag=sctk-0.20#f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c"
+ dependencies = [
+  "objc",
+  "objc-foundation",
+@@ -824,7 +842,6 @@ dependencies = [
+ [[package]]
+ name = "clipboard_wayland"
+ version = "0.2.2"
+-source = "git+https://github.com/pop-os/window_clipboard.git?tag=sctk-0.20#f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c"
+ dependencies = [
+  "dnd",
+  "mime 0.1.0",
+@@ -834,7 +851,6 @@ dependencies = [
+ [[package]]
+ name = "clipboard_x11"
+ version = "0.4.2"
+-source = "git+https://github.com/pop-os/window_clipboard.git?tag=sctk-0.20#f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c"
+ dependencies = [
+  "thiserror 1.0.69",
+  "x11rb",
+@@ -1448,7 +1464,6 @@ dependencies = [
+ [[package]]
+ name = "dnd"
+ version = "0.1.0"
+-source = "git+https://github.com/pop-os/window_clipboard.git?tag=sctk-0.20#f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c"
+ dependencies = [
+  "bitflags 2.13.1",
+  "mime 0.1.0",
+@@ -1475,7 +1490,6 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
+ [[package]]
+ name = "dpi"
+ version = "0.1.2"
+-source = "git+https://github.com/pop-os/winit.git?tag=cosmic-0.14#71ce08c043814514a8fd92d9d0599f115ae854e8"
+ 
+ [[package]]
+ name = "drm"
+@@ -1698,6 +1712,20 @@ dependencies = [
+  "simd-adler32",
+ ]
+ 
++[[package]]
++name = "ferrion-install-helper"
++version = "0.1.0"
++dependencies = [
++ "anyhow",
++ "ferrion-rustls-policy",
++ "libredox",
++ "pkgar",
++ "pkgar-core",
++ "pkgar-keys",
++ "redox_installer",
++ "toml 1.1.6+spec-1.1.0",
++]
++
+ [[package]]
+ name = "ferrion-rustls-policy"
+ version = "0.1.0"
+@@ -2987,6 +3015,7 @@ version = "1.0.0"
+ source = "git+https://github.com/pop-os/libcosmic.git?rev=bb10afd849f1ad172be6b78eeec347d548aa4fd7#bb10afd849f1ad172be6b78eeec347d548aa4fd7"
+ dependencies = [
+  "apply",
++ "ashpd 0.12.3",
+  "auto_enums",
+  "cosmic-config",
+  "cosmic-freedesktop-icons",
+@@ -3229,7 +3258,6 @@ dependencies = [
+ [[package]]
+ name = "mime"
+ version = "0.1.0"
+-source = "git+https://github.com/pop-os/window_clipboard.git?tag=sctk-0.20#f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c"
+ dependencies = [
+  "smithay-clipboard",
+ ]
+@@ -4198,10 +4226,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "22f6172bdec972074665ed81ed53b71da00bfc44b65a753cfde883ec4c702a1a"
+ dependencies = [
+  "libc",
+- "rand_chacha",
++ "rand_chacha 0.3.1",
+  "rand_core 0.6.4",
+ ]
+ 
++[[package]]
++name = "rand"
++version = "0.9.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
++dependencies = [
++ "rand_chacha 0.9.0",
++ "rand_core 0.9.5",
++]
++
+ [[package]]
+ name = "rand"
+ version = "0.10.2"
+@@ -4223,6 +4261,16 @@ dependencies = [
+  "rand_core 0.6.4",
+ ]
+ 
++[[package]]
++name = "rand_chacha"
++version = "0.9.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb"
++dependencies = [
++ "ppv-lite86",
++ "rand_core 0.9.5",
++]
++
+ [[package]]
+ name = "rand_core"
+ version = "0.6.4"
+@@ -4232,6 +4280,15 @@ dependencies = [
+  "getrandom 0.2.17",
+ ]
+ 
++[[package]]
++name = "rand_core"
++version = "0.9.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
++dependencies = [
++ "getrandom 0.3.4",
++]
++
+ [[package]]
+ name = "rand_core"
+ version = "0.10.1"
+@@ -4493,7 +4550,7 @@ version = "0.14.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "25a73a7337fc24366edfca76ec521f51877b114e42dab584008209cca6719251"
+ dependencies = [
+- "ashpd",
++ "ashpd 0.8.2",
+  "block",
+  "dispatch",
+  "js-sys",
+@@ -5020,7 +5077,6 @@ dependencies = [
+ [[package]]
+ name = "softbuffer"
+ version = "0.4.1"
+-source = "git+https://github.com/pop-os/softbuffer?tag=cosmic-4.0#c2b2c19ddb38ff17495643699f97cb1f2064a1be"
+ dependencies = [
+  "as-raw-xcb-connection",
+  "bytemuck",
+@@ -6060,7 +6116,6 @@ checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
+ [[package]]
+ name = "window_clipboard"
+ version = "0.4.1"
+-source = "git+https://github.com/pop-os/window_clipboard.git?tag=sctk-0.20#f68595ee0e62fbd6589f4709b5aaa5c3c7ea5f6c"
+ dependencies = [
+  "clipboard-win",
+  "clipboard_macos",
+@@ -6454,7 +6509,6 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
+ [[package]]
+ name = "winit"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?tag=cosmic-0.14#71ce08c043814514a8fd92d9d0599f115ae854e8"
+ dependencies = [
+  "bitflags 2.13.1",
+  "cfg_aliases",
+@@ -6480,7 +6534,6 @@ dependencies = [
+ [[package]]
+ name = "winit-android"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?tag=cosmic-0.14#71ce08c043814514a8fd92d9d0599f115ae854e8"
+ dependencies = [
+  "android-activity",
+  "bitflags 2.13.1",
+@@ -6495,7 +6548,6 @@ dependencies = [
+ [[package]]
+ name = "winit-appkit"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?tag=cosmic-0.14#71ce08c043814514a8fd92d9d0599f115ae854e8"
+ dependencies = [
+  "bitflags 2.13.1",
+  "block2 0.6.2",
+@@ -6517,7 +6569,6 @@ dependencies = [
+ [[package]]
+ name = "winit-common"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?tag=cosmic-0.14#71ce08c043814514a8fd92d9d0599f115ae854e8"
+ dependencies = [
+  "memmap2",
+  "objc2 0.6.4",
+@@ -6532,7 +6583,6 @@ dependencies = [
+ [[package]]
+ name = "winit-core"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?tag=cosmic-0.14#71ce08c043814514a8fd92d9d0599f115ae854e8"
+ dependencies = [
+  "bitflags 2.13.1",
+  "cursor-icon",
+@@ -6546,7 +6596,6 @@ dependencies = [
+ [[package]]
+ name = "winit-orbital"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?tag=cosmic-0.14#71ce08c043814514a8fd92d9d0599f115ae854e8"
+ dependencies = [
+  "bitflags 2.13.1",
+  "dpi",
+@@ -6562,7 +6611,6 @@ dependencies = [
+ [[package]]
+ name = "winit-uikit"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?tag=cosmic-0.14#71ce08c043814514a8fd92d9d0599f115ae854e8"
+ dependencies = [
+  "bitflags 2.13.1",
+  "block2 0.6.2",
+@@ -6582,7 +6630,6 @@ dependencies = [
+ [[package]]
+ name = "winit-wayland"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?tag=cosmic-0.14#71ce08c043814514a8fd92d9d0599f115ae854e8"
+ dependencies = [
+  "ahash",
+  "bitflags 2.13.1",
+@@ -6608,7 +6655,6 @@ dependencies = [
+ [[package]]
+ name = "winit-web"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?tag=cosmic-0.14#71ce08c043814514a8fd92d9d0599f115ae854e8"
+ dependencies = [
+  "atomic-waker",
+  "bitflags 2.13.1",
+@@ -6630,7 +6676,6 @@ dependencies = [
+ [[package]]
+ name = "winit-win32"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?tag=cosmic-0.14#71ce08c043814514a8fd92d9d0599f115ae854e8"
+ dependencies = [
+  "bitflags 2.13.1",
+  "cursor-icon",
+@@ -6646,7 +6691,6 @@ dependencies = [
+ [[package]]
+ name = "winit-x11"
+ version = "0.31.0-beta.2"
+-source = "git+https://github.com/pop-os/winit.git?tag=cosmic-0.14#71ce08c043814514a8fd92d9d0599f115ae854e8"
+ dependencies = [
+  "bitflags 2.13.1",
+  "bytemuck",
+@@ -7095,6 +7139,7 @@ dependencies = [
+  "endi",
+  "enumflags2",
+  "serde",
++ "url",
+  "winnow",
+  "zvariant_derive 5.13.0",
+  "zvariant_utils 3.5.0",
+diff --git a/gui/Cargo.toml b/gui/Cargo.toml
+index 75a3047..9166016 100644
+--- a/gui/Cargo.toml
++++ b/gui/Cargo.toml
+@@ -27,7 +27,7 @@ git = "https://github.com/pop-os/libcosmic.git"
+ # use the same rev with other cosmic app
+ rev = "bb10afd849f1ad172be6b78eeec347d548aa4fd7"
+ default-features = false
+-features = ["winit"]
++features = ["winit", "iced-wayland"]
+ 
+ [patch.crates-io]
+ # https://github.com/briansmith/ring/issues/1999
+@@ -35,3 +35,18 @@ ring = { git = "https://gitlab.redox-os.org/redox-os/ring.git", branch = "redox-
+ 
+ [workspace]
+ members = ["helper"]
++
++[patch."https://github.com/pop-os/winit"]
++winit = { path = "../ferrion-vendor/winit/winit" }
++winit-core = { path = "../ferrion-vendor/winit/winit-core" }
++winit-common = { path = "../ferrion-vendor/winit/winit-common" }
++winit-wayland = { path = "../ferrion-vendor/winit/winit-wayland" }
++winit-orbital = { path = "../ferrion-vendor/winit/winit-orbital" }
++
++[patch."https://github.com/pop-os/softbuffer"]
++softbuffer = { path = "../ferrion-vendor/softbuffer" }
++
++[patch."https://github.com/pop-os/window_clipboard"]
++window_clipboard = { path = "../ferrion-vendor/window_clipboard" }
++dnd = { path = "../ferrion-vendor/window_clipboard/dnd" }
++mime = { path = "../ferrion-vendor/window_clipboard/mime" }

@@ -1,0 +1,1061 @@
+FerrionOS change to upstream installer GUI (MIT license, kept), made against upstream commit 16d39fe1f20f15fc97fa3aaa216ac7e449637d41 after the existing installer patches.
+
+Split privileged installation out of the graphical installer into a dedicated root helper (/usr/libexec/ferrion-install-helper, crate gui/helper with no GUI or Wayland dependencies) invoked over sudo -S. The helper requires geteuid() == 0, reads one bounded tab-separated request line (MAX_LINE_BYTES = 65536) and wipes it after use, enumerates /scheme/disk* excluding disk.live (MAX_DISKS = 64), requires INSTALL targets to match a freshly enumerated disk entry and its partition flag, always clones the fixed /scheme/file/filesystem.toml config with one-password and recovery-key creation, and streams bounded progress lines back to the unprivileged GUI. Adjusts ferrion-rustls-policy paths for recipes/gui/installer-gui/source and calls ferrion_rustls_policy::install_default() in ferrion-install-helper.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 2b43a8d..dd2a55f 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -30,7 +30,7 @@ path = "src/lib.rs"
+ anyhow = "1"
+ arg_parser = "0.1.0"
+ fatfs = { version = "0.3.0", optional = true }
+-ferrion-rustls-policy = { path = "../../ferrion-rustls-policy/crate", optional = true }
++ferrion-rustls-policy = { path = "../../../core/ferrion-rustls-policy/crate", optional = true }
+ fscommon = { version = "0.1.1", optional = true }
+ gpt = { version = "3.0.0", optional = true }
+ libc = { version = "0.2.70", optional = true }
+diff --git a/gui/Cargo.toml b/gui/Cargo.toml
+index 7996bd0..75a3047 100644
+--- a/gui/Cargo.toml
++++ b/gui/Cargo.toml
+@@ -5,7 +5,7 @@ edition = "2021"
+ 
+ [dependencies]
+ anyhow = "1"
+-ferrion-rustls-policy = { path = "../../../ferrion-rustls-policy/crate" }
++ferrion-rustls-policy = { path = "../../../../core/ferrion-rustls-policy/crate" }
+ pkgar = "0.2"
+ pkgar-core = "0.2"
+ pkgar-keys = "0.2"
+@@ -32,3 +32,6 @@ features = ["winit"]
+ [patch.crates-io]
+ # https://github.com/briansmith/ring/issues/1999
+ ring = { git = "https://gitlab.redox-os.org/redox-os/ring.git", branch = "redox-0.17.16" }
++
++[workspace]
++members = ["helper"]
+diff --git a/gui/helper/Cargo.toml b/gui/helper/Cargo.toml
+new file mode 100644
+index 0000000..958f88f
+--- /dev/null
++++ b/gui/helper/Cargo.toml
+@@ -0,0 +1,16 @@
++[package]
++name = "ferrion-install-helper"
++version = "0.1.0"
++edition = "2021"
++
++[dependencies]
++anyhow = "1"
++ferrion-rustls-policy = { path = "../../../../../core/ferrion-rustls-policy/crate" }
++pkgar = "0.2"
++pkgar-core = "0.2"
++pkgar-keys = "0.2"
++redox_installer = { path = "../.." }
++toml = "1"
++
++[target.'cfg(target_os = "redox")'.dependencies]
++libredox = "0.1"
+diff --git a/gui/helper/src/main.rs b/gui/helper/src/main.rs
+new file mode 100644
+index 0000000..2b54c88
+--- /dev/null
++++ b/gui/helper/src/main.rs
+@@ -0,0 +1,470 @@
++use anyhow::format_err;
++use pkgar::{ext::EntryExt, PackageHead};
++use pkgar_core::PackageSrc;
++use pkgar_keys::PublicKeyFile;
++use redox_installer::{
++    require_seeded_random, try_fast_install, valid_account_name, with_redoxfs_mount,
++    with_whole_disk, Config, DiskEncryption, DiskOption,
++};
++use std::ffi::OsStr;
++use std::fs;
++use std::io::{self, Read, Write};
++use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt};
++use std::path::Path;
++use std::process::{Command, Stdio};
++
++const MAX_LINE_BYTES: usize = 64 * 1024;
++const MAX_DISKS: usize = 64;
++const MAX_FILES: usize = 262_144;
++const MAX_COPY_BUF: usize = 4096 * 1024;
++const MAX_COPY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
++const FIXED_ROOT_PATH: &str = "/scheme/file/";
++
++fn wipe_bytes(bytes: &mut [u8]) {
++    for byte in bytes {
++        unsafe { std::ptr::write_volatile(byte, 0) };
++    }
++}
++
++struct WipedVec(Vec<u8>);
++
++impl Drop for WipedVec {
++    fn drop(&mut self) {
++        wipe_bytes(&mut self.0);
++    }
++}
++
++fn sanitize(msg: &str) -> String {
++    msg.chars()
++        .map(|c| match c {
++            '\n' | '\r' | '\t' => ' ',
++            _ => c,
++        })
++        .collect()
++}
++
++fn emit_line(line: &str) {
++    let mut stdout = io::stdout().lock();
++    let _ = writeln!(stdout, "{line}");
++    let _ = stdout.flush();
++}
++
++fn require_root() -> Result<(), String> {
++    #[cfg(target_os = "redox")]
++    {
++        let euid = libredox::call::geteuid().map_err(|e| format!("geteuid failed: {e}"))?;
++        if euid != 0 {
++            return Err("not running as root".to_string());
++        }
++    }
++    Ok(())
++}
++
++fn read_bounded_line() -> Result<WipedVec, String> {
++    let mut stdin = io::stdin().lock();
++    let mut buf = WipedVec(Vec::with_capacity(256));
++    for _ in 0..=MAX_LINE_BYTES {
++        let mut byte = [0_u8; 1];
++        let n = stdin
++            .read(&mut byte)
++            .map_err(|e| format!("stdin read failed: {e}"))?;
++        if n == 0 {
++            break;
++        }
++        if byte[0] == b'\n' {
++            break;
++        }
++        if buf.0.len() == MAX_LINE_BYTES {
++            return Err(format!("request exceeds {MAX_LINE_BYTES} bytes"));
++        }
++        buf.0.push(byte[0]);
++        assert!(buf.0.len() <= MAX_LINE_BYTES);
++    }
++    if buf.0.last() == Some(&b'\r') {
++        buf.0.pop();
++    }
++    if buf.0.is_empty() {
++        return Err("empty request".to_string());
++    }
++    Ok(buf)
++}
++
++fn enumerate_disks() -> Result<Vec<(String, bool, u64)>, String> {
++    let mut schemes = Vec::new();
++    let entries = fs::read_dir("/scheme/").map_err(|e| format!("failed to list schemes: {e}"))?;
++    for entry_res in entries {
++        if schemes.len() >= MAX_DISKS {
++            break;
++        }
++        let Ok(entry) = entry_res else {
++            continue;
++        };
++        let Ok(path_str) = entry.path().into_os_string().into_string() else {
++            continue;
++        };
++        let scheme = path_str.trim_start_matches("/scheme/").trim_matches('/');
++        if scheme.starts_with("disk") && scheme != "disk.live" {
++            schemes.push(format!("/scheme/{scheme}"));
++        }
++    }
++    let mut paths = Vec::new();
++    for scheme in schemes {
++        let is_dir = fs::metadata(&scheme).map(|x| x.is_dir()).unwrap_or(false);
++        if !is_dir {
++            continue;
++        }
++        let entries =
++            fs::read_dir(&scheme).map_err(|e| format!("failed to list {scheme}: {e}"))?;
++        for entry_res in entries {
++            if paths.len() >= MAX_DISKS {
++                break;
++            }
++            let Ok(entry) = entry_res else {
++                continue;
++            };
++            let Ok(file_name) = entry.file_name().into_string() else {
++                continue;
++            };
++            let Ok(path) = entry.path().into_os_string().into_string() else {
++                continue;
++            };
++            let Ok(metadata) = entry.metadata() else {
++                continue;
++            };
++            let is_partition = file_name.contains('p');
++            let size = metadata.len();
++            if size == 0 {
++                continue;
++            }
++            paths.push((path, is_partition, size));
++        }
++    }
++    paths.sort_by(|a, b| a.0.cmp(&b.0));
++    Ok(paths)
++}
++
++fn copy_file(src: &Path, dest: &Path, buf: &mut [u8]) -> anyhow::Result<()> {
++    if let Some(parent) = dest.parent() {
++        if !parent.is_symlink() {
++            fs::create_dir_all(parent)
++                .map_err(|e| format_err!("failed to create directory {}: {e}", parent.display()))?;
++        }
++    }
++    let metadata = fs::symlink_metadata(src)
++        .map_err(|e| format_err!("failed to read metadata of {}: {e}", src.display()))?;
++    if metadata.file_type().is_symlink() {
++        let real_src = fs::read_link(src)
++            .map_err(|e| format_err!("failed to read link {}: {e}", src.display()))?;
++        symlink(&real_src, dest)
++            .map_err(|e| format_err!("failed to copy link {} to {}: {e}", src.display(), dest.display()))?;
++        return Ok(());
++    }
++    let mut src_file =
++        fs::File::open(src).map_err(|e| format_err!("failed to open {}: {e}", src.display()))?;
++    let existing = fs::symlink_metadata(dest).ok();
++    if existing.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
++        return Err(format_err!(
++            "failed to create file {}: a link is in its place",
++            dest.display()
++        ));
++    }
++    let mut dest_file = fs::OpenOptions::new()
++        .write(true)
++        .create(true)
++        .truncate(true)
++        .mode(metadata.mode())
++        .open(dest)
++        .map_err(|e| format_err!("failed to create file {}: {e}", dest.display()))?;
++    if existing.is_some() {
++        dest_file
++            .set_permissions(metadata.permissions())
++            .map_err(|e| format_err!("failed to set mode of {}: {e}", dest.display()))?;
++    }
++    assert!(!buf.is_empty());
++    let max_chunks = (MAX_COPY_BYTES / (buf.len() as u64)).saturating_add(1);
++    let mut total_copied: u64 = 0;
++    for _ in 0..max_chunks {
++        let count = src_file
++            .read(buf)
++            .map_err(|e| format_err!("failed to read {}: {e}", src.display()))?;
++        if count == 0 {
++            return Ok(());
++        }
++        total_copied = total_copied.saturating_add(count as u64);
++        if total_copied > MAX_COPY_BYTES {
++            return Err(format_err!(
++                "file {} exceeds copy bound {MAX_COPY_BYTES}",
++                src.display()
++            ));
++        }
++        dest_file
++            .write_all(&buf[..count])
++            .map_err(|e| format_err!("failed to write {}: {e}", dest.display()))?;
++    }
++    Err(format_err!(
++        "file {} exceeded copy chunk bound {max_chunks}",
++        src.display()
++    ))
++}
++
++fn package_files(
++    root_path: &Path,
++    config: &mut Config,
++    files: &mut Vec<String>,
++) -> anyhow::Result<()> {
++    config.packages.clear();
++    let pkey_path = "etc/pkg/id_ed25519.pub.toml";
++    let pkey = PublicKeyFile::open(&root_path.join(pkey_path))?.pkey;
++    files.push(pkey_path.to_string());
++    for item_res in fs::read_dir(root_path.join("var/lib/packages"))? {
++        let item = item_res?;
++        let pkg_path = item.path();
++        if pkg_path.extension() == Some(OsStr::new("pkgar_head")) {
++            let mut pkg = PackageHead::new(&pkg_path, root_path, &pkey)?;
++            for entry in pkg.read_entries()? {
++                if files.len() >= MAX_FILES {
++                    return Err(format_err!("package file count exceeds {MAX_FILES}"));
++                }
++                files.push(entry.check_path()?.to_str().unwrap().to_string());
++            }
++            files.push(
++                pkg_path
++                    .strip_prefix(root_path)
++                    .unwrap()
++                    .to_str()
++                    .unwrap()
++                    .to_string(),
++            );
++        }
++    }
++    Ok(())
++}
++
++fn add_recovery_key(disk_path: &str, password: &str) -> anyhow::Result<String> {
++    let mut child = Command::new("redoxfs-key")
++        .args(["add", "--recovery", "--key-file", "-", disk_path])
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .spawn()
++        .map_err(|err| format_err!("could not start redoxfs-key: {err}"))?;
++    let sent = child.stdin.take().unwrap().write_all(password.as_bytes());
++    let output = child.wait_with_output()?;
++    sent?;
++    if !output.status.success() {
++        return Err(format_err!("redoxfs-key exited with {}", output.status));
++    }
++    String::from_utf8(output.stdout)?
++        .lines()
++        .find_map(|line| line.split_once("): ").map(|(_, key)| key.to_string()))
++        .ok_or_else(|| format_err!("redoxfs-key printed no recovery key"))
++}
++
++fn run_install(
++    target_path: &str,
++    skip_partition: bool,
++    live_disk: bool,
++    encryption: DiskEncryption,
++) -> Result<(Option<String>, String), String> {
++    let start = std::time::Instant::now();
++    let root_path = Path::new(FIXED_ROOT_PATH);
++    let mut progress: usize = 0;
++
++    let report = |pct: usize, msg: &str| {
++        emit_line(&format!("PROGRESS\t{pct}\t{}", sanitize(msg)));
++    };
++
++    report(progress, "Loading bootloader");
++    let bootloader_bios = {
++        let path = root_path.join("boot").join("bootloader.bios");
++        if path.exists() {
++            fs::read(&path).map_err(|e| format!("{}: failed to read: {e}", path.display()))?
++        } else {
++            Vec::new()
++        }
++    };
++
++    report(progress, "Loading bootloader.efi");
++    let bootloader_efi = {
++        let path = root_path.join("boot").join("bootloader.efi");
++        if path.exists() {
++            fs::read(&path).map_err(|e| format!("{}: failed to read: {e}", path.display()))?
++        } else {
++            Vec::new()
++        }
++    };
++
++    report(progress, "Formatting disk");
++    let disk_option = DiskOption {
++        bootloader_bios: &bootloader_bios,
++        bootloader_efi: &bootloader_efi,
++        encryption: &encryption,
++        efi_partition_size: None,
++        efi_partition_path: None,
++        skip_partitions: skip_partition,
++    };
++
++    with_whole_disk(target_path, &disk_option, |mut fs| -> anyhow::Result<()> {
++        let mut last_progress = 0;
++        if !encryption.is_on()
++            && !live_disk
++            && try_fast_install(&mut fs, |used, used_old| {
++                progress = ((used * 100) / used_old) as usize;
++                if progress != last_progress {
++                    report(
++                        progress,
++                        &format!(
++                            "{}%: {} MB/{} MB",
++                            progress,
++                            used / 1000 / 1000,
++                            used_old / 1000 / 1000
++                        ),
++                    );
++                    last_progress = progress;
++                }
++            })?
++        {
++            progress = 100;
++            report(progress, "Finished installing using fast mode");
++            return Ok(());
++        }
++
++        with_redoxfs_mount(fs, None, |mount_path: &Path| -> anyhow::Result<()> {
++            report(progress, "Loading filesystem.toml");
++            let config_path = root_path.join("filesystem.toml");
++            let config_data = fs::read_to_string(&config_path)
++                .map_err(|e| format_err!("{}: failed to read: {e}", config_path.display()))?;
++            let mut config: Config = toml::from_str(&config_data)
++                .map_err(|e| format_err!("{}: failed to decode: {e}", config_path.display()))?;
++            config.general.live_disk = Some(live_disk);
++            config.set_disk_encryption(&encryption);
++
++            let installed_config = config.filesystem_toml()?;
++            fs::write(mount_path.join("filesystem.toml"), installed_config)?;
++
++            let mut files = Vec::new();
++            report(progress, "Loading package files");
++            package_files(root_path, &mut config, &mut files)?;
++            files.retain(|name| name != "filesystem.toml");
++            files.sort();
++            files.dedup();
++
++            report(progress, "Configuring system");
++            let cookbook: Option<&'static str> = None;
++            redox_installer::install_dir(config, mount_path, cookbook)
++                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
++
++            let mut buf = vec![0_u8; MAX_COPY_BUF];
++            for (i, name) in files.iter().enumerate() {
++                progress = (i * 100) / files.len().max(1);
++                report(progress, &format!("Copy {name} [{i}/{}]", files.len()));
++                let src = root_path.join(name);
++                let dest = mount_path.join(name);
++                copy_file(&src, &dest, &mut buf)?;
++            }
++
++            progress = 100;
++            report(progress, "Finished installing, unmounting filesystem");
++            Ok(())
++        })
++    })
++    .map_err(|e| format!("Failed to install: {e}"))?;
++
++    let description = format!(
++        "Finished installing in {:?}, ready to reboot",
++        start.elapsed()
++    );
++    match encryption.secret() {
++        Some(password) => {
++            let key = add_recovery_key(target_path, password).map_err(|e| {
++                format!("Recovery key creation failed; installation is not complete: {e:#}")
++            })?;
++            Ok((Some(key), description))
++        }
++        None => Ok((None, description)),
++    }
++}
++
++fn handle_request() -> Result<(), String> {
++    require_root()?;
++    let raw = read_bounded_line()?;
++    let line = std::str::from_utf8(&raw.0)
++        .map_err(|_| "request is not valid UTF-8".to_string())?;
++    let fields: Vec<&str> = line.split('\t').collect();
++    match fields.as_slice() {
++        ["LIST"] => {
++            let disks = enumerate_disks()?;
++            for (path, is_part, size) in disks {
++                emit_line(&format!(
++                    "DISK\t{}\t{}\t{}",
++                    sanitize(&path),
++                    if is_part { 1 } else { 0 },
++                    size
++                ));
++            }
++            emit_line("OK");
++            Ok(())
++        }
++        ["INSTALL", target_path, skip_part, live_disk, encrypt, account, passphrase] => {
++            let skip_partition = match *skip_part {
++                "0" => false,
++                "1" => true,
++                _ => return Err("invalid skip_partition flag".to_string()),
++            };
++            let live_disk = match *live_disk {
++                "0" => false,
++                "1" => true,
++                _ => return Err("invalid live_disk flag".to_string()),
++            };
++            let encrypt_on = match *encrypt {
++                "0" => false,
++                "1" => true,
++                _ => return Err("invalid encrypt flag".to_string()),
++            };
++            let disks = enumerate_disks()?;
++            let matched = disks
++                .iter()
++                .find(|(path, _, _)| path == target_path)
++                .ok_or_else(|| "target is not an enumerated disk".to_string())?;
++            if matched.1 != skip_partition {
++                return Err("skip_partition does not match target type".to_string());
++            }
++            let encryption = if encrypt_on {
++                if !valid_account_name(account) {
++                    return Err("invalid account name".to_string());
++                }
++                if passphrase.is_empty() {
++                    return Err("empty encryption passphrase".to_string());
++                }
++                require_seeded_random().map_err(|e| format!("{e:#}"))?;
++                DiskEncryption::Password {
++                    secret: (*passphrase).to_string(),
++                    unlock_account: Some((*account).to_string()),
++                }
++            } else {
++                if !account.is_empty() || !passphrase.is_empty() {
++                    return Err("unexpected credentials when encryption is off".to_string());
++                }
++                DiskEncryption::Off
++            };
++            let (recovery_key, description) =
++                run_install(target_path, skip_partition, live_disk, encryption)?;
++            match recovery_key {
++                Some(key) => emit_line(&format!("RECOVERY\t{}\t{}", sanitize(&key), sanitize(&description))),
++                None => emit_line(&format!("OK\t{}", sanitize(&description))),
++            }
++            Ok(())
++        }
++        _ => Err("unknown command".to_string()),
++    }
++}
++
++fn main() {
++    if ferrion_rustls_policy::install_default().is_err() {
++        eprintln!("ferrion-install-helper: failed to install TLS policy provider");
++        std::process::exit(1);
++    }
++    if let Err(err) = handle_request() {
++        emit_line(&format!("ERR\t{}", sanitize(&err)));
++        std::process::exit(1);
++    }
++}
+diff --git a/gui/src/main.rs b/gui/src/main.rs
+index 7dccf35..bfae1d7 100644
+--- a/gui/src/main.rs
++++ b/gui/src/main.rs
+@@ -86,10 +86,11 @@ impl InstallConfig {
+ 
+ #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum InstallConfigKind {
+-    #[default]
++    #[cfg_attr(not(target_os = "redox"), default)]
+     Desktop,
+     Server,
+     #[cfg(target_os = "redox")]
++    #[default]
+     Clone,
+ }
+ 
+@@ -125,7 +126,7 @@ enum Page {
+ 
+ #[derive(Clone, Debug)]
+ struct Worker {
+-    command_sender: std::sync::mpsc::Sender<(TargetConfig, BootTargetConfig, InstallConfig)>,
++    command_sender: std::sync::mpsc::Sender<(TargetConfig, BootTargetConfig, InstallConfig, Option<String>)>,
+     join_handle: Arc<std::thread::JoinHandle<()>>,
+ }
+ 
+@@ -175,6 +176,10 @@ struct Window {
+     page: Page,
+     disk_paths: Vec<(String, bool, u64)>,
+     worker_opt: Option<Worker>,
++    #[cfg(target_os = "redox")]
++    sudo_password: Option<WipedString>,
++    #[cfg(target_os = "redox")]
++    sudo_error: Option<String>,
+ }
+ 
+ enum State {
+@@ -194,8 +199,8 @@ impl Window {
+                         let (message_sender, message_receiver) = mpsc::unbounded();
+ 
+                         let join_handle = std::thread::spawn(move || {
+-                            while let Ok((target, boot, profile)) = command_receiver.recv() {
+-                                install(target, boot, profile, |message| {
++                            while let Ok((target, boot, profile, sudo_password)) = command_receiver.recv() {
++                                install(target, boot, profile, sudo_password, |message| {
+                                     message_sender.unbounded_send(message).unwrap();
+                                 });
+                             }
+@@ -242,6 +247,10 @@ impl Application for Window {
+             page,
+             disk_paths,
+             worker_opt: None,
++            #[cfg(target_os = "redox")]
++            sudo_password: None,
++            #[cfg(target_os = "redox")]
++            sudo_error: None,
+         };
+         let task = app.set_window_title("Redox OS Installer".to_string());
+         (app, task)
+@@ -334,10 +343,20 @@ impl Application for Window {
+                     };
+                 }
+             }
+-            Message::DrivePartReload => match disk_paths() {
+-                Ok(disks) => self.disk_paths = disks,
+-                Err(e) => eprintln!("{e}"),
+-            },
++            Message::DrivePartReload => {
++                #[cfg(target_os = "redox")]
++                if let Some(ref pw) = self.sudo_password {
++                    match helper_list(&pw.0) {
++                        Ok(disks) => self.disk_paths = disks,
++                        Err(e) => eprintln!("{e}"),
++                    }
++                }
++                #[cfg(not(target_os = "redox"))]
++                match disk_paths() {
++                    Ok(disks) => self.disk_paths = disks,
++                    Err(e) => eprintln!("{e}"),
++                }
++            }
+             Message::DrivePartConfirm => {
+                 if let Page::DrivePart {
+                     selected_disk_i: Some(i),
+@@ -555,10 +574,15 @@ impl Application for Window {
+                         }
+                     }
+                     if let Some(worker) = &self.worker_opt {
++                        #[cfg(target_os = "redox")]
++                        let sudo_pw = self.sudo_password.as_ref().map(|w| w.0.clone());
++                        #[cfg(not(target_os = "redox"))]
++                        let sudo_pw: Option<String> = None;
+                         match worker.command_sender.send((
+                             target.clone(),
+                             bootloader.clone(),
+                             profile.clone(),
++                            sudo_pw,
+                         )) {
+                             Ok(()) => self.page = Page::Install(0, format!("Starting install...")),
+                             Err(err) => {
+@@ -621,9 +645,18 @@ impl Application for Window {
+             Message::SudoSubmit => {
+                 #[cfg(target_os = "redox")]
+                 if let Page::Sudo(password) = &self.page {
+-                    match ask_root(&password) {
+-                        Ok(()) => self.page = Page::Begin(None),
+-                        Err(err) => eprintln!("{err}"),
++                    let pw = password.clone();
++                    match helper_list(&pw) {
++                        Ok(disks) => {
++                            self.disk_paths = disks;
++                            self.sudo_password = Some(WipedString(pw));
++                            self.sudo_error = None;
++                            self.page = Page::Begin(None);
++                        }
++                        Err(err) => {
++                            self.sudo_error = Some(err);
++                            self.page = Page::Sudo(String::new());
++                        }
+                     }
+                 }
+                 #[cfg(target_os = "linux")]
+@@ -640,9 +673,17 @@ impl Application for Window {
+                 self.page = Page::Install(progress, description);
+             }
+             Message::Success(description) => {
++                #[cfg(target_os = "redox")]
++                {
++                    self.sudo_password = None;
++                }
+                 self.page = Page::Success(description);
+             }
+             Message::Recovery(key, description) => {
++                #[cfg(target_os = "redox")]
++                {
++                    self.sudo_password = None;
++                }
+                 self.page = Page::Recovery {
+                     key,
+                     description,
+@@ -813,7 +854,11 @@ impl Application for Window {
+                         }
+                     }
+ 
+-                    if is_root() {
++                    #[cfg(target_os = "redox")]
++                    let authorized = self.sudo_password.is_some();
++                    #[cfg(not(target_os = "redox"))]
++                    let authorized = is_root();
++                    if authorized {
+                         widgets.push(space::vertical().into());
+                         let mut rows = row![
+                             button::standard("Reload").on_press(Message::DrivePartReload),
+@@ -831,7 +876,11 @@ impl Application for Window {
+                     widgets.push(text("No matching devices found").into());
+                 }
+ 
+-                if !is_root() {
++                #[cfg(target_os = "redox")]
++                let need_auth = self.sudo_password.is_none();
++                #[cfg(not(target_os = "redox"))]
++                let need_auth = !is_root();
++                if need_auth {
+                     #[cfg(target_os = "linux")]
+                     let page = Message::SudoSubmit;
+                     #[cfg(target_os = "redox")]
+@@ -1003,6 +1052,10 @@ impl Application for Window {
+                 );
+             }
+             Page::Sudo(password) => {
++                #[cfg(target_os = "redox")]
++                if let Some(ref err) = self.sudo_error {
++                    widgets.push(text(err).into());
++                }
+                 widgets.push(text("Enter your password:").into());
+                 widgets.push(
+                     text_input("", password)
+diff --git a/gui/src/sys/redox.rs b/gui/src/sys/redox.rs
+index 96be66d..240d992 100644
+--- a/gui/src/sys/redox.rs
++++ b/gui/src/sys/redox.rs
+@@ -1,95 +1,238 @@
+-use std::fs;
++use crate::{Encryption, Message};
++use std::io::{BufRead, BufReader, Read, Write};
++use std::process::{Command, Stdio};
+ 
+-pub fn ask_root(password: &str) -> Result<(), String> {
+-    let file = libredox::Fd::open("/scheme/sudo", libredox::flag::O_CLOEXEC, 0)
+-        .map_err(|err| err.to_string())?;
++const HELPER_PATH: &str = "/usr/libexec/ferrion-install-helper";
++const MAX_LINE_BYTES: usize = 64 * 1024;
++const MAX_DISKS: usize = 64;
++const MAX_HELPER_LINES: usize = 512_000;
+ 
+-    file.write(password.as_bytes())
+-        .map_err(|err| err.to_string())?;
+-
+-    // FIXME move to libredox
+-    unsafe extern "C" {
+-        safe fn redox_cur_procfd_v0() -> usize;
++fn wipe_bytes(bytes: &mut [u8]) {
++    for byte in bytes {
++        unsafe { std::ptr::write_volatile(byte, 0) };
+     }
++}
+ 
+-    // Elevate privileges of our own process with help from the sudo daemon
+-    file.call_wo(
+-        &libredox::call::dup(redox_cur_procfd_v0(), &[])
+-            .map_err(|err| err.to_string())?
+-            .to_ne_bytes(),
+-        syscall::CallFlags::FD,
+-        &[],
+-    )
+-    .map_err(|err| err.to_string())?;
++#[derive(Clone, Debug)]
++pub struct WipedString(pub String);
+ 
+-    Ok(())
++impl Drop for WipedString {
++    fn drop(&mut self) {
++        wipe_bytes(unsafe { self.0.as_bytes_mut() });
++    }
+ }
+ 
+ pub fn is_root() -> bool {
+-    let euid = libredox::call::geteuid().unwrap();
++    let euid = libredox::call::geteuid().unwrap_or(1);
+     euid == 0
+ }
+ 
+ pub fn disk_paths() -> Result<Vec<(String, bool, u64)>, String> {
+-    let mut schemes = Vec::new();
+-    match fs::read_dir("/scheme/") {
+-        Ok(entries) => {
+-            for entry_res in entries {
+-                if let Ok(entry) = entry_res {
+-                    let path = entry.path();
+-                    if let Ok(path_str) = path.into_os_string().into_string() {
+-                        let scheme = path_str.trim_start_matches("/scheme/").trim_matches('/');
+-                        if scheme.starts_with("disk") {
+-                            if scheme == "disk.live" {
+-                                // Skip live disks (FerrionOS: lived names its scheme disk.live)
+-                                continue;
+-                            }
++    Ok(Vec::new())
++}
+ 
+-                            schemes.push(format!("/scheme/{}", scheme));
+-                        }
+-                    }
++fn read_bounded_line<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
++    let mut raw = Vec::with_capacity(256);
++    let mut limited = reader.take((MAX_LINE_BYTES + 1) as u64);
++    let n = limited
++        .read_until(b'\n', &mut raw)
++        .map_err(|e| format!("failed reading helper output: {e}"))?;
++    if n == 0 {
++        return Ok(None);
++    }
++    if raw.len() > MAX_LINE_BYTES {
++        return Err(format!("helper line exceeds {MAX_LINE_BYTES} bytes"));
++    }
++    if raw.last() == Some(&b'\n') {
++        raw.pop();
++    }
++    if raw.last() == Some(&b'\r') {
++        raw.pop();
++    }
++    let text = String::from_utf8(raw).map_err(|_| "helper output is not valid UTF-8".to_string())?;
++    Ok(Some(text))
++}
++
++fn spawn_helper(sudo_password: &str, request: &str) -> Result<std::process::Child, String> {
++    let mut child = Command::new("sudo")
++        .args(["-S", "--", HELPER_PATH])
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped())
++        .spawn()
++        .map_err(|e| format!("failed to start sudo for {HELPER_PATH}: {e}"))?;
++    let mut payload = format!("{sudo_password}\n{request}\n").into_bytes();
++    let write_res = child
++        .stdin
++        .take()
++        .ok_or_else(|| "helper stdin unavailable".to_string())
++        .and_then(|mut stdin| {
++            stdin
++                .write_all(&payload)
++                .map_err(|e| format!("failed to write helper request: {e}"))
++        });
++    wipe_bytes(&mut payload);
++    write_res?;
++    Ok(child)
++}
++
++fn read_stderr_summary(child: &mut std::process::Child) -> String {
++    let mut text = String::new();
++    if let Some(stderr) = child.stderr.take() {
++        let _ = stderr.take(4096).read_to_string(&mut text);
++    }
++    text.trim().to_string()
++}
++
++pub fn helper_list(sudo_password: &str) -> Result<Vec<(String, bool, u64)>, String> {
++    let mut child = spawn_helper(sudo_password, "LIST")?;
++    let stdout = child
++        .stdout
++        .take()
++        .ok_or_else(|| "helper stdout unavailable".to_string())?;
++    let mut reader = BufReader::new(stdout);
++    let mut disks = Vec::new();
++    let mut ok = false;
++    for _ in 0..(MAX_DISKS + 2) {
++        let Some(line) = read_bounded_line(&mut reader)? else {
++            break;
++        };
++        let fields: Vec<&str> = line.split('\t').collect();
++        match fields.as_slice() {
++            ["DISK", path, is_part, size] => {
++                if disks.len() >= MAX_DISKS {
++                    return Err("helper returned too many disks".to_string());
+                 }
++                let part = match *is_part {
++                    "0" => false,
++                    "1" => true,
++                    _ => return Err("invalid disk partition flag from helper".to_string()),
++                };
++                let bytes = size
++                    .parse::<u64>()
++                    .map_err(|_| "invalid disk size from helper".to_string())?;
++                disks.push(((*path).to_string(), part, bytes));
++            }
++            ["OK"] => {
++                ok = true;
++                break;
++            }
++            ["ERR", msg] => {
++                let _ = child.wait();
++                return Err((*msg).to_string());
++            }
++            _ => {
++                let _ = child.wait();
++                return Err(format!("unexpected helper reply: {line}"));
+             }
+         }
+-        Err(err) => {
+-            return Err(format!("failed to list schemes: {}", err));
++    }
++    let err_text = read_stderr_summary(&mut child);
++    let status = child
++        .wait()
++        .map_err(|e| format!("failed waiting for helper: {e}"))?;
++    if !status.success() || !ok {
++        if !err_text.is_empty() {
++            return Err(err_text);
+         }
++        return Err(format!("helper failed with status {status}"));
+     }
++    Ok(disks)
++}
+ 
+-    let mut paths = Vec::new();
+-    for scheme in schemes {
+-        let is_dir = fs::metadata(&scheme).map(|x| x.is_dir()).unwrap_or(false);
+-        if !is_dir {
+-            continue;
++pub fn helper_install<F: FnMut(Message)>(
++    sudo_password: &str,
++    target_path: &str,
++    skip_partition: bool,
++    live_disk: bool,
++    encryption: &Encryption,
++    f: &mut F,
++) {
++    let (encrypt_flag, account, passphrase) = match encryption {
++        Encryption::Off => ("0", "", ""),
++        Encryption::On {
++            account, password, ..
++        } => ("1", account.as_str(), password.as_str()),
++    };
++    if target_path.contains(['\t', '\n', '\r'])
++        || account.contains(['\t', '\n', '\r'])
++        || passphrase.contains(['\t', '\n', '\r'])
++    {
++        f(Message::Error(
++            "Install parameters contain unsupported control characters".to_string(),
++        ));
++        return;
++    }
++    let mut request = format!(
++        "INSTALL\t{target_path}\t{}\t{}\t{encrypt_flag}\t{account}\t{passphrase}",
++        if skip_partition { 1 } else { 0 },
++        if live_disk { 1 } else { 0 }
++    );
++    let child_res = spawn_helper(sudo_password, &request);
++    wipe_bytes(unsafe { request.as_bytes_mut() });
++    let mut child = match child_res {
++        Ok(child) => child,
++        Err(err) => {
++            f(Message::Error(err));
++            return;
+         }
+-        match fs::read_dir(&scheme) {
+-            Ok(entries) => {
+-                for entry_res in entries {
+-                    let Ok(entry) = entry_res else {
+-                        continue;
+-                    };
+-                    let Ok(file_name) = entry.file_name().into_string() else {
+-                        continue;
+-                    };
+-                    let Ok(path) = entry.path().into_os_string().into_string() else {
+-                        continue;
+-                    };
+-                    let Ok(metadata) = entry.metadata() else {
+-                        continue;
+-                    };
+-                    let is_partition = file_name.contains('p');
+-                    let size = metadata.len();
+-                    if size == 0 {
+-                        continue;
+-                    }
+-                    paths.push((path, is_partition, size));
+-                }
+-            }
++    };
++    let Some(stdout) = child.stdout.take() else {
++        let _ = child.wait();
++        f(Message::Error("helper stdout unavailable".to_string()));
++        return;
++    };
++    let mut reader = BufReader::new(stdout);
++    let mut finished = false;
++    for _ in 0..MAX_HELPER_LINES {
++        let line = match read_bounded_line(&mut reader) {
++            Ok(Some(line)) => line,
++            Ok(None) => break,
+             Err(err) => {
+-                return Err(format!("failed to list {:?}: {}", scheme, err));
++                let _ = child.wait();
++                f(Message::Error(err));
++                return;
++            }
++        };
++        let fields: Vec<&str> = line.split('\t').collect();
++        match fields.as_slice() {
++            ["PROGRESS", pct, msg] => {
++                let pct = pct.parse::<usize>().unwrap_or(0).min(100);
++                f(Message::Install(pct, (*msg).to_string()));
++            }
++            ["OK", desc] => {
++                finished = true;
++                f(Message::Success((*desc).to_string()));
++                break;
++            }
++            ["RECOVERY", key, desc] => {
++                finished = true;
++                f(Message::Recovery((*key).to_string(), (*desc).to_string()));
++                break;
++            }
++            ["ERR", msg] => {
++                let _ = child.wait();
++                f(Message::Error((*msg).to_string()));
++                return;
++            }
++            _ => {
++                let _ = child.wait();
++                f(Message::Error(format!("unexpected helper reply: {line}")));
++                return;
+             }
+         }
+     }
+-
+-    Ok(paths)
++    let err_text = read_stderr_summary(&mut child);
++    let status = child.wait();
++    if !finished {
++        let msg = if !err_text.is_empty() {
++            err_text
++        } else {
++            match status {
++                Ok(s) => format!("helper exited before completion ({s})"),
++                Err(e) => format!("failed waiting for helper: {e}"),
++            }
++        };
++        f(Message::Error(msg));
++    }
+ }
+diff --git a/gui/src/worker.rs b/gui/src/worker.rs
+index 7f85e11..f9556c0 100644
+--- a/gui/src/worker.rs
++++ b/gui/src/worker.rs
+@@ -236,8 +236,31 @@ pub(crate) fn install<F: FnMut(Message)>(
+     target: TargetConfig,
+     boot: BootTargetConfig,
+     profile: InstallConfig,
++    sudo_password: Option<String>,
+     mut f: F,
+ ) {
++    #[cfg(target_os = "redox")]
++    {
++        let _ = boot;
++        let Some(mut password) = sudo_password else {
++            f(Message::Error("Superuser authentication is required".to_string()));
++            return;
++        };
++        crate::sys::helper_install(
++            &password,
++            target.install_path(),
++            target.is_skip_partition(),
++            profile.live_disk,
++            &profile.encryption,
++            &mut f,
++        );
++        for byte in unsafe { password.as_bytes_mut() } {
++            unsafe { std::ptr::write_volatile(byte, 0) };
++        }
++        return;
++    }
++    #[cfg(not(target_os = "redox"))]
++    let _ = sudo_password;
+     let start = std::time::Instant::now();
+     #[cfg(target_os = "linux")]
+     let mut should_install_systemd_boot = false;
