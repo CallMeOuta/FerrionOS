@@ -1,0 +1,20 @@
+include = ["desktop.toml"]
+
+[general]
+filesystem_size = 1024
+
+[packages]
+orbdata = "source"
+orbital = {}
+orbutils = "source"
+
+[[files]]
+path = "/usr/lib/init.d/30_ferrion_session.service"
+data = ""
+
+[[files]]
+path = "/usr/lib/init.d/20_orbital"
+data = """
+requires_weak 10_net.target 20_audiod.service 30_console.target
+nowait VT=3 orbital orblogin launcher
+"""

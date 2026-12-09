@@ -20,6 +20,10 @@ mesa = {}
 libffi = {}
 
 [[files]]
+path = "/usr/lib/init.d/30_ferrion_session.service"
+data = ""
+
+[[files]]
 path = "/usr/lib/init.d/20_orbital"
 data = """
 requires_weak 30_console.target

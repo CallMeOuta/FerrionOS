@@ -6,6 +6,9 @@ include = ["desktop.toml"]
 filesystem_size = 2048
 
 [packages]
+orbdata = "source"
+orbital = {}
+orbutils = "source"
 cairo = "source"
 adwaita-icon-theme = {}
 bash = {}
@@ -22,6 +25,10 @@ softbuffer-wayland = {}
 wayland-rs = {}
 winit-wayland = {}
 xkeyboard-config = {}
+
+[[files]]
+path = "/usr/lib/init.d/30_ferrion_session.service"
+data = ""
 
 [[files]]
 path = "/usr/lib/init.d/20_orbital"

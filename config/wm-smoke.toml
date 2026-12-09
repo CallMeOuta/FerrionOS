@@ -4,12 +4,21 @@ include = ["desktop-minimal.toml"]
 filesystem_size = 512
 
 [packages]
+cosmic-term = "ignore"
+dejavu = "ignore"
+ferrion-wm = "ignore"
+mesa = "ignore"
+libglvnd = "ignore"
 ferrion-wm-smoke = "source"
 wayland-probe = "source"
 pixman = {}
 libxkbcommon = {}
 xkeyboard-config = {}
 libffi = {}
+
+[[files]]
+path = "/usr/lib/init.d/30_ferrion_session.service"
+data = ""
 
 [[files]]
 path = "/usr/lib/init.d/20_orbital"

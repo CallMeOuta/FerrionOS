@@ -4,55 +4,11 @@ include = ["desktop.toml"]
 filesystem_size = 1024
 
 [packages]
-ferrion-wm = "source"
 desktop-layout-probe = "source"
-glycin = "source"
 glycin-load-probe = "source"
 gtk4-window-probe = "source"
-loupe = "source"
 mpv = "source"
 session-probe = "source"
-xkeyboard-config = {}
-mesa = {}
-libffi = {}
-libglvnd = {}
-
-[[files]]
-path = "/usr/lib/init.d/20_orbital"
-data = ""
-
-[[files]]
-path = "/usr/lib/init.d/30_ferrion_session.service"
-data = """
-[unit]
-description = "FerrionOS graphical session login on terminal 3"
-requires_weak = [
-    "10_net.target",
-    "20_audiod.service",
-    "20_ferrion-scoped.service",
-    "fbcond@3.service",
-    "00_ptyd.service",
-]
-
-[service]
-cmd = "getty"
-args = ["3"]
-envs = { FERRION_LOGIN_SESSION = "1", FERRION_LOGIN_VT = "3" }
-type = "oneshot_async"
-"""
-
-[[files]]
-path = "/etc/login-session.toml"
-mode = 0o644
-data = """
-command = "/usr/bin/ferrion-wm"
-args = ["--config", "/etc/ferrion-wm/session.kdl"]
-
-[env]
-LIBGL_ALWAYS_SOFTWARE = "1"
-VK_DRIVER_FILES = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
-RUST_LOG = "ferrion_wm=info,niri=info,smithay=warn"
-"""
 
 [[files]]
 path = "/etc/ferrion-wm/session.kdl"

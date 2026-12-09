@@ -5,9 +5,22 @@ include = ["../dev.toml"]
 [general]
 
 [packages]
+ferrion-wm = "ignore"
 gdbserver = "ignore"
 gnu-binutils = "ignore"
+libglvnd = "ignore"
 mesa = "ignore"
 mesa-glu = "ignore"
 mpc = "ignore"
 strace = "ignore"
+
+[[files]]
+path = "/usr/lib/init.d/30_ferrion_session.service"
+data = ""
+
+[[files]]
+path = "/usr/lib/init.d/30_console_switch"
+data = """
+requires_weak 30_console.target
+inputd -A 2
+"""

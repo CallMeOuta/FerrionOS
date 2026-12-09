@@ -1,8 +1,7 @@
-
 include = ["desktop-minimal.toml", "server-packages.toml"]
 
 [general]
-filesystem_size = 650
+filesystem_size = 1024
 
 [packages]
 cosmic-edit = {}
@@ -19,16 +18,14 @@ noto-sans-cjk = {}
 patchelf = {}
 pop-icon-theme = {}
 shared-mime-info = {}
-orbterm = "ignore"
 
 [[files]]
-path = "/usr/share/ui/apps/redox-installer-gui"
+path = "/etc/ferrion-wm/binds-apps.kdl"
+mode = 0o644
 data = """
-name=FerrionOS Installer
-category=System
-binary=/usr/bin/redox_installer_gui
-icon=/usr/share/icons/Pop/48x48/apps/system-os-installer.svg
-author=Jeremy Soller
-description=GUI installer for FerrionOS
+binds {
+    Mod+E { spawn "/usr/bin/cosmic-files"; }
+    Mod+D { spawn "/usr/bin/cosmic-edit"; }
+    Mod+Shift+I { spawn "/usr/bin/redox_installer_gui"; }
+}
 """
-postinstall = true

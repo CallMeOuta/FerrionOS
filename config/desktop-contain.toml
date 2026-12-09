@@ -1,10 +1,15 @@
-
 include = ["desktop.toml"]
-
 
 [general]
 
 [packages]
+orbdata = "source"
+orbital = {}
+orbutils = "source"
+
+[[files]]
+path = "/usr/lib/init.d/30_ferrion_session.service"
+data = ""
 
 [[files]]
 path = "/usr/lib/init.d/20_orbital"

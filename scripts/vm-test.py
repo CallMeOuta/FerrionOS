@@ -4562,7 +4562,7 @@ SCREENSHOT_APPS = [
 
 
 def test_screenshots(vm, args):
-    """Captures the splash, the login, the desktop and each program in SCREENSHOT_APPS as PNG."""
+    """Captures the splash, the login, the desktop and each program in SCREENSHOT_APPS as PNG (default --config orbital-desktop until O5)."""
     saved = []
 
     def save(name, frame):
@@ -4850,16 +4850,9 @@ def pin_qemu(vm, cpu):
 
 
 def check_usb_tablet(vm, args, qmp, pinned):
-    while vm.elapsed() < args.timeout:
-        if vm.screenshot().kind() == "login":
-            break
-        time.sleep(0.2)
-    else:
-        return False, f"no graphical login within {args.timeout}s"
-    settle(vm, 10)
-    vm.command("sendkey ret")
-    frame = settle(vm, 20, still=2.0)
-    frame.save_png(vm.out / "desktop.png")
+    _, frame, err = wait_and_login_screen(vm, args)
+    if err:
+        return False, err
     width, height = frame.width, frame.height
     desktop_at = round(vm.elapsed(), 1)
     mice = qmp("query-mice")
@@ -5391,16 +5384,9 @@ def test_desktop_regions(vm, args):
     probes = [(name, region["probes"]) for name, region in load_regions("first-run.svg").items()
               if region["probes"]]
 
-    while vm.elapsed() < args.timeout:
-        if vm.screenshot().kind() == "login":
-            break
-        time.sleep(0.1)
-    else:
-        return False, f"no graphical login within {args.timeout}s"
-    settle(vm, 10)
-    vm.command("sendkey ret")
-    settle(vm, 20, still=2.0)
-    frame = vm.screenshot()
+    _, frame, err = wait_and_login_screen(vm, args)
+    if err:
+        return False, err
     frame.save_png(vm.out / "desktop-regions.png")
     differing = 0
     for name, points in probes:
@@ -9736,7 +9722,7 @@ def test_one_password(args, out):
             return None, f"{cmd} produced no exit status; see {vm.out / transcript_name}"
         return int(status.group(1)), text
 
-    is_wm_session = args.config.startswith("wm-session")
+    is_wm_session = not args.config.startswith("desktop-contain") and not args.config.startswith("orbital-")
     session_proc = "ferrion-wm" if is_wm_session else "launcher"
     login_kind = "text" if is_wm_session else "login"
     user_uid = None
@@ -15795,7 +15781,7 @@ def verify_phc_argon2id(encoded, label):
 
 
 def test_passwd_hash(vm, args):
-    """Checks Argon2id parameters, raw 128-bit salts, login/su timings, legacy verification, malformed-hash safety, and graphical login across installer, root passwd, and sudo passwd."""
+    """Checks Argon2id parameters, raw 128-bit salts, login/su timings, legacy verification, malformed-hash safety, and Orbital graphical login across installer, root passwd, and sudo passwd (default --config orbital-desktop until O5)."""
     log_lines = []
     problems = []
 
@@ -16045,7 +16031,7 @@ def test_passwd_hash(vm, args):
             problems.append("su user failed before sudo malformed-hash check")
         else:
             since_sudo = vm.mark()
-            vm.type("printf 'anything\\n' | sudo -S true; echo sudo-malformed-rc-$?\n")
+            vm.type("bash -c 'printf \"anything\\n\" | sudo -S true; echo sudo-malformed-rc-$?'\n")
             sudo_res = vm.wait_serial(r"sudo-malformed-rc-(\d+)", 20, since_sudo)
             sudo_text = vm.text(since_sudo)
             if (not sudo_res or int(sudo_res.group(1)) == 0
@@ -16080,7 +16066,7 @@ def test_passwd_hash(vm, args):
                 vm.type("su user\n")
                 if vm.wait_serial(PASSWD_HASH_USER_PROMPT, 20, since):
                     since_ok = vm.mark()
-                    vm.type("printf 'ferrion-user-pw2\\n' | sudo -S id -u; echo sudo-alive-rc-$?\n")
+                    vm.type("bash -c 'printf \"ferrion-user-pw2\\n\" | sudo -S id -u; echo sudo-alive-rc-$?'\n")
                     alive_res = vm.wait_serial(r"sudo-alive-rc-(\d+)", 20, since_ok)
                     if not alive_res or int(alive_res.group(1)) != 0:
                         problems.append("sudo daemon did not recover after malformed shadow hash")
@@ -16097,6 +16083,22 @@ def test_passwd_hash(vm, args):
     return True, f"{summary}, orblogin+legacy+malformed ok; see {vm.out / 'passwd-hash.txt'}"
 
 
+def test_desktop_bind(vm, args):
+    """Logs in as `user` on VT 3 on the shipped desktop, presses Mod+T, and verifies com.system76.CosmicTerm opens as the user via `ferrion-wm msg --json windows`, closes on Mod+Q, and exits on Mod+Shift+E."""
+    import session_login
+    return session_login.run_desktop_bind(
+        vm,
+        args,
+        {
+            "root_shell": root_shell,
+            "run_status": run_status,
+            "sendkeys": sendkeys,
+            "settle": settle,
+        },
+    )
+
+
+TESTS["desktop-bind"] = test_desktop_bind
 TESTS["passwd-hash"] = test_passwd_hash
 
 
@@ -17960,12 +17962,14 @@ def main():
         sys.exit(2)
     args = parser.parse_args()
     if args.config is None:
-        wm_session_defaults = {"mpv-headless", "mpv-sound", "mpv-window"}
-        args.config = (
-            "wm-session"
-            if args.tests and all(name in wm_session_defaults for name in args.tests)
-            else "desktop"
-        )
+        wm_session_defaults = {"mpv-headless", "mpv-sound", "mpv-window", "session-login"}
+        orbital_defaults = {"passwd-hash", "screenshots"}
+        if args.tests and all(name in wm_session_defaults for name in args.tests):
+            args.config = "wm-session"
+        elif args.tests and all(name in orbital_defaults for name in args.tests):
+            args.config = "orbital-desktop"
+        else:
+            args.config = "desktop"
     if args.legacy_unrecorded_nice and not args.compare_net_perf:
         parser.error("--legacy-unrecorded-nice requires --compare-net-perf")
     if args.compare_net_perf:

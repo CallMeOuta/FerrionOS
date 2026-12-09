@@ -236,11 +236,11 @@ def test(args, out, root, vm_type, account, password):
                     raise RuntimeError(f"wrong framebuffer: {frame.width} by {frame.height}")
                 if desktop:
                     deadline = time.monotonic() + args.timeout
-                    while frame.kind() != "login" and time.monotonic() < deadline:
+                    while frame.kind() not in ("login", "text") and time.monotonic() < deadline:
                         time.sleep(0.2)
                         frame = vm.screenshot()
-                    if frame.kind() != "login":
-                        raise RuntimeError("first-boot desktop did not reach graphical login")
+                    if frame.kind() not in ("login", "text"):
+                        raise RuntimeError("first-boot desktop did not reach login")
                     login_seconds = vm.elapsed()
                 else:
                     time.sleep(2)

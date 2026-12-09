@@ -1,55 +1,7 @@
-include = ["../minimal.toml"]
-
-[general]
-filesystem_size = 512
-encrypt_disk = "ferrion-disk-test"
+include = ["../disk-encryption-test.toml"]
 
 [packages]
-dejavu = {}
-ferrion-wm = "source"
-xkeyboard-config = {}
-mesa = {}
-libffi = {}
-libglvnd = {}
-installer = "source"
-redoxfs = "source"
-
-[[files]]
-path = "/usr/lib/init.d/30_console_switch"
-data = ""
-
-[[files]]
-path = "/usr/lib/init.d/30_ferrion_session.service"
-data = """
-[unit]
-description = "FerrionOS graphical session login on terminal 3"
-requires_weak = [
-    "10_net.target",
-    "20_audiod.service",
-    "20_ferrion-scoped.service",
-    "fbcond@3.service",
-    "00_ptyd.service",
-]
-
-[service]
-cmd = "getty"
-args = ["3"]
-envs = { FERRION_LOGIN_SESSION = "1", FERRION_LOGIN_VT = "3" }
-type = "oneshot_async"
-"""
-
-[[files]]
-path = "/etc/login-session.toml"
-mode = 0o644
-data = """
-command = "/usr/bin/ferrion-wm"
-args = ["--config", "/etc/ferrion-wm/session.kdl"]
-
-[env]
-LIBGL_ALWAYS_SOFTWARE = "1"
-VK_DRIVER_FILES = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
-RUST_LOG = "ferrion_wm=info,niri=info,smithay=warn"
-"""
+session-probe = "source"
 
 [[files]]
 path = "/etc/ferrion-wm/session.kdl"
@@ -84,6 +36,10 @@ window-rule {
     clip-to-geometry true
 }
 binds {
+    Mod+T { spawn "/usr/bin/session-probe"; }
+    Mod+L { spawn "/usr/bin/sleep" "60"; }
+    Mod+Shift+Space { toggle-window-floating; }
+    Mod+Q { close-window; }
     Mod+Shift+E { quit skip-confirmation=true; }
 }
 """

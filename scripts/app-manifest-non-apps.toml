@@ -84,6 +84,9 @@ reason = "Base program launcher and test probe whose v1 profile stays until PFR1
 [non_app.ferrion-scope]
 reason = "Base file-access proxy daemon for scoped sessions."
 
+[non_app.ferrion-wm]
+reason = "Default Wayland compositor started by login for the user desktop session."
+
 [non_app.ffmpeg]
 reason = "Shared media decoding libraries and command-line tools."
 
@@ -122,6 +125,9 @@ reason = "Command-line localization tools and runtime library."
 
 [non_app.git]
 reason = "Command-line version control tool."
+
+[non_app.glycin]
+reason = "Sandboxed image decoding loader helpers invoked by Loupe."
 
 [non_app.gpu-probe-blob]
 reason = "In-OS test probe for GPU host-visible blob checks."
@@ -165,6 +171,12 @@ reason = "Terminal text editor command-line tool."
 [non_app.libgcc]
 reason = "Compiler runtime support library."
 
+[non_app.libffi]
+reason = "Foreign-function interface shared library used by Wayland and GLib."
+
+[non_app.libglvnd]
+reason = "OpenGL vendor-neutral dispatch library used by ferrion-wm."
+
 [non_app.libstdcxx]
 reason = "C++ standard runtime library."
 
@@ -203,6 +215,9 @@ reason = "In-OS test probe for raw-hardware lockdown checks."
 
 [non_app.math-bessel-probe]
 reason = "In-OS test probe for math library Bessel checks."
+
+[non_app.mesa]
+reason = "Software and Venus OpenGL/Vulkan graphics libraries used by ferrion-wm."
 
 [non_app.net-call-probe]
 reason = "In-OS test probe for network stack bounds checks."
@@ -320,6 +335,9 @@ reason = "Command-line process inspection utilities."
 
 [non_app.waitpid-probe]
 reason = "In-OS test probe for waitpid status checks."
+
+[non_app.xkeyboard-config]
+reason = "XKB keyboard layout data package used by ferrion-wm and Wayland clients."
 
 [non_app.zsh]
 reason = "Command-line shell."

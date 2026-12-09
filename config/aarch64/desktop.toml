@@ -1,0 +1,19 @@
+include = ["../desktop.toml"]
+
+[general]
+
+[packages]
+ferrion-wm = "ignore"
+mesa = "ignore"
+libglvnd = "ignore"
+
+[[files]]
+path = "/usr/lib/init.d/30_ferrion_session.service"
+data = ""
+
+[[files]]
+path = "/usr/lib/init.d/30_console_switch"
+data = """
+requires_weak 30_console.target
+inputd -A 2
+"""
