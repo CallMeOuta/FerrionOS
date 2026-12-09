@@ -54,6 +54,9 @@ reason = "In-OS test probe for epoll and poll readiness checks."
 [non_app.exec-handles-probe]
 reason = "In-OS test probe for exec runtime handle checks."
 
+[non_app.exec-pending-sig-probe]
+reason = "In-OS test probe for pending signal preservation across exec."
+
 [non_app.exec-sig-probe]
 reason = "In-OS test probe for signal disposition and mask inheritance across dynamic and static exec."
 

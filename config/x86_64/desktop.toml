@@ -93,6 +93,7 @@ update-index-probe = {}
 fork-filetable-probe = {}
 exec-handles-probe = {}
 exec-sig-probe = {}
+exec-pending-sig-probe = {}
 forcekill-wakeup-probe = {}
 sigkill-exit-probe = {}
 sigcont-probe = {}

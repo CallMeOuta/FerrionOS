@@ -14516,9 +14516,60 @@ def test_stack_info(vm, args):
     return False, f"failing variant(s)={','.join(bad_variants)} ({', '.join(bad_items)}, exit {status}){ctor_note}; see {vm.out / 'stack-info.txt'}"
 
 
+def test_exec_pending_sig(vm, args):
+    """Logs in as `root` and verifies via fenced_run that pending signals survive exec into static and dynamic children without carrying old allow bits, deliver once across dynamic startup, drop dead sibling-thread pending signals, obey explicit SIG_IGN and ADR 0058 SIGCONT, pass 50/50 SIGKILL/SIGSTOP controls, and that an init-started daemon receives SIGTERM."""
+    if not root_shell(vm, args.timeout):
+        return False, f"no root serial login within {args.timeout}s"
+    probe_cmd = (
+        "/usr/bin/exec-pending-sig-probe "
+        "/usr/bin/exec-pending-sig-probe "
+        "/usr/bin/exec-pending-sig-probe-static --with-controls"
+    )
+    p_status, p_out = fenced_run(vm, probe_cmd, 120, tag="exec-pending-sig", shell="bash")
+    init_cmd = (
+        'fb_pid=$(grep -m1 "/fbbootlogd$" /scheme/sys/iostat | cut -d: -f1); '
+        'if [ -n "$fb_pid" ] && kill -TERM "$fb_pid" 2>/dev/null; then '
+        'dead=0; for i in $(seq 1 30); do if ! kill -0 "$fb_pid" 2>/dev/null; then dead=1; break; fi; sleep 0.1; done; '
+        'if [ "$dead" = 1 ]; then echo "PASS init_daemon_sigterm pid=$fb_pid"; '
+        'else echo "FAIL init_daemon_sigterm pid=$fb_pid still_alive=1"; exit 1; fi; '
+        'else echo "FAIL init_daemon_sigterm pid=none"; exit 1; fi'
+    )
+    i_status, i_out = fenced_run(vm, init_cmd, 30, tag="init-sigterm", shell="bash")
+    out = p_out + "\n" + i_out
+    (vm.out / "exec-pending-sig.txt").write_text(out)
+    if p_status is None or i_status is None:
+        return False, f"exec-pending-sig check did not complete (probe={p_status}, init={i_status}); see {vm.out / 'exec-pending-sig.txt'}"
+    status = 0 if (p_status == 0 and i_status == 0) else 1
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    expected = (
+        "PASS row1_static_usr1_pending ",
+        "PASS row2_dyn_usr1_pending ",
+        "PASS row2b_dyn_single_delivery ",
+        "PASS row3_static_ign_cont ",
+        "PASS row3_dyn_ign_cont ",
+        "PASS row4_static_proc_vs_sibling ",
+        "PASS row4_dyn_proc_vs_sibling ",
+        "PASS row5a_static_dfl_ign_chld ",
+        "PASS row5a_dyn_dfl_ign_chld ",
+        "PASS row5b_static_dfl_ign_winch ",
+        "PASS row5b_dyn_dfl_ign_winch ",
+        "PASS row6_static_dfl_ign_cont_ppoll ",
+        "PASS row6_dyn_dfl_ign_cont_ppoll ",
+        "PASS sigkill_ctrl ",
+        "PASS sigstop_ctrl ",
+        "PASS init_daemon_sigterm ",
+    )
+    passed = [p for p in expected if any(line.startswith(p) for line in lines)]
+    failed = [line for line in lines if line.startswith("FAIL ")]
+    if status == 0 and len(passed) == len(expected) and not failed:
+        return True, f"16/16 exec-pending-sig rows passed (static+dyn pending USR1, single delivery, ign+cont, proc vs sibling, handled CHLD/WINCH/CONT across exec, 50/50 SIGKILL/SIGSTOP, init daemon SIGTERM); see {vm.out / 'exec-pending-sig.txt'}"
+    detail = " | ".join(failed[:6]) if failed else out.strip()[-240:]
+    return False, f"exit {status}, passed {len(passed)}/{len(expected)}: {detail}; see {vm.out / 'exec-pending-sig.txt'}"
+
+
 TESTS = {"boot": test_boot, "shells": test_shells, "logout": test_logout, "ls-loop": test_ls_loop,
          "signal-handle": test_signal_handle, "tiocsctty": test_tiocsctty, "sigwinch": test_sigwinch,
-         "exec-sig": test_exec_sig, "log-sink": test_log_sink,
+         "exec-sig": test_exec_sig, "exec-pending-sig": test_exec_pending_sig, "log-sink": test_log_sink,
          "login-file-scope": test_login_file_scope, "screenshots": test_screenshots,
          "tpm": test_tpm, "lockdown": test_lockdown, "login-namespace": test_login_namespace,
          "dev-parity": test_dev_parity, "firefox-headless": test_firefox_headless, "rand-seed": test_rand_seed,

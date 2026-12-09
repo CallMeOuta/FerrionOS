@@ -1,0 +1,15 @@
+[package]
+description = "Verifies pending signals survive exec without carrying old allow bits while dead sibling thread pending signals are dropped"
+
+[build]
+template = "custom"
+script = """
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -O2 -Wall -Wextra -Werror -pthread -static \
+    -o "${COOKBOOK_STAGE}/usr/bin/exec-pending-sig-probe-static" \
+    "${COOKBOOK_RECIPE}/exec-pending-sig-probe.c" ${LDFLAGS}
+DYNAMIC_INIT
+${CC} ${CFLAGS} -O2 -Wall -Wextra -Werror -pthread \
+    -o "${COOKBOOK_STAGE}/usr/bin/exec-pending-sig-probe" \
+    "${COOKBOOK_RECIPE}/exec-pending-sig-probe.c" ${LDFLAGS}
+"""

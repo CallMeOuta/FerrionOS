@@ -3587,16 +3587,44 @@ impl<'a> ProcScheme<'a> {
         Ok(())
     }
     fn on_sync_sigtctl(thread: &mut Thread) -> Result<()> {
+        const PENDING_WORD_MASK: u64 = 0xffff_ffff;
+        const STANDARD_SIGNAL_COUNT: usize = 32;
+
         log::trace!("Sync tctl {:?}", thread.pid);
         let sigcontrol_fd = thread.fd.dup(b"sighandler")?;
         let [tctl_off, _] = Self::real_tctl_pctl_intra_page_offsets(&sigcontrol_fd)?;
         log::trace!("read intra offsets");
-        thread
-            .sig_ctrl
-            .replace(Page::map(&sigcontrol_fd, 0, tctl_off)?);
+        let new_ctrl = Page::<Sigcontrol>::map(&sigcontrol_fd, 0, tctl_off)?;
+        if let Some(old_ctrl) = thread.sig_ctrl.replace(new_ctrl) {
+            let new_ref = thread.sig_ctrl.as_ref().unwrap();
+            assert_eq!(old_ctrl.sender_infos.len(), STANDARD_SIGNAL_COUNT);
+            assert_eq!(new_ref.sender_infos.len(), STANDARD_SIGNAL_COUNT);
+            let old_w0 = old_ctrl.word[0].load(Ordering::Acquire) & PENDING_WORD_MASK;
+            let old_w1 = old_ctrl.word[1].load(Ordering::Acquire) & PENDING_WORD_MASK;
+            let new_w0 = new_ref.word[0].load(Ordering::Acquire) & PENDING_WORD_MASK;
+            for sig_idx in 0..STANDARD_SIGNAL_COUNT {
+                let bit = 1_u64 << sig_idx;
+                if (old_w0 & bit) != 0 && (new_w0 & bit) == 0 {
+                    new_ref.sender_infos[sig_idx].store(
+                        old_ctrl.sender_infos[sig_idx].load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+            if old_w0 != 0 {
+                new_ref.word[0].fetch_or(old_w0, Ordering::Release);
+            }
+            if old_w1 != 0 {
+                new_ref.word[1].fetch_or(old_w1, Ordering::Release);
+            }
+        }
         Ok(())
     }
     fn on_sync_sigpctl(&mut self, pid: ProcessId) -> Result<()> {
+        const PENDING_WORD_MASK: u64 = 0xffff_ffff;
+        const STANDARD_SIGNAL_COUNT: usize = 32;
+        const TOTAL_SIGNAL_COUNT: usize = 64;
+
         log::trace!("Sync pctl {pid:?}");
         let mut proc = self
             .processes
@@ -3606,8 +3634,49 @@ impl<'a> ProcScheme<'a> {
         let any_thread = proc.threads.first().ok_or(Error::new(EINVAL))?;
         let sigcontrol_fd = any_thread.borrow().fd.dup(b"sighandler")?;
         let [_, pctl_off] = Self::real_tctl_pctl_intra_page_offsets(&sigcontrol_fd)?;
-        proc.sig_pctl
-            .replace(Page::map(&sigcontrol_fd, PAGE_SIZE, pctl_off)?);
+        let new_pctl = Page::<SigProcControl>::map(&sigcontrol_fd, PAGE_SIZE, pctl_off)?;
+        if let Some(old_pctl) = proc.sig_pctl.replace(new_pctl) {
+            let new_ref = proc.sig_pctl.as_ref().unwrap();
+            assert_eq!(old_pctl.sender_infos.len(), STANDARD_SIGNAL_COUNT);
+            assert_eq!(new_ref.sender_infos.len(), STANDARD_SIGNAL_COUNT);
+            let old_pending = old_pctl.pending.load(Ordering::Acquire);
+            let new_pending = new_ref.pending.load(Ordering::Acquire);
+            for sig_idx in 0..STANDARD_SIGNAL_COUNT {
+                let bit = 1_u64 << sig_idx;
+                if (old_pending & bit) != 0 && (new_pending & bit) == 0 {
+                    new_ref.sender_infos[sig_idx].store(
+                        old_pctl.sender_infos[sig_idx].load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+            if old_pending != 0 {
+                new_ref.pending.fetch_or(old_pending, Ordering::Release);
+            }
+            assert_eq!(new_ref.actions.len(), TOTAL_SIGNAL_COUNT);
+            let mut ign_mask = 0_u64;
+            for sig in 1..=TOTAL_SIGNAL_COUNT {
+                if new_ref.signal_will_ign(sig, false) {
+                    ign_mask |= sig_bit(sig);
+                }
+            }
+            if ign_mask != 0 {
+                new_ref.pending.fetch_and(!ign_mask, Ordering::Release);
+                let ign_w0 = ign_mask & PENDING_WORD_MASK;
+                let ign_w1 = (ign_mask >> 32) & PENDING_WORD_MASK;
+                for thread_rc in &proc.threads {
+                    let thread = thread_rc.borrow();
+                    if let Some(ref tctl) = thread.sig_ctrl {
+                        if ign_w0 != 0 {
+                            tctl.word[0].fetch_and(!ign_w0, Ordering::Release);
+                        }
+                        if ign_w1 != 0 {
+                            tctl.word[1].fetch_and(!ign_w1, Ordering::Release);
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
     fn on_sigdeq(&mut self, pid: ProcessId, payload: &mut [u8]) -> Result<()> {
