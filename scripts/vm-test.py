@@ -17482,6 +17482,27 @@ def test_glycin_load(args, out):
 OWN_IMAGE["glycin-load"] = test_glycin_load
 
 
+def run_wayland_apps_check(args, out):
+    """O2a: launches cosmic-{edit,term,files} and redox_installer_gui under ferrion-wm, tests wl_data_device clipboard roundtrip, and verifies ferrion-install-helper over sudo -S (use --config wm-session)."""
+    import o2a_wayland_apps
+    vm = None
+    try:
+        vm = VM(args, out)
+        return o2a_wayland_apps.run_wayland_apps(
+            vm,
+            args,
+            {
+                "root_shell": root_shell,
+                "run_status": run_status,
+                "sendkeys": sendkeys,
+                "settle": settle,
+            },
+        )
+    finally:
+        if vm is not None:
+            vm.close()
+
+
 def test_loupe_view(args, out):
     """Checks Loupe 51.2 on wm-session: 8 formats + arrow paging, 24 MP pipe-copy timing, and GSettings persistence (use --config wm-session)."""
     import loupe_view
@@ -17542,6 +17563,7 @@ def run_install_helper_identity_check(args, out):
 
 OWN_IMAGE["loupe-manifest"] = test_loupe_manifest
 OWN_IMAGE["install-helper-identity"] = run_install_helper_identity_check
+OWN_IMAGE["wayland-apps"] = run_wayland_apps_check
 OWN_IMAGE["hw-live"] = test_hw_live
 OWN_IMAGE["mpv-sound"] = test_mpv_sound
 OWN_IMAGE["mpv-window"] = test_mpv_window
