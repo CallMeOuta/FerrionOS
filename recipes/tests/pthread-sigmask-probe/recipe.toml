@@ -1,0 +1,15 @@
+[package]
+description = "Verifies a new thread starts with its creator's signal mask and receives no signal its creator blocks"
+
+[build]
+template = "custom"
+script = """
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -O2 -Wall -Wextra -Werror -pthread -static \
+    -o "${COOKBOOK_STAGE}/usr/bin/pthread-sigmask-probe-static" \
+    "${COOKBOOK_RECIPE}/pthread-sigmask-probe.c" ${LDFLAGS}
+DYNAMIC_INIT
+${CC} ${CFLAGS} -O2 -Wall -Wextra -Werror -pthread \
+    -o "${COOKBOOK_STAGE}/usr/bin/pthread-sigmask-probe" \
+    "${COOKBOOK_RECIPE}/pthread-sigmask-probe.c" ${LDFLAGS}
+"""

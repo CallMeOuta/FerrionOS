@@ -282,7 +282,7 @@ unsafe extern "C" fn new_thread_shim(
         unsafe {
             tcb.activate(None);
         }
-        redox_rt::signal::setup_sighandler(&tcb.os_specific, false);
+        redox_rt::signal::setup_sighandler_thread(&tcb.os_specific);
     }
 
     #[cfg(target_os = "redox")]

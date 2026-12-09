@@ -14980,9 +14980,40 @@ def test_exec_pending_sig(vm, args):
     return False, f"exit {status}, passed {len(passed)}/{len(expected)}: {detail}; see {vm.out / 'exec-pending-sig.txt'}"
 
 
+def test_pthread_sigmask(vm, args):
+    """A new thread starts with its creator's signal mask and receives no signal its creator blocks."""
+    if not root_shell(vm, args.timeout):
+        return False, f"no root serial login within {args.timeout}s"
+    d_st, d_out = fenced_run(vm, "/usr/bin/pthread-sigmask-probe dyn", 120, tag="pthread-sigmask-dyn", shell="bash")
+    s_st, s_out = fenced_run(vm, "/usr/bin/pthread-sigmask-probe-static static", 120, tag="pthread-sigmask-static", shell="bash")
+    out = d_out + "\n" + s_out
+    (vm.out / "pthread-sigmask.txt").write_text(out)
+    if d_st is None or s_st is None:
+        return False, f"pthread-sigmask check did not complete (dyn={d_st}, static={s_st}); see {vm.out / 'pthread-sigmask.txt'}"
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    expected = (
+        "PASS dyn_row1_blocked_usr1_kill ",
+        "PASS dyn_row2_blocked_usr2_handler ",
+        "PASS dyn_row3_sigwait_no_loss ",
+        "PASS dyn_row4_unblocked_ctrl ",
+        "PASS dyn_row5_mixed_mask ",
+        "PASS static_row1_blocked_usr1_kill ",
+        "PASS static_row2_blocked_usr2_handler ",
+        "PASS static_row3_sigwait_no_loss ",
+        "PASS static_row4_unblocked_ctrl ",
+        "PASS static_row5_mixed_mask ",
+    )
+    passed = [p for p in expected if any(line.startswith(p) for line in lines)]
+    failed = [line for line in lines if line.startswith("FAIL ")]
+    if d_st == 0 and s_st == 0 and len(passed) == len(expected) and not failed:
+        return True, f"10/10 pthread-sigmask rows passed (dyn+static blocked USR1 kill hammer, blocked USR2 handler+pending, 50/50 sigwait no-loss, unblocked ctrl, mixed mask); see {vm.out / 'pthread-sigmask.txt'}"
+    detail = " | ".join(failed[:6]) if failed else out.strip()[-240:]
+    return False, f"exit dyn={d_st} static={s_st}, passed {len(passed)}/{len(expected)}: {detail}; see {vm.out / 'pthread-sigmask.txt'}"
+
+
 TESTS = {"boot": test_boot, "shells": test_shells, "logout": test_logout, "ls-loop": test_ls_loop,
          "signal-handle": test_signal_handle, "tiocsctty": test_tiocsctty, "sigwinch": test_sigwinch,
-         "exec-sig": test_exec_sig, "exec-pending-sig": test_exec_pending_sig, "log-sink": test_log_sink,
+         "exec-sig": test_exec_sig, "exec-pending-sig": test_exec_pending_sig, "pthread-sigmask": test_pthread_sigmask, "log-sink": test_log_sink,
          "login-file-scope": test_login_file_scope, "screenshots": test_screenshots,
          "tpm": test_tpm, "lockdown": test_lockdown, "login-namespace": test_login_namespace,
          "dev-parity": test_dev_parity, "firefox-headless": test_firefox_headless, "rand-seed": test_rand_seed,

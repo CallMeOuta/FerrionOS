@@ -814,30 +814,24 @@ pub fn setup_sighandler_thread(tcb: &RtTcb) {
         .expect("failed to sync signal tctl");
 }
 
-pub fn setup_sighandler(tcb: &RtTcb, first_thread: bool) {
-    if first_thread {
-        let _guard = SIGACTIONS_LOCK.lock();
-        for (sig_idx, action) in PROC_CONTROL_STRUCT.actions.iter().enumerate() {
-            let sig = sig_idx + 1;
-            let bits = if matches!(sig, SIGTSTP | SIGTTIN | SIGTTOU) {
-                SigactionFlags::SIG_SPECIFIC
-            } else if matches!(sig, SIGCHLD | SIGCONT | SIGURG | SIGWINCH) {
-                SigactionFlags::IGNORED
-            } else {
-                SigactionFlags::empty()
-            };
-            action.first.store(
-                (u64::from(bits.bits()) << 32) | default_handler as *const () as u64,
-                Ordering::Relaxed,
-            );
-        }
+pub fn setup_sighandler(tcb: &RtTcb) {
+    let guard = SIGACTIONS_LOCK.lock();
+    for (sig_idx, action) in PROC_CONTROL_STRUCT.actions.iter().enumerate() {
+        let sig = sig_idx + 1;
+        let bits = if matches!(sig, SIGTSTP | SIGTTIN | SIGTTOU) {
+            SigactionFlags::SIG_SPECIFIC
+        } else if matches!(sig, SIGCHLD | SIGCONT | SIGURG | SIGWINCH) {
+            SigactionFlags::IGNORED
+        } else {
+            SigactionFlags::empty()
+        };
+        action.first.store(
+            (u64::from(bits.bits()) << 32) | default_handler as *const () as u64,
+            Ordering::Relaxed,
+        );
     }
+    drop(guard);
     setup_sighandler_thread(tcb);
-
-    if !first_thread {
-        // TODO: handle error
-        let _ = set_sigmask(Some(0), None);
-    }
 }
 pub type RtSigarea = RtTcb; // TODO
 pub fn current_setsighandler_struct() -> SetSighandlerData {

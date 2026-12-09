@@ -216,7 +216,7 @@ pub unsafe extern "C" fn relibc_start_v1(
         let is_dyn = !tcb.linker_ptr.is_null();
         #[cfg(target_os = "redox")]
         if !is_dyn {
-            redox_rt::signal::setup_sighandler(&tcb.os_specific, true);
+            redox_rt::signal::setup_sighandler(&tcb.os_specific);
         }
         is_dyn
     } else {

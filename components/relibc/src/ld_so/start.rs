@@ -434,7 +434,7 @@ fn stage2(
                     .expect("failed to move proc fd to upper table"),
                 ns_fd,
             );
-            redox_rt::signal::setup_sighandler(&tcb.os_specific, true);
+            redox_rt::signal::setup_sighandler(&tcb.os_specific);
         }
     }
 
