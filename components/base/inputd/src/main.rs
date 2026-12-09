@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
-use inputd::{ControlEvent, VtEvent, VtEventKind};
+use inputd::{CONSUMER_CALL_POLL_VT_ACTIVE, ControlEvent, VtEvent, VtEventKind};
 use libredox::errno::ESTALE;
 use libredox::Fd;
 use orbclient::{Event, EventOption};
@@ -44,6 +44,8 @@ enum Handle {
         /// is necessary.
         needs_handoff: bool,
         notified: bool,
+        track_vt_state: bool,
+        vt_state_changed: bool,
         vt: usize,
     },
     Display {
@@ -143,9 +145,10 @@ impl<'a> InputScheme<'a> {
             return;
         }
 
+        let old_active = self.active_vt;
         log::debug!(
             "switching from VT #{} to VT #{new_active}",
-            self.active_vt.unwrap_or(0)
+            old_active.unwrap_or(0)
         );
 
         self.send_vt_event_to_active_display(VtEvent {
@@ -154,6 +157,27 @@ impl<'a> InputScheme<'a> {
         });
 
         self.active_vt = Some(new_active);
+
+        let max_vts = self.vts.len();
+        let mut woken = 0usize;
+        for handle in self.handles.values_mut() {
+            if let Handle::Consumer {
+                vt,
+                track_vt_state,
+                vt_state_changed,
+                notified,
+                ..
+            } = handle
+            {
+                if *track_vt_state && (Some(*vt) == old_active || *vt == new_active) {
+                    woken += 1;
+                    assert!(woken <= max_vts);
+                    *vt_state_changed = true;
+                    *notified = false;
+                    self.has_new_events = true;
+                }
+            }
+        }
     }
 
     fn switch_keymap(&mut self, new_active: usize) {
@@ -251,6 +275,8 @@ impl SchemeSync for InputScheme<'_> {
                     pending: Vec::new(),
                     needs_handoff: false,
                     notified: false,
+                    track_vt_state: false,
+                    vt_state_changed: false,
                     vt,
                 }
             }
@@ -265,6 +291,8 @@ impl SchemeSync for InputScheme<'_> {
                     pending: Vec::new(),
                     needs_handoff: false,
                     notified: false,
+                    track_vt_state: false,
+                    vt_state_changed: false,
                     vt: 1,
                 }
             }
@@ -500,6 +528,36 @@ impl SchemeSync for InputScheme<'_> {
         Ok(buf.len())
     }
 
+    fn call(
+        &mut self,
+        id: usize,
+        payload: &mut [u8],
+        metadata: &[u64],
+        _ctx: &CallerCtx,
+    ) -> syscall::Result<usize> {
+        let active_vt = self.active_vt;
+        match self.handles.get_mut(id)? {
+            Handle::Consumer {
+                vt,
+                track_vt_state,
+                vt_state_changed,
+                ..
+            } => {
+                if metadata.first().copied() != Some(CONSUMER_CALL_POLL_VT_ACTIVE) {
+                    return Err(SysError::new(EINVAL));
+                }
+                *track_vt_state = true;
+                *vt_state_changed = false;
+                let active = usize::from(active_vt == Some(*vt));
+                if let Some(byte) = payload.first_mut() {
+                    *byte = active as u8;
+                }
+                Ok(active)
+            }
+            _ => Err(SysError::new(EOPNOTSUPP)),
+        }
+    }
+
     fn on_sendfd(
         &mut self,
         sendfd_request: &redox_scheme::SendFdRequest,
@@ -642,10 +700,11 @@ fn daemon(daemon: daemon::SchemeDaemon) -> anyhow::Result<()> {
                     events,
                     pending,
                     needs_handoff,
+                    vt_state_changed,
                     ref mut notified,
                     ..
                 } => {
-                    if (!*needs_handoff && pending.is_empty())
+                    if (!*needs_handoff && !*vt_state_changed && pending.is_empty())
                         || *notified
                         || !events.contains(EventFlags::EVENT_READ)
                     {

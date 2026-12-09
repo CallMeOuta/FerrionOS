@@ -7,7 +7,9 @@ use std::{mem, slice};
 use libredox::flag::{O_CLOEXEC, O_NONBLOCK, O_RDWR};
 use libredox::Fd;
 use orbclient::Event;
-use syscall::ESTALE;
+use syscall::{CallFlags, ESTALE};
+
+pub const CONSUMER_CALL_POLL_VT_ACTIVE: u64 = 1;
 
 fn read_to_slice<T: Copy>(
     file: BorrowedFd,
@@ -72,6 +74,17 @@ impl ConsumerHandle {
             Err(err) if err.errno() == ESTALE => Ok(ConsumerHandleEvent::Handoff),
             Err(err) => Err(err.into()),
         }
+    }
+
+    pub fn poll_vt_active(&self) -> io::Result<bool> {
+        let mut active = [0u8; 1];
+        let res = libredox::call::call_ro(
+            self.0.as_raw_fd() as usize,
+            &mut active,
+            CallFlags::empty(),
+            &[CONSUMER_CALL_POLL_VT_ACTIVE],
+        )?;
+        Ok(res != 0 || active[0] != 0)
     }
 }
 
