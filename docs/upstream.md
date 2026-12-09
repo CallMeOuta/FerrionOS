@@ -11,7 +11,6 @@ FerrionOS's four core trees (`components/kernel`, `components/relibc`, `componen
 | Crates the cookbook links: `pkgar`, `redox-pkg`, `redox_installer`, `redoxer` | Upstream GitLab, at the revisions in `Cargo.lock` | `Cargo.toml` |
 | Prebuilt cross toolchain (`PREFIX_BINARY=1`) | `https://static.redox-os.org/toolchain/` | `mk/prefix.mk` |
 | Prebuilt packages (`REPO_BINARY=1`, rule `binary`) | `https://static.redox-os.org/pkg` | `REMOTE_PKG_SOURCE` in `src/lib.rs` |
-| Packages the installer fetches when run without `--cookbook` (never through `make`, which always passes `--cookbook=.`) | `https://static.redox-os.org/pkg`, hard-coded | `Library::new_remote` in `src/installer.rs` and `remote_repo_build_id` in `src/bin/installer.rs` of the installer's fetched source (`recipes/core/installer`) |
 | Layer cache for the Podman image | `docker.io/redoxos/redox-base-<host arch>` | `PODMAN_CACHE_PATH` in `mk/podman.mk` |
 | `config.sub` for autotools ports | `gitlab.redox-os.org/redox-os/gnu-config` | `GNU_CONFIG_GET` in `src/cook/script.rs` |
 | U-Boot images for ARM boards | `gitlab.redox-os.org/Ivan/redox_firmware` | `mk/qemu.mk` |
