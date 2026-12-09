@@ -44,7 +44,22 @@ CURSOR_BOX_RADIUS_PX = 48
 CURSOR_MIN_DIFF_PIXELS = 4
 QMP_ABS_MAX = 32767
 MAX_CASES = 16
-EIGHT_K_MAX_HOSTMEM_DEFAULT = "1G"
+EIGHT_K_MAX_HOSTMEM_DEFAULT = None
+CONSOLE_POLL_LIMIT = 40
+CONSOLE_POLL_INTERVAL_S = 0.25
+CONSOLE_IDLE_MAX_BYTES = 1024 * 1024
+CONSOLE_1280_MIN_BYTES = 3 * 1024 * 1024
+CONSOLE_8K_MIN_BYTES = 120 * 1024 * 1024
+PS_ROW_RE = re.compile(
+    r"^\s*(\d+)\s+\d+\s+\d+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+([0-9.]+)\s+([KMGT]?B)\s+([0-9.]+)\s+([KMGT]?B)\s+(.+?)\s*$"
+)
+SIZE_UNIT_MULT = {
+    "B": 1,
+    "KB": 1024,
+    "MB": 1024 * 1024,
+    "GB": 1024 * 1024 * 1024,
+    "TB": 1024 * 1024 * 1024 * 1024,
+}
 
 FRAME_RE = re.compile(
     r"FERRION_FRAME\s+frame=(\d+)\s+started_us=(\d+)\s+completed_us=(\d+)\s+.*present_us=(\d+).*output=(\S+)"
@@ -522,6 +537,296 @@ def check_one_head(
     return record, problems
 
 
+def parse_ps_shared_bytes(ps_text):
+    shared = {}
+    for line in ps_text.splitlines():
+        m = PS_ROW_RE.match(line)
+        if not m:
+            continue
+        val = float(m.group(4))
+        unit = m.group(5)
+        name = Path(m.group(6).split()[0]).name
+        num_bytes = int(val * SIZE_UNIT_MULT[unit])
+        if name not in shared or num_bytes > shared[name]:
+            shared[name] = num_bytes
+    return shared
+
+
+def poll_ps_shared(vm, run_status, proc_name, pred):
+    last_shared = {}
+    for _ in range(CONSOLE_POLL_LIMIT):
+        st, ps_out = run_status(vm, "ps", 30)
+        if st == 0:
+            last_shared = parse_ps_shared_bytes(ps_out)
+            if proc_name in last_shared and pred(last_shared[proc_name]):
+                return last_shared, True
+        time.sleep(CONSOLE_POLL_INTERVAL_S)
+    return last_shared, False
+
+
+def console_has_drawn(frame):
+    bright = 0
+    non_ground = 0
+    total = 0
+    max_y = min(frame.height, max(200, frame.height // 4))
+    max_x = min(frame.width, max(640, frame.width // 2))
+    for gy in range(16):
+        y = max(0, min(max_y - 1, int(max_y * (gy + 0.5) / 16)))
+        for gx in range(24):
+            x = max(0, min(max_x - 1, int(max_x * (gx + 0.5) / 24)))
+            rgb = pixel(frame, x, y)
+            total += 1
+            if not near(rgb, GROUND):
+                non_ground += 1
+            if rgb[0] >= 120 or rgb[1] >= 120 or rgb[2] >= 120:
+                bright += 1
+    return {
+        "bright": bright,
+        "non_ground": non_ground,
+        "total": total,
+        "ok": bright >= 4 and non_ground >= 4,
+    }
+
+
+def check_live_vt_switch_console(vm, run_status, args, case_out, expected_size):
+    problems = []
+    rec = {}
+    ps_before, idle_ok = poll_ps_shared(
+        vm,
+        run_status,
+        "fbcond",
+        lambda b: b < CONSOLE_IDLE_MAX_BYTES,
+    )
+    rec["shared_before"] = {
+        "fbbootlogd": ps_before.get("fbbootlogd"),
+        "fbcond": ps_before.get("fbcond"),
+    }
+    if not idle_ok or ps_before.get("fbbootlogd", CONSOLE_IDLE_MAX_BYTES) >= CONSOLE_IDLE_MAX_BYTES:
+        problems.append(f"live-vt-switch: console not idle before switch: {rec['shared_before']}")
+
+    since_vt2 = vm.mark()
+    st_vt2, _ = run_status(vm, "inputd -A 2", 30)
+    ps_vt2, vt2_ok = poll_ps_shared(
+        vm,
+        run_status,
+        "fbcond",
+        lambda b: b >= CONSOLE_1280_MIN_BYTES,
+    )
+    run_status(
+        vm,
+        "/bin/bash -c '{ printf \"\\033[2J\\033[H\\033[7m\"; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do printf \"FERRION_CONSOLE_VT2_VISIBLE_BANNER_########################################\\r\\n\"; done; printf \"\\033[0m\"; } > /scheme/fbcon.2'",
+        30,
+    )
+    time.sleep(0.5)
+    vt2_frame = shot(vm, head=0)
+    vt2_frame.save_png(case_out / "live-vt2-console.png")
+    vt2_drawn = console_has_drawn(vt2_frame)
+    vt2_serial = vm.text(since_vt2)
+    rec["vt2"] = {
+        "switch_status": st_vt2,
+        "fbcond_shared": ps_vt2.get("fbcond"),
+        "allocated_ok": vt2_ok,
+        "vt_active_true_logged": "fbcond: vt_active=true" in vt2_serial,
+        "drawn": vt2_drawn,
+    }
+    if st_vt2 != 0 or not vt2_ok or not vt2_drawn["ok"] or not rec["vt2"]["vt_active_true_logged"]:
+        problems.append(f"live-vt-switch: VT2 console resume failed: {rec['vt2']}")
+
+    since_vt3 = vm.mark()
+    st_vt3, _ = run_status(vm, "inputd -A 3", 30)
+    ps_vt3, vt3_idle_ok = poll_ps_shared(
+        vm,
+        run_status,
+        "fbcond",
+        lambda b: b < CONSOLE_IDLE_MAX_BYTES,
+    )
+    outputs_vt3, alive_vt3 = query_wm_outputs(vm, run_status, args.timeout, case_out)
+    vt3_frame, vt3_size_ok = wait_scanout_size(vm, expected_size)
+    vt3_serial = vm.text(since_vt3)
+    rec["vt3"] = {
+        "switch_status": st_vt3,
+        "fbcond_shared": ps_vt3.get("fbcond"),
+        "released_ok": vt3_idle_ok,
+        "vt_active_false_logged": "fbcond: vt_active=false" in vt3_serial,
+        "wm_alive": alive_vt3,
+        "wm_mode": current_mode_tuple(outputs_vt3.get("Virtual-1", {})),
+        "scanout_ok": vt3_size_ok,
+        "scanout_size": [vt3_frame.width, vt3_frame.height],
+    }
+    if (
+        st_vt3 != 0
+        or not vt3_idle_ok
+        or not rec["vt3"]["vt_active_false_logged"]
+        or not alive_vt3
+        or not vt3_size_ok
+    ):
+        problems.append(f"live-vt-switch: VT3 restore failed: {rec['vt3']}")
+    return rec, problems
+
+
+def check_8k_console_handoff(vm, run_status, args, case_out):
+    problems = []
+    rec = {}
+    ps_boot, boot_idle_ok = poll_ps_shared(
+        vm,
+        run_status,
+        "fbcond",
+        lambda b: b < CONSOLE_IDLE_MAX_BYTES,
+    )
+    boot_serial = vm.text()
+    rec["boot_console"] = {
+        "fbbootlogd_shared": ps_boot.get("fbbootlogd"),
+        "fbcond_shared": ps_boot.get("fbcond"),
+        "fbbootlogd_idle": ps_boot.get("fbbootlogd", CONSOLE_IDLE_MAX_BYTES) < CONSOLE_IDLE_MAX_BYTES,
+        "fbcond_idle": boot_idle_ok,
+        "fbbootlogd_vt_active_false_logged": "fbbootlogd: vt_active=false" in boot_serial,
+        "fbcond_vt_active_false_logged": "fbcond: vt_active=false" in boot_serial,
+    }
+    if (
+        not rec["boot_console"]["fbbootlogd_idle"]
+        or not boot_idle_ok
+        or not rec["boot_console"]["fbbootlogd_vt_active_false_logged"]
+        or not rec["boot_console"]["fbcond_vt_active_false_logged"]
+    ):
+        problems.append(f"8k-console: boot console state failed: {rec['boot_console']}")
+
+    since_oom_vt2 = vm.mark()
+    st_oom_vt2, _ = run_status(vm, "inputd -A 2", 30)
+    time.sleep(1.5)
+    oom_serial = vm.text(since_oom_vt2)
+    _, ps_oom_text = run_status(vm, "ps", 30)
+    ps_oom = parse_ps_shared_bytes(ps_oom_text)
+    oom_fail_count = oom_serial.count("fbcond: resume failed (staying suspended):")
+    rec["live_8k_vt2_oom"] = {
+        "switch_status": st_oom_vt2,
+        "vt_active_true_logged": "fbcond: vt_active=true" in oom_serial,
+        "resume_failed_count": oom_fail_count,
+        "fbcond_alive": "fbcond" in ps_oom,
+        "fbcond_shared": ps_oom.get("fbcond"),
+    }
+    if (
+        st_oom_vt2 != 0
+        or not rec["live_8k_vt2_oom"]["vt_active_true_logged"]
+        or oom_fail_count != 1
+        or not rec["live_8k_vt2_oom"]["fbcond_alive"]
+        or ps_oom.get("fbcond", CONSOLE_IDLE_MAX_BYTES) >= CONSOLE_IDLE_MAX_BYTES
+    ):
+        problems.append(f"8k-console: live VT2 ENOMEM recovery failed: {rec['live_8k_vt2_oom']}")
+
+    since_back_vt3 = vm.mark()
+    st_back_vt3, _ = run_status(vm, "inputd -A 3", 30)
+    time.sleep(1.0)
+    back_vt3_serial = vm.text(since_back_vt3)
+    outputs_back, alive_back = query_wm_outputs(vm, run_status, args.timeout, case_out)
+    frame_back, size_back_ok = wait_scanout_size(vm, (7680, 4320))
+    rec["live_8k_vt3_restore"] = {
+        "switch_status": st_back_vt3,
+        "vt_active_false_logged": "fbcond: vt_active=false" in back_vt3_serial,
+        "wm_alive": alive_back,
+        "wm_mode": current_mode_tuple(outputs_back.get("Virtual-1", {})),
+        "scanout_ok": size_back_ok,
+        "scanout_size": [frame_back.width, frame_back.height],
+    }
+    if (
+        st_back_vt3 != 0
+        or not rec["live_8k_vt3_restore"]["vt_active_false_logged"]
+        or not alive_back
+        or not size_back_ok
+    ):
+        problems.append(f"8k-console: live VT3 restore failed: {rec['live_8k_vt3_restore']}")
+
+    since_stop = vm.mark()
+    run_status(
+        vm,
+        "/bin/bash -c 'if [ -f /tmp/ferrion-wm.pid ]; then read p < /tmp/ferrion-wm.pid; kill \"$p\" 2>/dev/null || true; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 \"$p\" 2>/dev/null || break; sleep 0.25; done; fi'",
+        60,
+    )
+    ps_vt2_8k, vt2_8k_ok = poll_ps_shared(
+        vm,
+        run_status,
+        "fbcond",
+        lambda b: b >= CONSOLE_8K_MIN_BYTES,
+    )
+    run_status(
+        vm,
+        "/bin/bash -c '{ printf \"\\033[2J\\033[H\\033[7m\"; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do printf \"FERRION_8K_CONSOLE_VT2_RECOVERED_############################################################\\r\\n\"; done; printf \"\\033[0m\"; } > /scheme/fbcon.2'",
+        30,
+    )
+    time.sleep(0.5)
+    vt2_8k_frame = shot(vm, head=0)
+    vt2_8k_frame.save_png(case_out / "8k-console-vt2.png")
+    vt2_8k_drawn = console_has_drawn(vt2_8k_frame)
+    stop_serial = vm.text(since_stop)
+    rec["stop_wm_vt2_console"] = {
+        "fbcond_shared": ps_vt2_8k.get("fbcond"),
+        "allocated_ok": vt2_8k_ok,
+        "vt_active_true_logged": "fbcond: vt_active=true" in stop_serial,
+        "resume_failed_count": stop_serial.count("fbcond: resume failed (staying suspended):"),
+        "scanout_size": [vt2_8k_frame.width, vt2_8k_frame.height],
+        "drawn": vt2_8k_drawn,
+    }
+    if (
+        not vt2_8k_ok
+        or not rec["stop_wm_vt2_console"]["vt_active_true_logged"]
+        or rec["stop_wm_vt2_console"]["resume_failed_count"] != 0
+        or [vt2_8k_frame.width, vt2_8k_frame.height] != [7680, 4320]
+        or not vt2_8k_drawn["ok"]
+    ):
+        problems.append(f"8k-console: VT2 8K console resume after stop failed: {rec['stop_wm_vt2_console']}")
+
+    since_second = vm.mark()
+    run_status(
+        vm,
+        "/bin/bash -c 'rm -f /tmp/ferrion-wm-session /tmp/ferrion-wm.pid /tmp/ferrion-wm.log; (/bin/bash /usr/lib/ferrion-wm-test-session </dev/null >/tmp/ferrion-wm-restart.log 2>&1 &)'",
+        30,
+    )
+    session_ready = False
+    for _ in range(CONSOLE_POLL_LIMIT):
+        st_sess, _ = run_status(vm, "test -s /tmp/ferrion-wm-session", 15)
+        if st_sess == 0:
+            session_ready = True
+            break
+        time.sleep(CONSOLE_POLL_INTERVAL_S)
+    second_outputs = {}
+    second_alive = False
+    if session_ready:
+        for _ in range(FRAME_POLL_LIMIT):
+            second_outputs, second_alive = query_wm_outputs(vm, run_status, 30, case_out)
+            if second_alive and current_mode_tuple(second_outputs.get("Virtual-1", {})) == (7680, 4320, 120000):
+                break
+            time.sleep(FRAME_POLL_INTERVAL_S)
+    ps_second, second_idle_ok = poll_ps_shared(
+        vm,
+        run_status,
+        "fbcond",
+        lambda b: b < CONSOLE_IDLE_MAX_BYTES,
+    )
+    second_frame, second_size_ok = wait_scanout_size(vm, (7680, 4320))
+    second_frame.save_png(case_out / "8k-second-handoff.png")
+    second_serial = vm.text(since_second)
+    v1_second = second_outputs.get("Virtual-1", {})
+    rec["second_handoff_8k"] = {
+        "wm_alive": second_alive,
+        "wm_mode": current_mode_tuple(v1_second),
+        "wm_scale": v1_second.get("logical", {}).get("scale"),
+        "fbcond_shared": ps_second.get("fbcond"),
+        "fbcond_released_ok": second_idle_ok,
+        "vt_active_false_logged": "fbcond: vt_active=false" in second_serial,
+        "scanout_ok": second_size_ok,
+        "scanout_size": [second_frame.width, second_frame.height],
+    }
+    if (
+        not second_alive
+        or rec["second_handoff_8k"]["wm_mode"] != (7680, 4320, 120000)
+        or rec["second_handoff_8k"]["wm_scale"] != 3.0
+        or not second_idle_ok
+        or not rec["second_handoff_8k"]["vt_active_false_logged"]
+        or not second_size_ok
+    ):
+        problems.append(f"8k-console: second 8K handoff failed: {rec['second_handoff_8k']}")
+    return rec, problems
+
+
 def run_wm_display_modes(
     args,
     out,
@@ -592,6 +897,17 @@ def run_wm_display_modes(
                         qmp_send,
                         scale_override=scale_override,
                     )
+                    if label == "qemu-default" and not probs:
+                        vt_rec, vt_probs = check_live_vt_switch_console(
+                            vm,
+                            run_status,
+                            args,
+                            std_out / label,
+                            expected_size,
+                        )
+                        rec["live_vt_switch"] = vt_rec
+                        probs.extend(vt_probs)
+                        rec["problems"] = probs
                     report["cases"][label] = rec
                     all_problems.extend(probs)
                     print(
@@ -650,6 +966,16 @@ def run_wm_display_modes(
                     qmp_send,
                     scale_override=scale_override,
                 )
+                if not probs:
+                    c8k_rec, c8k_probs = check_8k_console_handoff(
+                        vm,
+                        run_status,
+                        args,
+                        k8_out / label,
+                    )
+                    rec["console_handoff"] = c8k_rec
+                    probs.extend(c8k_probs)
+                    rec["problems"] = probs
                 rec["max_hostmem"] = eight_k_max_hostmem or "default(256M)"
                 rec["qemu_mem"] = eight_k_qemu_mem or "default(2048)"
                 report["cases"][label] = rec

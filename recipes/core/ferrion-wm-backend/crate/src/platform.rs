@@ -145,6 +145,38 @@ struct Cursor {
     shown: bool,
 }
 
+const MAX_HOSTMEM_WAIT_ATTEMPTS: usize = 20;
+const HOSTMEM_WAIT_STEP: Duration = Duration::from_millis(25);
+
+fn open_display_waiting_for_console(
+    input: &Consumer,
+    preference: PresentPreference,
+    requested: HashMap<String, RequestedOutput>,
+) -> io::Result<(Display, ActiveOutput)> {
+    let mut logged = false;
+    for attempt in 0..MAX_HOSTMEM_WAIT_ATTEMPTS {
+        assert!(attempt < MAX_HOSTMEM_WAIT_ATTEMPTS);
+        match Display::open(input, preference, requested.clone()) {
+            Ok(opened) => return Ok(opened),
+            Err(err)
+                if (err.kind() == io::ErrorKind::OutOfMemory
+                    || err.raw_os_error() == Some(libc::ENOMEM))
+                    && attempt + 1 < MAX_HOSTMEM_WAIT_ATTEMPTS =>
+            {
+                if !logged {
+                    logged = true;
+                    eprintln!(
+                        "ferrion-wm-backend: ENOMEM opening display; waiting for console framebuffer release"
+                    );
+                }
+                thread::sleep(HOSTMEM_WAIT_STEP);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::from_raw_os_error(libc::ENOMEM))
+}
+
 impl Backend {
     pub fn open() -> io::Result<Self> {
         Self::open_with_config(|| {}, PresentPreference::DirtyFb, HashMap::new())
@@ -170,7 +202,10 @@ impl Backend {
         let (consumer, inherited) = Consumer::open_or_inherited()?;
         let vt = consumer.vt();
         let input = Arc::new(consumer);
-        let (display, output) = Display::open(&input, preference, requested)?;
+        if !inherited {
+            ControlHandle::new()?.activate_vt(vt)?;
+        }
+        let (display, output) = open_display_waiting_for_console(&input, preference, requested)?;
         let (stop_reader, stop_writer) = stop_pipe()?;
         let (resume_reader, resume_writer) = nonblocking_pipe()?;
         let shared = Arc::new(Shared {
@@ -212,9 +247,6 @@ impl Backend {
             vt,
             display_generation: 0,
         };
-        if !inherited {
-            ControlHandle::new()?.activate_vt(vt)?;
-        }
         Ok(backend)
     }
 
