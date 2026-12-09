@@ -43,6 +43,7 @@ print(source["rev"])' "$recipe")
         work=$(mktemp -d "$root/build/drivers-lock.XXXXXX")
         trap 'rm -r "$work"' EXIT
         cp -r "$recipe/source/drivers" "$work/drivers"
+        cp -r "$recipe/source/vendor" "$work/vendor"
         patch_table "$root" > "$work/ferrion.toml"
         awk -v source="git+$url" '
             index($0, "source = \"" source) == 1 { next }

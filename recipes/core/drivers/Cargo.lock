@@ -1519,7 +1519,6 @@ dependencies = [
 [[package]]
 name = "redox-scheme"
 version = "0.13.0"
-source = "git+https://gitlab.redox-os.org/redox-os/redox-scheme.git#3514d5696fb8cbbe7d517d37d3074d7cd5cfdded"
 dependencies = [
  "libredox",
  "redox_syscall 0.9.5",

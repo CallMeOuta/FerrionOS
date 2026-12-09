@@ -19,3 +19,6 @@ graphics-ipc = { path = "../../../../components/base/graphics-ipc" }
 inputd = { path = "../../../../components/base/inputd" }
 libc = "0.2"
 libredox = "0.1.18"
+
+[patch."https://gitlab.redox-os.org/redox-os/redox-scheme.git"]
+redox-scheme = { path = "../../../../components/base/vendor/redox-scheme" }

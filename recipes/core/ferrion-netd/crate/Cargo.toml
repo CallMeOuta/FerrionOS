@@ -15,3 +15,6 @@ redox-scheme = { git = "https://gitlab.redox-os.org/redox-os/redox-scheme.git", 
 redox_syscall = { version = "0.9.5", features = ["std"] }
 scheme-utils = { path = "../../../../components/base/scheme-utils" }
 serde_json = "1"
+
+[patch."https://gitlab.redox-os.org/redox-os/redox-scheme.git"]
+redox-scheme = { path = "../../../../components/base/vendor/redox-scheme" }

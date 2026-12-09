@@ -3,7 +3,7 @@ description = "FerrionOS's drivers"
 
 [source]
 git = "https://github.com/CallMeOuta/ferrion-hardware.git"
-rev = "4e41b6d0251572e573c5551218fe1e366aaa8528"
+rev = "04737a3475b1801280dfaf68fb39e0ca0e1d32ec"
 
 [build]
 template = "custom"
@@ -13,6 +13,7 @@ dev-dependencies = [
 ]
 script = """
 rsync -a --delete "${COOKBOOK_SOURCE}/drivers/" "${COOKBOOK_BUILD}/drivers/"
+rsync -a --delete "${COOKBOOK_SOURCE}/vendor/" "${COOKBOOK_BUILD}/vendor/"
 cp "${COOKBOOK_RECIPE}/Cargo.lock" "${COOKBOOK_BUILD}/drivers/Cargo.lock"
 "${COOKBOOK_ROOT}/scripts/drivers-lock.sh" patch "${COOKBOOK_ROOT}" > "${COOKBOOK_BUILD}/ferrion.toml"
 "${COOKBOOK_MAKE}" -C "${COOKBOOK_BUILD}/drivers" install \

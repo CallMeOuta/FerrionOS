@@ -34,6 +34,7 @@ dropped = [".gitlab-ci.yml", ".gitlab", "ptyd/.gitlab-ci.yml"]
 [base.licenses]
 "LICENSE" = "cb46b697c3fd9d27d7bfe1b1ad48f8a58a284984504c6eb215ae2164538df7cb"
 "vendor/smoltcp/LICENSE-0BSD.txt" = "beb2cad88fab8447f7975564e21f9506e733e14c344836f146fa02e811216694"
+"vendor/redox-scheme/LICENSE" = "8d073a6a80d1ef2d2fc2bc6c809aa221161bf1906c76d4aeef55fd2b999d9413"
 
 [base.split]
 repository = "https://github.com/CallMeOuta/ferrion-hardware.git"
@@ -52,6 +53,11 @@ dropped = ["drivers/net/ixgbed"]
 path = "vendor/smoltcp"
 url = "https://static.crates.io/crates/smoltcp/smoltcp-0.14.0.crate"
 sha256 = "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f"
+
+[base.submodules."vendor/redox-scheme"]
+url = "https://gitlab.redox-os.org/redox-os/redox-scheme.git"
+rev = "3514d5696fb8cbbe7d517d37d3074d7cd5cfdded"
+tree = "43c904b2f82e85b3689da03054af248b8cffe87c"
 
 [redoxfs]
 url = "https://gitlab.redox-os.org/redox-os/redoxfs.git"
