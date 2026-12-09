@@ -507,6 +507,9 @@ __relibc_internal_sigentry_crit_second:
     ld t1, ({tcb_sc_off} + {sc_saved_ip})(t0)
     sd t1, ({tcb_sa_off} + {sa_tmp_ip})(t0)
 
+    li   t1, 1
+    sb   t1, ({tcb_sa_off} + {sa_last_sig_was_restart})(t0)
+
     // restore regs
     ld   t2, ({tcb_sa_off} + {sa_tmp_t2})(t0)
     ld   t3, ({tcb_sa_off} + {sa_tmp_t3})(t0)
@@ -515,6 +518,9 @@ __relibc_internal_sigentry_crit_second:
     // move saved t0 away from control as well
     mv   t1, t0
     ld   t0, ({tcb_sc_off} + {sc_saved_t0})(t0)
+
+    ld   gp, ({tcb_sa_off} + {sa_disable_signals_depth})(t1)
+    bnez gp, __relibc_internal_sigentry_crit_third
 
     // Re-enable signals. This code can be interrupted after this signal, so we need to define
     // 'crit_third'.
@@ -557,6 +563,8 @@ __relibc_internal_sigentry_crit_fifth:
     sa_tmp_rt_inf = const offset_of!(SigArea, tmp_rt_inf),
     sa_altstack_top = const offset_of!(SigArea, altstack_top),
     sa_altstack_bottom = const offset_of!(SigArea, altstack_bottom),
+    sa_disable_signals_depth = const offset_of!(SigArea, disable_signals_depth),
+    sa_last_sig_was_restart = const offset_of!(SigArea, last_sig_was_restart),
 
     pctl_off_actions = const offset_of!(SigProcControl, actions),
     inner = sym inner_c,

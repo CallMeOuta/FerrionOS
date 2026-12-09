@@ -400,10 +400,17 @@ asmfunction!(__relibc_internal_sigentry: ["
     // Spurious signal, i.e. all bitsets were 0 at the time they were checked
     clrex
 
+    mov w1, #1
+    strb w1, [x0, #{tcb_sa_off} + {sa_last_sig_was_restart}]
+
+    ldr x1, [x0, #{tcb_sa_off} + {sa_disable_signals_depth}]
+    cbnz x1, 71f
+
     ldr x1, [x0, #{tcb_sc_off} + {sc_flags}]
     and x1, x1, ~1
     str x1, [x0, #{tcb_sc_off} + {sc_flags}]
 
+71:
     ldp x1, x2, [x0, #{tcb_sa_off} + {sa_tmp_x1_x2}]
     ldp x3, x4, [x0, #{tcb_sa_off} + {sa_tmp_x3_x4}]
     ldp x5, x6, [x0, #{tcb_sa_off} + {sa_tmp_x5_x6}]
@@ -424,6 +431,8 @@ asmfunction!(__relibc_internal_sigentry: ["
     sa_tmp_rt_inf = const offset_of!(SigArea, tmp_rt_inf),
     sa_tmp_id_inf = const offset_of!(SigArea, tmp_id_inf),
     sa_pctl = const offset_of!(SigArea, pctl),
+    sa_disable_signals_depth = const offset_of!(SigArea, disable_signals_depth),
+    sa_last_sig_was_restart = const offset_of!(SigArea, last_sig_was_restart),
     sc_saved_pc = const offset_of!(Sigcontrol, saved_ip),
     sc_saved_x0 = const offset_of!(Sigcontrol, saved_archdep_reg),
     sc_sender_infos = const offset_of!(Sigcontrol, sender_infos),

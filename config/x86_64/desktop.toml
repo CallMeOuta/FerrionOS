@@ -98,6 +98,7 @@ forcekill-wakeup-probe = {}
 sigkill-exit-probe = {}
 sigcont-probe = {}
 spawn-failure-probe = {}
+spurious-sig-probe = {}
 tiocsctty-probe = {}
 thread-exit-handles-probe = {}
 dlopen-tls-probe = {}

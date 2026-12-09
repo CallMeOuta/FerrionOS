@@ -1,0 +1,14 @@
+[package]
+description = "Checks that redox-rt's spurious-signal trampoline path does not cause spurious EINTR on restartable syscalls"
+
+[build]
+template = "custom"
+dependencies = [
+    "relibc",
+]
+script = """
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+DYNAMIC_INIT
+${CC} ${CFLAGS} -O2 -Wall -Wextra -o "${COOKBOOK_STAGE}/usr/bin/spurious-sig-probe" \
+    "${COOKBOOK_RECIPE}/spurious-sig-probe.c" ${LDFLAGS} -lpthread
+"""

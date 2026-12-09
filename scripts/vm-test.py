@@ -3447,6 +3447,78 @@ SIGCONT_DELIVERY_INFO_CASES = (
 )
 
 
+def test_spurious_sig(vm, args):
+    """Checks that redox-rt's spurious-signal trampoline path does not cause spurious EINTR on restartable syscalls when another thread claims a process-directed signal."""
+    if not root_shell(vm, args.timeout):
+        return False, f"no root serial login within {args.timeout}s"
+
+    def read_load1():
+        try:
+            return float(Path("/proc/loadavg").read_text().split()[0])
+        except OSError:
+            return -1.0
+
+    load1_start = read_load1()
+    nice_val = os.nice(0)
+    probe_rc, probe_out = fenced_run(vm, "/usr/bin/spurious-sig-probe", 120, tag="spurious-sig", shell="bash")
+    load1_end = read_load1()
+    (vm.out / "spurious-sig.txt").write_text(probe_out)
+    if probe_rc is None:
+        return False, f"probe timed out (load1={load1_start:.2f}->{load1_end:.2f} nice={nice_val}); see {vm.out}"
+
+    rows = {}
+    for line in probe_out.splitlines():
+        idx = line.find("SPURIOUS-SIG-ROW ")
+        if idx == -1:
+            continue
+        payload = line[idx + len("SPURIOUS-SIG-ROW ") :].strip()
+        try:
+            rec = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        name = rec.get("row")
+        if name:
+            rows[name] = rec
+
+    unknown_cancel_warns = sum(
+        1 for line in vm.text(0).splitlines() if "Cancellation for unknown id" in line
+    )
+
+    summary = {
+        "rc": probe_rc,
+        "load1_start": load1_start,
+        "load1_end": load1_end,
+        "nice": nice_val,
+        "unknown_cancel_warns": unknown_cancel_warns,
+        "rows": rows,
+    }
+    (vm.out / "spurious-sig.json").write_text(json.dumps(summary, indent=2) + "\n")
+
+    read_row = rows.get("read")
+    if not read_row:
+        return False, f"missing read row (rc={probe_rc} load1={load1_start:.2f}->{load1_end:.2f} nice={nice_val}); see {vm.out}"
+
+    detail = (
+        f"read(rounds={read_row.get('rounds')}/{read_row.get('requested')} "
+        f"eintr_on_a={read_row.get('eintr_on_a')} "
+        f"handled_on_a={read_row.get('handled_on_a')} "
+        f"claimed_by_b={read_row.get('claimed_by_b')} "
+        f"b_polls={read_row.get('b_polls')} "
+        f"err={read_row.get('err')} "
+        f"elapsed_ms={read_row.get('elapsed_ms')}) "
+        f"unknown_cancel_warns={unknown_cancel_warns} "
+        f"load1={load1_start:.2f}->{load1_end:.2f} nice={nice_val} rc={probe_rc}; see {vm.out}"
+    )
+    ok = (
+        probe_rc == 0
+        and read_row.get("err") == 0
+        and read_row.get("rounds") == read_row.get("requested")
+        and read_row.get("eintr_on_a") == 0
+        and (read_row.get("claimed_by_b") or 0) > 0
+    )
+    return ok, detail
+
+
 def test_sigcont_delivery(vm, args):
     """Checks that SIG_DFL SIGCONT and stop-continue do not interrupt blocking syscalls or net-probe, preserves handled SIGCONT, WCONTINUED, sigaction discard, exec readback, and signal controls, and records informational sigwait/sigpending rows (use --config net-test)."""
     if not vm.wait_serial(r"login: ", args.timeout):
@@ -16224,6 +16296,7 @@ TESTS["exec-path"] = test_exec_path
 TESTS["daemon-continue"] = test_daemon_continue
 TESTS["relibc-signal-wait"] = test_relibc_signal_wait
 TESTS["sigcont-delivery"] = test_sigcont_delivery
+TESTS["spurious-sig"] = test_spurious_sig
 TESTS["firefox-js"] = test_firefox_js
 TESTS["fd-primitives"] = test_fd_primitives
 TESTS["foreign-call"] = test_foreign_call

@@ -489,14 +489,19 @@ __relibc_internal_sigentry_crit_second:
     mov rax, fs:[0] // load FS base
     // TODO: Use lahf/sahf rather than pushfq/popfq?
     lea rsp, [rax + {tcb_sc_off} + {sc_saved_rflags}]
-    popfq
-
-    // restore stack
-    mov rsp, fs:[{tcb_sa_off} + {sa_tmp_rsp}]
 
     // move saved RIP away from control, allowing arch_pre to save us if interrupted.
     mov rax, fs:[{tcb_sc_off} + {sc_saved_rip}]
     mov fs:[{tcb_sa_off} + {sa_tmp_rip}], rax
+
+    mov byte ptr fs:[{tcb_sa_off} + {sa_last_sig_was_restart}], 1
+    cmp qword ptr fs:[{tcb_sa_off} + {sa_disable_signals_depth}], 0
+    jne 71f
+
+    popfq
+
+    // restore stack
+    mov rsp, fs:[{tcb_sa_off} + {sa_tmp_rsp}]
 
     // restore regs
     mov rax, fs:[{tcb_sa_off} + {sa_tmp_rax}]
@@ -508,6 +513,13 @@ __relibc_internal_sigentry_crit_second:
 
     .globl __relibc_internal_sigentry_crit_third
 __relibc_internal_sigentry_crit_third:
+    jmp qword ptr fs:[{tcb_sa_off} + {sa_tmp_rip}]
+
+71:
+    popfq
+    mov rsp, fs:[{tcb_sa_off} + {sa_tmp_rsp}]
+    mov rax, fs:[{tcb_sa_off} + {sa_tmp_rax}]
+    mov rdx, fs:[{tcb_sa_off} + {sa_tmp_rdx}]
     jmp qword ptr fs:[{tcb_sa_off} + {sa_tmp_rip}]
 "] <= [
     inner = sym inner_c,
@@ -528,6 +540,8 @@ __relibc_internal_sigentry_crit_third:
     sa_tmp_ymm_hi = const (offset_of!(SigArea, ymm_regs) + offset_of!(YmmRegs, upper)),
     sa_altstack_top = const offset_of!(SigArea, altstack_top),
     sa_altstack_bottom = const offset_of!(SigArea, altstack_bottom),
+    sa_disable_signals_depth = const offset_of!(SigArea, disable_signals_depth),
+    sa_last_sig_was_restart = const offset_of!(SigArea, last_sig_was_restart),
     sc_saved_rflags = const offset_of!(Sigcontrol, saved_archdep_reg),
     sc_saved_rip = const offset_of!(Sigcontrol, saved_ip),
     sc_word = const offset_of!(Sigcontrol, word),
