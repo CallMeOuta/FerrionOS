@@ -8,7 +8,7 @@ description = "Checks rustls TLS 1.3 and X25519MLKEM768 policy negotiation"
 
 [dependencies]
 ferrion-rustls-policy = { path = "../../../core/ferrion-rustls-policy/crate" }
-rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1.14.0", default-features = false, features = ["std"] }
 
 [patch.crates-io]

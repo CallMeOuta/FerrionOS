@@ -8,7 +8,7 @@ description = "FerrionOS TLS 1.3 and X25519MLKEM768 rustls CryptoProvider"
 
 [dependencies]
 ml-kem = { version = "=0.3.3", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
-rustls = { version = "0.23.45", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 zeroize = { version = "1.8.1", default-features = false }
 
 [patch.crates-io]
