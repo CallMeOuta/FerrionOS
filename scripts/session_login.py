@@ -4,9 +4,17 @@ import re
 import time
 
 
+CURSOR_EVENT_RE = re.compile(r"FERRION_CURSOR\s+read_us=(\d+)\s+completed_us=(\d+)\s+x=(-?\d+)\s+y=(-?\d+)")
+
+
 def context_owners(vm, run_status, pattern):
     _, output = run_status(vm, f"grep '{pattern}' /scheme/sys/context")
     return [int(m) for m in re.findall(rf"(?m)^\s*\d+\s+(\d+)\s.*{re.escape(pattern)}\b", output)]
+
+
+def read_cursor_positions(vm, run_status, log_path):
+    _, output = run_status(vm, f"grep 'FERRION_CURSOR' {log_path}")
+    return [(int(m.group(3)), int(m.group(4))) for m in CURSOR_EVENT_RE.finditer(output)]
 
 
 def extract_probe_value(text, key):
@@ -116,32 +124,63 @@ def run_session_login(vm, args, helpers):
         session_frame.save_png(vm.out / "session.png")
 
     if qmp is not None and session_frame is not None:
-        qmp("input-send-event", {"events": [
-            {"type": "abs", "data": {"axis": "x", "value": 6000}},
-            {"type": "abs", "data": {"axis": "y", "value": 6000}},
-        ]})
-        time.sleep(0.5)
-        pointer_a = settle(vm, 5, still=0.8)
-        pointer_a.save_png(vm.out / "pointer-1.png")
-        motion_times_ms = []
-        for step in range(5):
-            t0 = time.monotonic()
+        if has_virtio:
+            cursor_before = read_cursor_positions(vm, run_status, session_log)
             qmp("input-send-event", {"events": [
-                {"type": "abs", "data": {"axis": "x", "value": 10000 + step * 3000}},
-                {"type": "abs", "data": {"axis": "y", "value": 10000 + step * 2000}},
+                {"type": "abs", "data": {"axis": "x", "value": 6000}},
+                {"type": "abs", "data": {"axis": "y", "value": 6000}},
             ]})
-            time.sleep(0.15)
-            motion_times_ms.append(round((time.monotonic() - t0) * 1000.0, 2))
-        pointer_b = settle(vm, 5, still=0.8)
-        pointer_b.save_png(vm.out / "pointer-2.png")
-        diff_pixels = sum(
-            1 for i in range(0, min(len(pointer_a.rgb), len(pointer_b.rgb)), 3)
-            if pointer_a.rgb[i:i + 3] != pointer_b.rgb[i:i + 3]
-        )
-        record["pointer_motion_diff_pixels"] = diff_pixels
-        record["pointer_motion_steps_ms"] = motion_times_ms
-        if not has_virtio and diff_pixels == 0:
-            problems.append("QMP pointer motion changed zero pixels on screen (software cursor not drawn or did not move)")
+            time.sleep(0.5)
+            motion_times_ms = []
+            for step in range(5):
+                t0 = time.monotonic()
+                qmp("input-send-event", {"events": [
+                    {"type": "abs", "data": {"axis": "x", "value": 10000 + step * 3000}},
+                    {"type": "abs", "data": {"axis": "y", "value": 10000 + step * 2000}},
+                ]})
+                time.sleep(0.15)
+                motion_times_ms.append(round((time.monotonic() - t0) * 1000.0, 2))
+            time.sleep(0.5)
+            cursor_after = read_cursor_positions(vm, run_status, session_log)
+            new_positions = cursor_after[len(cursor_before):]
+            distinct = list(dict.fromkeys(new_positions))
+            record["pointer_check_mode"] = "hardware-cursor-plane"
+            record["pointer_cursor_plane_events"] = len(new_positions)
+            record["pointer_cursor_plane_positions"] = [list(p) for p in distinct]
+            record["pointer_motion_steps_ms"] = motion_times_ms
+            if len(distinct) < 2 or distinct[-1][0] <= distinct[0][0] or distinct[-1][1] <= distinct[0][1]:
+                problems.append(
+                    f"QMP pointer motion did not advance hardware cursor plane in {session_log} "
+                    f"(saw {distinct})"
+                )
+        else:
+            qmp("input-send-event", {"events": [
+                {"type": "abs", "data": {"axis": "x", "value": 6000}},
+                {"type": "abs", "data": {"axis": "y", "value": 6000}},
+            ]})
+            time.sleep(0.5)
+            pointer_a = settle(vm, 5, still=0.8)
+            pointer_a.save_png(vm.out / "pointer-1.png")
+            motion_times_ms = []
+            for step in range(5):
+                t0 = time.monotonic()
+                qmp("input-send-event", {"events": [
+                    {"type": "abs", "data": {"axis": "x", "value": 10000 + step * 3000}},
+                    {"type": "abs", "data": {"axis": "y", "value": 10000 + step * 2000}},
+                ]})
+                time.sleep(0.15)
+                motion_times_ms.append(round((time.monotonic() - t0) * 1000.0, 2))
+            pointer_b = settle(vm, 5, still=0.8)
+            pointer_b.save_png(vm.out / "pointer-2.png")
+            diff_pixels = sum(
+                1 for i in range(0, min(len(pointer_a.rgb), len(pointer_b.rgb)), 3)
+                if pointer_a.rgb[i:i + 3] != pointer_b.rgb[i:i + 3]
+            )
+            record["pointer_check_mode"] = "software-cursor-screendump"
+            record["pointer_motion_diff_pixels"] = diff_pixels
+            record["pointer_motion_steps_ms"] = motion_times_ms
+            if diff_pixels == 0:
+                problems.append("QMP pointer motion changed zero pixels on screen (software cursor not drawn or did not move)")
 
     _, rt_stat = run_status(vm, f"ls -ld {runtime_dir}")
     record["runtime_dir_stat"] = rt_stat.strip()
