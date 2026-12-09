@@ -5088,6 +5088,13 @@ def run_wm_display_modes(args, out):
     return check(args, out, VM, ROOT, root_shell, login, run_status)
 
 
+def run_wm_display_revert(args, out):
+    """Tests R4c/SK12 15-second compositor display-revert timer, keep/revert actions, chained changes, off rescue, hotplug disconnect, and legacy IPC compatibility."""
+    from wm_display_revert import run_wm_display_revert as check
+
+    return check(args, out, VM, root_shell, run_status, login, ROOT)
+
+
 def run_wm_input_flood(args, out):
     """Tests Issue 08 input queue overflow resilience under 4K pointer flood and high-water key burst."""
     from wm_input_flood import run_wm_input_flood as check
@@ -16398,6 +16405,7 @@ OWN_IMAGE["display-edid-override"] = run_display_edid_override
 OWN_IMAGE["display-mode-policy"] = run_display_mode_policy
 OWN_IMAGE["display-pacing"] = run_display_pacing
 OWN_IMAGE["wm-display-modes"] = run_wm_display_modes
+OWN_IMAGE["wm-display-revert"] = run_wm_display_revert
 OWN_IMAGE["wm-input-flood"] = run_wm_input_flood
 OWN_IMAGE["gpu-heads"] = run_gpu_heads
 OWN_IMAGE["desktop-gpu"] = run_desktop_gpu

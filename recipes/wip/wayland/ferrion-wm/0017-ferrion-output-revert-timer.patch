@@ -1,0 +1,537 @@
+From: CallMeOuta <105896574+CallMeOuta@users.noreply.github.com>
+Subject: [PATCH] ferrion: Add opt-in compositor display-revert timer (SK12)
+
+Add an opt-in revert_after_secs (1..=60, default 15) field on
+Request::Output with serde(default) so older JSON clients stay wire-
+compatible, a matching --revert-after <SECONDS> flag on ferrion-wm msg
+output, and keep/revert OutputAction variants. Plain IPC changes
+without --revert-after stay unaffected and disarm any pending timer on
+that output.
+
+Snapshot the output's confirmed config.outputs entry before the first
+unconfirmed change (preserving that snapshot across chained unconfirmed
+changes), bound pending reverts at MAX_PENDING_OUTPUT_REVERTS
+(ferrion_wm_backend::MAX_OUTPUTS = 8), cancel all timers on disk output
+config reload, drop and restore the snapshot on hotplug disconnect, and
+restore config.outputs before reload_output_config so reverts during
+ChangePending handoffs still restore cleanly for reopen.
+---
+--- a/niri-ipc/src/lib.rs
++++ b/niri-ipc/src/lib.rs
+@@ -99,6 +99,8 @@
+         output: String,
+         /// Configuration to apply.
+         action: OutputAction,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        revert_after_secs: Option<u32>,
+     },
+     /// Start continuously receiving events from the compositor.
+     ///
+@@ -1326,8 +1328,14 @@
+         #[cfg_attr(feature = "clap", arg())]
+         max_bpc: MaxBpc,
+     },
++    Keep,
++    Revert,
+ }
+ 
++pub const DEFAULT_OUTPUT_REVERT_SECS: u32 = 15;
++pub const MIN_OUTPUT_REVERT_SECS: u32 = 1;
++pub const MAX_OUTPUT_REVERT_SECS: u32 = 60;
++
+ /// Output mode to set.
+ #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+ #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+@@ -2417,6 +2425,24 @@
+             _ => Ok(()),
+         }
+     }
++
++    pub fn validate_revert_after(&self, revert_after_secs: Option<u32>) -> Result<(), String> {
++        let Some(secs) = revert_after_secs else {
++            return Ok(());
++        };
++        ensure!(
++            !matches!(self, OutputAction::Keep | OutputAction::Revert),
++            "revert_after_secs cannot be combined with keep or revert"
++        );
++        ensure!(
++            (MIN_OUTPUT_REVERT_SECS..=MAX_OUTPUT_REVERT_SECS).contains(&secs),
++            "revert_after_secs {} must be in {}..={}",
++            secs,
++            MIN_OUTPUT_REVERT_SECS,
++            MAX_OUTPUT_REVERT_SECS
++        );
++        Ok(())
++    }
+ }
+ 
+ fn default_true() -> bool {
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -98,6 +98,12 @@
+     Output {
+         #[arg(help = "Output name; use ferrion-wm msg outputs to list outputs.")]
+         output: String,
++        #[arg(
++            long,
++            value_name = "SECONDS",
++            help = "Revert the change after SECONDS (1..=60, e.g. 15) unless confirmed with keep."
++        )]
++        revert_after: Option<u32>,
+         /// Configuration to apply.
+         #[command(subcommand)]
+         action: OutputAction,
+--- a/src/ipc/client.rs
++++ b/src/ipc/client.rs
+@@ -37,9 +37,14 @@
+         Msg::PickWindow => Request::PickWindow,
+         Msg::PickColor => Request::PickColor,
+         Msg::Action { action } => Request::Action(action.clone()),
+-        Msg::Output { output, action } => Request::Output {
++        Msg::Output {
++            output,
++            revert_after,
++            action,
++        } => Request::Output {
+             output: output.clone(),
+             action: action.clone(),
++            revert_after_secs: *revert_after,
+         },
+         Msg::Workspaces => Request::Workspaces,
+         Msg::Windows => Request::Windows,
+--- a/src/ipc/server.rs
++++ b/src/ipc/server.rs
+@@ -16,11 +16,10 @@
+ use directories::BaseDirs;
+ use futures_util::io::{AsyncReadExt, BufReader};
+ use futures_util::{select_biased, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, FutureExt as _};
+-use niri_config::OutputName;
+ use niri_ipc::state::{EventStreamState, EventStreamStatePart as _};
+ use niri_ipc::{
+-    Action, Event, KeyboardLayouts, OutputConfigChanged, Overview, Reply, Request, Response,
+-    Timestamp, WindowLayout, Workspace,
++    Action, Event, KeyboardLayouts, Overview, Reply, Request, Response, Timestamp, WindowLayout,
++    Workspace,
+ };
+ use smithay::backend::input::InputTime;
+ use smithay::desktop::layer_map_for_output;
+@@ -404,25 +403,25 @@
+             let _ = rx.recv().await;
+             Response::Handled
+         }
+-        Request::Output { output, action } => {
++        Request::Output {
++            output,
++            action,
++            revert_after_secs,
++        } => {
+             action.validate()?;
++            action.validate_revert_after(revert_after_secs)?;
+ 
+-            let ipc_outputs = ctx.ipc_outputs.lock().unwrap();
+-            let found = ipc_outputs
+-                .values()
+-                .any(|o| OutputName::from_ipc_output(o).matches(&output));
+-            let response = if found {
+-                OutputConfigChanged::Applied
+-            } else {
+-                OutputConfigChanged::OutputWasMissing
+-            };
+-            drop(ipc_outputs);
+-
++            let (tx, rx) = async_channel::bounded(1);
+             ctx.event_loop.insert_idle(move |state| {
+-                state.apply_transient_output_config(&output, action);
++                let res = state.apply_transient_output_config(&output, action, revert_after_secs);
++                let _ = tx.send_blocking(res);
+             });
++            let result = rx
++                .recv()
++                .await
++                .map_err(|_| String::from("error applying output config"))??;
+ 
+-            Response::OutputConfigChanged(response)
++            Response::OutputConfigChanged(result)
+         }
+         Request::FocusedOutput => {
+             let (tx, rx) = async_channel::bounded(1);
+--- a/src/niri.rs
++++ b/src/niri.rs
+@@ -428,6 +428,7 @@
+     pub pointer_contents: PointContents,
+     pub pointer_visibility: PointerVisibility,
+     pub pointer_inactivity_timer: Option<RegistrationToken>,
++    pub pending_output_reverts: Vec<PendingOutputRevert>,
+     /// Whether the pointer inactivity timer got reset this event loop iteration.
+     ///
+     /// Used for limiting the reset to once per iteration, so that it's not spammed with high
+@@ -527,6 +528,18 @@
+     pub offset: Point<i32, Logical>,
+ }
+ 
++pub struct PendingOutputRevert {
++    pub key: String,
++    pub match_name: OutputName,
++    pub previous: Option<niri_config::Output>,
++    pub token: RegistrationToken,
++}
++
++#[cfg(feature = "ferrion")]
++const MAX_PENDING_OUTPUT_REVERTS: usize = ferrion_wm_backend::MAX_OUTPUTS;
++#[cfg(not(feature = "ferrion"))]
++const MAX_PENDING_OUTPUT_REVERTS: usize = 8;
++
+ pub struct OutputState {
+     pub global: GlobalId,
+     pub frame_clock: FrameClock,
+@@ -1926,10 +1939,15 @@
+         *old_config = config;
+ 
++        let cancel_output_reverts = preserved_output_config.is_none();
+         if let Some(outputs) = preserved_output_config {
+             old_config.outputs = outputs;
+         }
+ 
+         // Release the borrow.
+         drop(old_config);
++
++        if cancel_output_reverts {
++            self.niri.cancel_all_pending_output_reverts();
++        }
+ 
+         // Now with a &mut self we can reload the xkb config.
+@@ -2151,8 +2169,29 @@
+         fun(config);
+     }
+ 
+-    pub fn apply_transient_output_config(&mut self, name: &str, action: niri_ipc::OutputAction) {
+-        self.modify_output_config(name, move |config| match action {
++    fn resolve_output_name(&mut self, name: &str) -> (OutputName, bool) {
++        if let Some(output) = self.niri.output_by_name_match(name) {
++            return (output.user_data().get::<OutputName>().unwrap().clone(), true);
++        }
++        if let Some(output_name) = self.backend.disconnected_connector_name(name) {
++            return (output_name, true);
++        }
++        (
++            OutputName {
++                connector: name.to_owned(),
++                make: None,
++                model: None,
++                serial: None,
++            },
++            false,
++        )
++    }
++
++    fn apply_output_action_to_config(
++        config: &mut niri_config::Output,
++        action: niri_ipc::OutputAction,
++    ) {
++        match action {
+             niri_ipc::OutputAction::Off => config.off = true,
+             niri_ipc::OutputAction::On => config.off = false,
+             niri_ipc::OutputAction::Mode { mode } => {
+@@ -2182,7 +2217,6 @@
+                 hsync_polarity,
+                 vsync_polarity,
+             } => {
+-                // Do not reset config.mode to None since it's used as a fallback.
+                 config.modeline = Some(niri_config::output::Modeline {
+                     clock,
+                     hdisplay,
+@@ -2223,9 +2257,143 @@
+                 }
+             }
+             niri_ipc::OutputAction::MaxBpc { max_bpc } => config.max_bpc = Some(MaxBpc(max_bpc)),
+-        });
++            niri_ipc::OutputAction::Keep | niri_ipc::OutputAction::Revert => unreachable!(),
++        }
++    }
+ 
++    pub fn revert_pending_output_config(&mut self, key: &str, reason: &str) -> bool {
++        let Some(pos) = self
++            .niri
++            .pending_output_reverts
++            .iter()
++            .position(|entry| entry.key == key)
++        else {
++            return false;
++        };
++        let pending = self.niri.pending_output_reverts.remove(pos);
++        self.niri.event_loop.remove(pending.token);
++        self.niri
++            .restore_output_config_entry(&pending.match_name, pending.previous);
++        assert!(
++            !self
++                .niri
++                .pending_output_reverts
++                .iter()
++                .any(|entry| entry.key == key)
++        );
++        info!(
++            "FERRION_OUTPUT_REVERT output={} reason={reason}",
++            pending.key
++        );
+         self.reload_output_config();
++        true
++    }
++
++    pub fn apply_transient_output_config(
++        &mut self,
++        name: &str,
++        action: niri_ipc::OutputAction,
++        revert_after_secs: Option<u32>,
++    ) -> Result<niri_ipc::OutputConfigChanged, String> {
++        let (match_name, found) = self.resolve_output_name(name);
++        let key = match_name.connector.clone();
++
++        match action {
++            niri_ipc::OutputAction::Keep => {
++                if !found {
++                    return Ok(niri_ipc::OutputConfigChanged::OutputWasMissing);
++                }
++                if let Some(pos) = self
++                    .niri
++                    .pending_output_reverts
++                    .iter()
++                    .position(|entry| entry.key == key)
++                {
++                    let pending = self.niri.pending_output_reverts.remove(pos);
++                    self.niri.event_loop.remove(pending.token);
++                }
++                return Ok(niri_ipc::OutputConfigChanged::Applied);
++            }
++            niri_ipc::OutputAction::Revert => {
++                if !found {
++                    return Ok(niri_ipc::OutputConfigChanged::OutputWasMissing);
++                }
++                self.revert_pending_output_config(&key, "explicit");
++                return Ok(niri_ipc::OutputConfigChanged::Applied);
++            }
++            _ => {}
++        }
++
++        if let Some(secs) = revert_after_secs {
++            if !found {
++                return Ok(niri_ipc::OutputConfigChanged::OutputWasMissing);
++            }
++            let existing_pos = self
++                .niri
++                .pending_output_reverts
++                .iter()
++                .position(|entry| entry.key == key);
++            if existing_pos.is_none()
++                && self.niri.pending_output_reverts.len() >= MAX_PENDING_OUTPUT_REVERTS
++            {
++                return Err(format!(
++                    "pending output revert limit ({MAX_PENDING_OUTPUT_REVERTS}) reached"
++                ));
++            }
++            let previous = if let Some(pos) = existing_pos {
++                let pending = self.niri.pending_output_reverts.remove(pos);
++                self.niri.event_loop.remove(pending.token);
++                pending.previous
++            } else {
++                self.niri.config.borrow().outputs.find(&match_name).cloned()
++            };
++
++            self.modify_output_config(name, move |config| {
++                Self::apply_output_action_to_config(config, action);
++            });
++            self.reload_output_config();
++
++            let timer_key = key.clone();
++            let token = self
++                .niri
++                .event_loop
++                .insert_source(
++                    Timer::from_duration(Duration::from_secs(u64::from(secs))),
++                    move |_, _, state| {
++                        state.revert_pending_output_config(&timer_key, "timeout");
++                        TimeoutAction::Drop
++                    },
++                )
++                .map_err(|err| format!("failed to schedule output revert timer: {err}"))?;
++            assert!(self.niri.pending_output_reverts.len() < MAX_PENDING_OUTPUT_REVERTS);
++            self.niri.pending_output_reverts.push(PendingOutputRevert {
++                key,
++                match_name,
++                previous,
++                token,
++            });
++            assert!(self.niri.pending_output_reverts.len() <= MAX_PENDING_OUTPUT_REVERTS);
++            return Ok(niri_ipc::OutputConfigChanged::Applied);
++        }
++
++        if let Some(pos) = self
++            .niri
++            .pending_output_reverts
++            .iter()
++            .position(|entry| entry.key == key)
++        {
++            let pending = self.niri.pending_output_reverts.remove(pos);
++            self.niri.event_loop.remove(pending.token);
++        }
++        self.modify_output_config(name, move |config| {
++            Self::apply_output_action_to_config(config, action);
++        });
++        self.reload_output_config();
++        Ok(if found {
++            niri_ipc::OutputConfigChanged::Applied
++        } else {
++            niri_ipc::OutputConfigChanged::OutputWasMissing
++        })
+     }
+ 
+     pub fn refresh_ipc_outputs(&mut self) {
+@@ -3010,6 +3178,7 @@
+             pointer_contents: PointContents::default(),
+             pointer_visibility: PointerVisibility::Visible,
+             pointer_inactivity_timer: None,
++            pending_output_reverts: Vec::new(),
+             pointer_inactivity_timer_got_reset: false,
+             notified_activity_this_iteration: false,
+             pointer_inside_hot_corner: false,
+@@ -3355,6 +3524,57 @@
+         Output::from_resource(wl_output).filter(|output| self.output_exists(output))
+     }
+ 
++    pub fn cancel_all_pending_output_reverts(&mut self) {
++        for pending in self.pending_output_reverts.drain(..) {
++            self.event_loop.remove(pending.token);
++        }
++    }
++
++    pub fn restore_output_config_entry(
++        &mut self,
++        match_name: &OutputName,
++        previous: Option<niri_config::Output>,
++    ) {
++        let mut config = self.config.borrow_mut();
++        if let Some(prev) = previous {
++            if let Some(existing) = config.outputs.find_mut(match_name) {
++                *existing = prev;
++            } else {
++                config.outputs.0.push(prev);
++            }
++        } else if let Some(pos) = config
++            .outputs
++            .0
++            .iter()
++            .position(|o| match_name.matches(&o.name))
++        {
++            config.outputs.0.remove(pos);
++        }
++    }
++
++    pub fn on_output_disconnected(&mut self, name: &OutputName) -> bool {
++        let Some(pos) = self.pending_output_reverts.iter().position(|entry| {
++            entry.key == name.connector || entry.match_name.connector == name.connector
++        }) else {
++            return false;
++        };
++        let pending = self.pending_output_reverts.remove(pos);
++        self.event_loop.remove(pending.token);
++        self.restore_output_config_entry(&pending.match_name, pending.previous);
++        assert!(
++            !self
++                .pending_output_reverts
++                .iter()
++                .any(|entry| entry.key == name.connector
++                    || entry.match_name.connector == name.connector)
++        );
++        info!(
++            "FERRION_OUTPUT_REVERT output={} reason=disconnect",
++            pending.key
++        );
++        true
++    }
++
+     pub fn remove_output(&mut self, output: &Output) {
+         for layer in layer_map_for_output(output).layers() {
+             layer.layer_surface().send_close();
+--- a/src/backend/ferrion.rs
++++ b/src/backend/ferrion.rs
+@@ -1295,8 +1295,26 @@
+         }
+         head.consecutive_flip_busy = 0;
+         let output_mode = next_mode.output_mode();
+-        head.output
+-            .change_current_state(Some(output_mode), None, None, None);
++        let next_name = output_name_for_info(info);
++        let next_scale = {
++            let cfg = self.config.borrow();
++            let configured = config_for_output(&cfg, &next_name)
++                .and_then(|c| c.scale)
++                .map(|s| s.0);
++            let scale = configured.unwrap_or_else(|| {
++                crate::utils::scale::guess_monitor_scale(
++                    head.output.physical_properties().size,
++                    output_mode.size,
++                )
++            });
++            crate::utils::scale::closest_representable_scale(scale.clamp(0.1, 10.))
++        };
++        head.output.change_current_state(
++            Some(output_mode),
++            None,
++            Some(smithay::output::Scale::Fractional(next_scale)),
++            None,
++        );
+         head.output.set_preferred(preferred_smithay_mode(
+             &info.modes,
+             info.preferred_mode,
+@@ -1325,6 +1343,7 @@
+             let vrr = output_state.frame_clock.vrr();
+             output_state.frame_clock = FrameClock::new(next_mode.refresh_interval, vrr);
+         }
++        niri.ipc_outputs_changed = true;
+         niri.output_resized(&head.output);
+         Ok(())
+     }
+@@ -1593,6 +1612,7 @@
+             .copied()
+             .filter(|id| !new_ids.contains(id))
+             .collect();
++        let mut dropped_pending_revert = false;
+         for removed_id in removed_ids {
+             if let Some(mut head) = old_by_id.remove(&removed_id) {
+                 if let Pacing::Armed(token) = mem::replace(&mut head.pacing, Pacing::Idle) {
+@@ -1609,6 +1629,9 @@
+                     );
+                 } else {
+                     self.ipc_outputs.lock().unwrap().remove(&head.ipc_id);
++                    if niri.on_output_disconnected(&head.name) {
++                        dropped_pending_revert = true;
++                    }
+                 }
+                 niri.remove_output(&head.output);
+             }
+@@ -1621,8 +1644,15 @@
+         for removed_id in removed_disabled {
+             if let Some(head) = old_disabled_by_id.remove(&removed_id) {
+                 self.ipc_outputs.lock().unwrap().remove(&head.ipc_id);
++                if niri.on_output_disconnected(&head.name) {
++                    dropped_pending_revert = true;
++                }
+             }
+         }
++        if dropped_pending_revert {
++            let requested = requested_outputs_from_config(&self.config.borrow().outputs);
++            self.native.set_requested_outputs(requested);
++        }
+ 
+         let mut next_heads = Vec::with_capacity(new_infos.len());
+         for info in &new_infos {
+@@ -1717,7 +1747,8 @@
+                     let vrr = output_state.frame_clock.vrr();
+                     output_state.frame_clock = FrameClock::new(next_mode.refresh_interval, vrr);
+                 }
+-                niri.output_resized(&head.output);
++                niri.ipc_outputs_changed = true;
++                niri.output_resized(&head.output);
+                 next_heads.push(head);
+             } else {
+                 let reuse_ipc = old_disabled_by_id.remove(&info.id).map(|h| h.ipc_id);
