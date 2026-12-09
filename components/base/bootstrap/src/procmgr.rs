@@ -29,7 +29,7 @@ use redox_scheme::{
 use slab::Slab;
 use syscall::schemev2::NewFdFlags;
 use syscall::{
-    CallFlags, ContextStatus, ContextVerb, CtxtStsBuf, E2BIG, EACCES, EAGAIN, EBADF, EBADFD,
+    CallFlags, ContextStatus, ContextVerb, CtxtStsBuf, E2BIG, EACCES, EAGAIN, EBADF, EBADFD, EBUSY,
     ECANCELED, ECHILD, EEXIST, EINTR, EINVAL, ENOENT, ENOSYS, ENOTTY, EOPNOTSUPP, EOWNERDEAD,
     EPERM, ERESTART, ESRCH, EWOULDBLOCK, Error, Event, EventFlags, FobtainFdFlags, MapFlags,
     O_ACCMODE, O_CREAT, O_RDONLY, PAGE_SIZE, ProcSchemeAttrs, Result, SenderInfo,
@@ -38,6 +38,7 @@ use syscall::{
 
 const THREAD_CALL_TERMINATE_SIBLINGS: u64 = 0x4645_0001;
 const ATTR_CALL_SET_RUID: u64 = 0x4645_0002;
+const THREAD_CALL_DISCARD_UNSTARTED: u64 = 0x4645_0005;
 const MAX_EXEC_SIBLINGS: usize = 1024;
 const MAX_EXEC_UNSTARTED_CHILDREN: usize = 1024;
 const MAX_FORK_PRUNE_STEPS: usize = 2;
@@ -183,7 +184,7 @@ pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) -> 
             scheme.thread_lookup.remove(&event.data);
             proc.threads.retain(|rc| !Rc::ptr_eq(rc, &thread_rc));
 
-            if proc.terminating_siblings.is_some() {
+            if !proc.awaiting_threads_term.is_empty() {
                 awoken.extend(proc.awaiting_threads_term.drain(..));
             }
             if matches!(proc.status, ProcessStatus::Exiting { .. }) {
@@ -317,6 +318,16 @@ fn handle_scheme<'a>(
                         }
                         Ready(Response::err(ECANCELED, tag))
                     }
+                    PendingState::AwaitingThreadDiscard { pid, tag, .. } => {
+                        if let Some(proc_rc) = scheme.processes.get(&pid) {
+                            let req_vid = VirtualId::KernelId(req.id);
+                            proc_rc
+                                .borrow_mut()
+                                .awaiting_threads_term
+                                .retain(|id| *id != req_vid);
+                        }
+                        Ready(Response::err(ECANCELED, tag))
+                    }
                     PendingState::Placeholder => {
                         log::warn!("State {:?} was placeholder!", req.id);
                         Pending
@@ -350,6 +361,11 @@ enum PendingState {
     AwaitingSiblingsTermination {
         pid: ProcessId,
         survivor: Weak<RefCell<Thread>>,
+        tag: Tag,
+    },
+    AwaitingThreadDiscard {
+        pid: ProcessId,
+        target: Weak<RefCell<Thread>>,
         tag: Tag,
     },
     Placeholder,
@@ -516,6 +532,7 @@ struct Thread {
     status_hndl: FdGuard,
     pid: ProcessId,
     sig_ctrl: Option<Page<Sigcontrol>>,
+    discarding: bool,
 }
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct ProcessId(usize);
@@ -857,6 +874,7 @@ impl<'a> ProcScheme<'a> {
                     status_hndl,
                     pid: INIT_PID,
                     sig_ctrl: None,
+                    discarding: false,
                 }));
                 let thread_weak = Rc::downgrade(&thread);
                 let process = Rc::new(RefCell::new(Process {
@@ -979,6 +997,7 @@ impl<'a> ProcScheme<'a> {
             status_hndl: status_fd,
             pid: child_pid,
             sig_ctrl: None, // TODO
+            discarding: false,
         }));
         let thread_weak = Rc::downgrade(&thread);
         let new_process = Rc::new(RefCell::new(Process {
@@ -1075,6 +1094,7 @@ impl<'a> ProcScheme<'a> {
             status_hndl,
             pid,
             sig_ctrl: None,
+            discarding: false,
         }));
         let thread_weak = Rc::downgrade(&thread);
         proc.threads.push(Rc::clone(&thread));
@@ -1490,6 +1510,9 @@ impl<'a> ProcScheme<'a> {
                 };
                 if metadata[0] == THREAD_CALL_TERMINATE_SIBLINGS {
                     return self.on_terminate_siblings(&thr, caller, state, awoken, op.into_tag());
+                }
+                if metadata[0] == THREAD_CALL_DISCARD_UNSTARTED {
+                    return self.on_discard_unstarted(&thr, caller, state, awoken, op.into_tag());
                 }
                 let Some(verb) = ThreadCall::try_from_raw(metadata[0] as usize) else {
                     return Response::ready_err(EINVAL, op);
@@ -2240,6 +2263,62 @@ impl<'a> ProcScheme<'a> {
             }
         }
         Ok(still_aborting)
+    }
+    fn on_discard_unstarted(
+        &mut self,
+        thr: &Rc<RefCell<Thread>>,
+        caller: &CallerCtx,
+        state: VacantEntry<VirtualId, PendingState, DefaultHashBuilder>,
+        awoken: &mut VecDeque<VirtualId>,
+        tag: Tag,
+    ) -> Poll<Response> {
+        let pid = thr.borrow().pid;
+        if caller.pid != pid.0 {
+            return Response::ready_err(EPERM, tag);
+        }
+        let Some(proc_rc) = self.processes.get(&pid) else {
+            return Response::ready_err(EBADFD, tag);
+        };
+        {
+            let process = proc_rc.borrow();
+            match process.status {
+                ProcessStatus::Stopped(_) | ProcessStatus::PossiblyRunnable => (),
+                ProcessStatus::Exiting { .. } => return Response::ready_err(EAGAIN, tag),
+                ProcessStatus::Exited { .. } => return Response::ready_err(ESRCH, tag),
+            }
+            if !process.threads.iter().any(|t| Rc::ptr_eq(t, thr)) {
+                return Response::ready_err(ESRCH, tag);
+            }
+        }
+        let mut sts_buf = CtxtStsBuf::default();
+        {
+            let mut thread = thr.borrow_mut();
+            if !thread.discarding {
+                if let Err(err) = thread.status_hndl.read(&mut sts_buf) {
+                    return Response::ready_err(err.errno, tag);
+                }
+                if sts_buf.status != ContextStatus::NotYetStarted as usize {
+                    return Response::ready_err(EBUSY, tag);
+                }
+                thread.discarding = true;
+                if let Err(err) = thread
+                    .status_hndl
+                    .write(&(ContextVerb::ForceKill as usize).to_ne_bytes())
+                    && err.errno != EOWNERDEAD
+                {
+                    thread.discarding = false;
+                    return Response::ready_err(err.errno, tag);
+                }
+            }
+        }
+        self.work_on(
+            state.insert_entry(PendingState::AwaitingThreadDiscard {
+                pid,
+                target: Rc::downgrade(thr),
+                tag,
+            }),
+            awoken,
+        )
     }
     fn on_terminate_siblings(
         &mut self,
@@ -2993,6 +3072,30 @@ impl<'a> ProcScheme<'a> {
                 proc.awaiting_threads_term.push(req_id);
                 *state_entry.get_mut() =
                     PendingState::AwaitingSiblingsTermination { pid, survivor, tag };
+                Pending
+            }
+            PendingState::AwaitingThreadDiscard { pid, target, tag } => {
+                let Some(proc_rc) = self.processes.get(&pid) else {
+                    state_entry.remove();
+                    return Ready(Response::new(Ok(0), tag));
+                };
+                let mut proc = proc_rc.borrow_mut();
+                if matches!(
+                    proc.status,
+                    ProcessStatus::Exiting { .. } | ProcessStatus::Exited { .. }
+                ) {
+                    state_entry.remove();
+                    return Response::ready_err(ESRCH, tag);
+                }
+                let still_present = target
+                    .upgrade()
+                    .is_some_and(|t| proc.threads.iter().any(|entry| Rc::ptr_eq(entry, &t)));
+                if !still_present {
+                    state_entry.remove();
+                    return Ready(Response::new(Ok(0), tag));
+                }
+                proc.awaiting_threads_term.push(req_id);
+                *state_entry.get_mut() = PendingState::AwaitingThreadDiscard { pid, target, tag };
                 Pending
             }
             PendingState::AwaitingStatusChange {
