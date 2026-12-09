@@ -13,8 +13,10 @@ pub struct Allocator;
 
 impl Allocator {
     pub unsafe fn init(offset: usize, size: usize) {
+        assert!(offset != 0 && offset.is_multiple_of(crate::memory::PAGE_SIZE));
+        assert!(size >= super::KERNEL_HEAP_SIZE);
         unsafe {
-            *HEAP.lock() = Some(Heap::new(offset, size));
+            *HEAP.lock() = Some(Heap::new(offset as *mut u8, size));
         }
     }
 }
