@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import os
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -12,7 +13,8 @@ DEFAULT_HW_ROOT = ROOT / "recipes" / "core" / "drivers" / "source"
 MAX_FILES = 128
 MAX_BYTES = 2 * 1024 * 1024
 MAX_LOCKFILES = 512
-GIT_REDOX_SCHEME_NEEDLE = "source = \"git+https://gitlab.redox-os.org/redox-os/redox-scheme.git"
+MAX_PACKAGES_PER_LOCK = 16384
+VENDORED_MAJOR_MINOR = "0.13."
 
 
 def git_tree_hash(directory: Path) -> str:
@@ -71,16 +73,40 @@ def scan_lockfiles(base: Path, roots: list[Path]) -> list[str]:
                 failures.append(f"lockfile scan exceeded limit of {MAX_LOCKFILES}")
                 return failures
             lock_path = Path(dirpath) / "Cargo.lock"
+            rel = lock_path.relative_to(base)
             text = lock_path.read_text(encoding="utf-8", errors="replace")
-            if GIT_REDOX_SCHEME_NEEDLE in text:
-                rel = lock_path.relative_to(base)
-                failures.append(f"{rel}: still locks git redox-scheme")
+            try:
+                parsed = tomllib.loads(text)
+            except tomllib.TOMLDecodeError as exc:
+                failures.append(f"{rel}: invalid Cargo.lock: {exc}")
+                continue
+            packages = parsed.get("package", [])
+            if len(packages) > MAX_PACKAGES_PER_LOCK:
+                failures.append(f"{rel}: exceeds {MAX_PACKAGES_PER_LOCK} packages")
+                continue
+            for pkg in packages:
+                if pkg.get("name") != "redox-scheme":
+                    continue
+                version = str(pkg.get("version", ""))
+                source = pkg.get("source")
+                if not source:
+                    continue
+                source_str = str(source)
+                if source_str.startswith("git+"):
+                    failures.append(f"{rel}: locks git redox-scheme {version} ({source_str})")
+                elif version.startswith(VENDORED_MAJOR_MINOR):
+                    failures.append(
+                        f"{rel}: locks redox-scheme {version} outside vendored path ({source_str})"
+                    )
     return failures
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Verify vendored redox-scheme copies match and no lockfile uses git redox-scheme."
+        description=(
+            "Verify vendored redox-scheme copies match and no lockfile resolves "
+            "git redox-scheme or non-vendored redox-scheme 0.13."
+        )
     )
     parser.add_argument(
         "--hardware",
