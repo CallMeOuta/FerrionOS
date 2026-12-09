@@ -1,12 +1,7 @@
-FerrionOS: Respect OpenSSL system MinProtocol floor in curl
-
-Preserve any minimum TLS protocol version configured in OpenSSL's
-system policy (such as MinProtocol = TLSv1.3 in /etc/ssl/openssl.cnf)
-in ossl_set_ssl_version_min_max(). Without this, libcurl maps
-CURL_SSLVERSION_DEFAULT to CURL_SSLVERSION_TLSv1_2 in lib/setopt.c and
-calls SSL_CTX_set_min_proto_version() unconditionally, lowering the
-system floor to TLS 1.2. Reject an explicit maximum version below the
-system floor as well.
+FerrionOS change to curl 8.23.0 (curl licence, kept), applied after poll-idle-connection-input.patch:
+- lib/vtls/openssl.c preserves any minimum TLS protocol version configured in OpenSSL's system policy (such as MinProtocol = TLSv1.3 in /etc/ssl/openssl.cnf) in ossl_set_ssl_version_min_max().
+- Without this, libcurl maps CURL_SSLVERSION_DEFAULT to CURL_SSLVERSION_TLSv1_2 in lib/setopt.c and calls SSL_CTX_set_min_proto_version() unconditionally, lowering the system floor to TLS 1.2.
+- Explicit maximum protocol versions below the system floor are rejected with CURLE_SSL_CONNECT_ERROR.
 
 --- a/lib/vtls/openssl.c
 +++ b/lib/vtls/openssl.c
