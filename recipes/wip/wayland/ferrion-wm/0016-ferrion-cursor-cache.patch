@@ -1,0 +1,277 @@
+From: FerrionOS contributors <contributors@ferrion.invalid>
+Subject: [PATCH] ferrion: Cache rendered hardware cursor image across frames
+
+Avoid calling render_to_encompassing_texture, sync.wait and copy_framebuffer
+when the hardware cursor image, hotspot, scale, output and element commits
+are unchanged. Invalidate all head cursor caches on ChangePending and
+reconfigure.
+---
+--- a/src/backend/ferrion.rs
++++ b/src/backend/ferrion.rs
+@@ -31,12 +31,14 @@
+ use smithay::backend::egl::{EGLContext, EGLDisplay};
+ use smithay::backend::input::{self as sm, InputBackend, InputTime, UnusedEvent};
+ use smithay::backend::renderer::damage::OutputDamageTracker;
++use smithay::backend::renderer::element::{Element, Id as ElementId};
+ use smithay::backend::renderer::gles::{ffi as gles_ffi, GlesRenderer, GlesTexture};
++use smithay::backend::renderer::utils::CommitCounter;
+ use smithay::backend::renderer::{Bind, ExportMem, ImportDma, Offscreen, Renderer, Texture};
+ use smithay::desktop::utils::OutputPresentationFeedback;
+ use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+ use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
+-use smithay::utils::{Rectangle, Scale, Size, Transform};
++use smithay::utils::{Physical, Rectangle, Scale, Size, Transform};
+ use smithay::wayland::dmabuf::DmabufGlobal;
+ use smithay::wayland::presentation::Refresh;
+ 
+@@ -46,13 +48,14 @@
+ use crate::input::backend_ext::NiriInputDevice;
+ use crate::niri::{Niri, RedrawState, State};
+ use crate::render_helpers::{
+-    render_to_encompassing_texture, resources, shaders, RenderCtx, RenderTarget,
++    encompassing_geo, render_to_encompassing_texture, resources, shaders, RenderCtx, RenderTarget,
+ };
+ use crate::utils::{get_monotonic_time, logical_output};
+ 
+ const MAX_EVENTS_PER_DISPATCH: usize = 256;
+ const MAX_PENDING_INPUTS: usize = 512;
+ const MAX_CONSECUTIVE_FLIP_BUSY: u32 = 8;
++const MAX_CURSOR_CACHE_ELEMENTS: usize = 32;
+ const MAX_SCHEME_ENTRIES: usize = 4096;
+ const SWAPCHAIN_SLOTS: usize = 2;
+ const GBM_BO_USE_SCANOUT: u32 = 1 << 0;
+@@ -447,11 +450,82 @@
+     }
+ }
+ 
++#[derive(Clone, PartialEq, Eq)]
++struct CursorElementKey {
++    id: ElementId,
++    commit: CommitCounter,
++    rel_x: i32,
++    rel_y: i32,
++    width: i32,
++    height: i32,
++    src_bits: [u64; 4],
++    transform: Transform,
++    alpha_bits: u32,
++}
++
++#[derive(Clone, PartialEq, Eq)]
++struct CursorCacheKey {
++    head_id: u32,
++    scale_x_bits: u64,
++    scale_y_bits: u64,
++    size: (u32, u32),
++    hotspot: (i32, i32),
++    elements: Vec<CursorElementKey>,
++}
++
++fn build_cursor_cache_key<E: Element>(
++    head_id: u32,
++    scale: Scale<f64>,
++    geo: Rectangle<i32, Physical>,
++    size: (u32, u32),
++    hotspot: (i32, i32),
++    elements: &[E],
++) -> Option<CursorCacheKey> {
++    if elements.len() > MAX_CURSOR_CACHE_ELEMENTS {
++        return None;
++    }
++    let mut keys = Vec::with_capacity(elements.len());
++    for elem in elements {
++        let elem_geo = elem.geometry(scale);
++        let src = elem.src();
++        keys.push(CursorElementKey {
++            id: elem.id().clone(),
++            commit: elem.current_commit(),
++            rel_x: elem_geo.loc.x - geo.loc.x,
++            rel_y: elem_geo.loc.y - geo.loc.y,
++            width: elem_geo.size.w,
++            height: elem_geo.size.h,
++            src_bits: [
++                src.loc.x.to_bits(),
++                src.loc.y.to_bits(),
++                src.size.w.to_bits(),
++                src.size.h.to_bits(),
++            ],
++            transform: elem.transform(),
++            alpha_bits: elem.alpha().to_bits(),
++        });
++    }
++    assert!(keys.len() <= MAX_CURSOR_CACHE_ELEMENTS);
++    Some(CursorCacheKey {
++        head_id,
++        scale_x_bits: scale.x.to_bits(),
++        scale_y_bits: scale.y.to_bits(),
++        size,
++        hotspot,
++        elements: keys,
++    })
++}
++
+ #[derive(PartialEq, Eq)]
+ enum CursorPlane {
+     Unknown,
+     Hidden,
+-    Shown(Vec<u8>, (u32, u32), (i32, i32)),
++    Shown {
++        key: Option<CursorCacheKey>,
++        pixels: Vec<u8>,
++        size: (u32, u32),
++        hotspot: (i32, i32),
++    },
+ }
+ 
+ struct PendingFlip {
+@@ -939,6 +1013,7 @@
+                     Ok(Some(BackendEvent::DisplayChanged)) => {
+                         let ferrion = state.backend.ferrion();
+                         ferrion.change_pending = true;
++                        ferrion.invalidate_all_cursors();
+                         if let Err(err) = ferrion.reconfigure(&mut state.niri) {
+                             error!("display handoff failed: {err:#}");
+                             state.niri.stop_signal.stop();
+@@ -1016,6 +1091,12 @@
+         }
+     }
+ 
++    fn invalidate_all_cursors(&mut self) {
++        for head in &mut self.heads {
++            head.cursor = CursorPlane::Unknown;
++        }
++    }
++
+     fn try_enable_swapchains(&mut self) {
+         self.teardown_all_swapchains();
+         let mode = self.native.present_mode();
+@@ -1066,6 +1147,7 @@
+                         other.swapchain = None;
+                     }
+                     self.change_pending = true;
++                    self.invalidate_all_cursors();
+                     return;
+                 }
+                 Err(SwapchainSetupErr::Failed(step, detail)) => {
+@@ -1576,6 +1658,7 @@
+     fn reconfigure(&mut self, niri: &mut Niri) -> anyhow::Result<()> {
+         assert!(self.change_pending);
+         self.teardown_all_swapchains();
++        self.invalidate_all_cursors();
+         self.native.reconfigure()?;
+         let generation = self.native.display_generation();
+         let reset_all = generation != self.display_generation;
+@@ -1855,19 +1938,14 @@
+             Err(err) => return Err(err.into()),
+         };
+         let scale = Scale::from(output.current_scale().fractional_scale());
+-        let (mut texture, sync, geo) = render_to_encompassing_texture(
+-            &mut self.renderer,
+-            scale,
+-            Transform::Normal,
+-            Fourcc::Argb8888,
+-            &elements,
+-        )?;
++        let geo = encompassing_geo(scale, elements.iter());
+         let output_pos = output_geo.map(|g| g.loc).unwrap_or_default();
+         let position = (pointer_loc - output_pos.to_f64()).to_physical_precise_round(scale);
+         let hotspot = position - geo.loc;
+-        let size = (geo.size.w as u32, geo.size.h as u32);
+-        if size.0 > capacity.0
+-            || size.1 > capacity.1
++        if geo.size.w <= 0
++            || geo.size.h <= 0
++            || (geo.size.w as u32) > capacity.0
++            || (geo.size.h as u32) > capacity.1
+             || hotspot.x < 0
+             || hotspot.y < 0
+             || hotspot.x >= geo.size.w
+@@ -1884,6 +1962,28 @@
+             }
+             return Ok((true, false));
+         }
++        let size = (geo.size.w as u32, geo.size.h as u32);
++        let hotspot_tuple = (hotspot.x, hotspot.y);
++        let cache_key = build_cursor_cache_key(head_id, scale, geo, size, hotspot_tuple, &elements);
++        if let Some(ref key) = cache_key {
++            if matches!(
++                &self.heads[head_idx].cursor,
++                CursorPlane::Shown {
++                    key: Some(cached),
++                    ..
++                } if cached == key
++            ) {
++                return Ok((false, false));
++            }
++        }
++        let (mut texture, sync, rendered_geo) = render_to_encompassing_texture(
++            &mut self.renderer,
++            scale,
++            Transform::Normal,
++            Fourcc::Argb8888,
++            &elements,
++        )?;
++        assert_eq!(rendered_geo, geo);
+         sync.wait()?;
+         let texture_size = texture.size();
+         let target = self.renderer.bind(&mut texture)?;
+@@ -1902,23 +2002,37 @@
+             readback_count,
+             size.0,
+             size.1,
+-            hotspot.x,
+-            hotspot.y
++            hotspot_tuple.0,
++            hotspot_tuple.1
+         );
+-        let next = CursorPlane::Shown(pixels, size, (hotspot.x, hotspot.y));
+-        if self.heads[head_idx].cursor != next {
+-            if let CursorPlane::Shown(ref bytes, sz, hs) = next {
+-                match self.native.set_cursor_for(head_id, Some(bytes), sz, hs) {
+-                    Ok(()) => {}
+-                    Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+-                        self.heads[head_idx].cursor = CursorPlane::Hidden;
+-                        return Ok((true, true));
+-                    }
+-                    Err(err) => return Err(err.into()),
+-                }
++        let needs_upload = match &self.heads[head_idx].cursor {
++            CursorPlane::Shown {
++                pixels: prev_pixels,
++                size: prev_size,
++                hotspot: prev_hotspot,
++                ..
++            } => *prev_pixels != pixels || *prev_size != size || *prev_hotspot != hotspot_tuple,
++            CursorPlane::Unknown | CursorPlane::Hidden => true,
++        };
++        if needs_upload {
++            match self
++                .native
++                .set_cursor_for(head_id, Some(&pixels), size, hotspot_tuple)
++            {
++                Ok(()) => {}
++                Err(err) if err.kind() == io::ErrorKind::Unsupported => {
++                    self.heads[head_idx].cursor = CursorPlane::Hidden;
++                    return Ok((true, true));
++                }
++                Err(err) => return Err(err.into()),
+             }
+-            self.heads[head_idx].cursor = next;
+         }
++        self.heads[head_idx].cursor = CursorPlane::Shown {
++            key: cache_key,
++            pixels,
++            size,
++            hotspot: hotspot_tuple,
++        };
+         Ok((false, true))
+     }
+ 
+@@ -1978,6 +2092,7 @@
+             Err(err) if anyhow_is_change_pending(&err) => {
+                 self.change_pending = true;
+                 self.teardown_all_swapchains();
++                self.invalidate_all_cursors();
+                 let output_state = niri.output_state.get_mut(output).unwrap();
+                 output_state.redraw_state = RedrawState::Queued;
+                 RenderResult::Skipped
