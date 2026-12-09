@@ -1,0 +1,40 @@
+FerrionOS change to nushell 0.110.1 (MIT license, kept; applied after redox.patch):
+- Cargo.toml and Cargo.lock bump rustls from 0.23.28 to 0.23.46 and rustls-webpki from 0.103.9 to 0.103.15 to clear rustls < 0.23.46 advisories.
+
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -170,7 +170,7 @@ rusqlite = "0.37"
+ # We have to fix rustls and ureq versions
+ # because we use unversioned api to allow users set up their own
+ # crypto providers (grep for "unversioned")
+-rustls = { version = "=0.23.28", default-features = false, features = ["std", "tls12"] }
++rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12"] }
+ rustls-native-certs = "0.8"
+ scopeguard = { version = "1.2.0" }
+ serde = { version = "1.0" }
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -6936,9 +6936,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "rustls"
+-version = "0.23.28"
++version = "0.23.46"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "7160e3e10bf4535308537f3c4e1641468cd0e485175d6163087c0393c7d46643"
++checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+ dependencies = [
+  "aws-lc-rs",
+  "log",
+@@ -7010,9 +7010,9 @@ checksum = "f87165f0995f63a9fbeea62b64d10b4d9d8e78ec6d7d51fb2125fda7bb36788f"
+ 
+ [[package]]
+ name = "rustls-webpki"
+-version = "0.103.9"
++version = "0.103.15"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d7df23109aa6c1567d1c575b9952556388da57401e4ace1d15f79eedad0d8f53"
++checksum = "f3c3cf1d8b1e7d4927e2d154c3fcb02979afb9939629c62cd9048d4f07b60ac2"
+ dependencies = [
+  "aws-lc-rs",
+  "ring",
