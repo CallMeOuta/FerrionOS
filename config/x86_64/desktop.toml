@@ -91,6 +91,7 @@ math-bessel-probe = {}
 printf-precision-probe = {}
 update-index-probe = {}
 fork-filetable-probe = {}
+futex-exits-probe = {}
 exec-handles-probe = {}
 exec-sig-probe = {}
 exec-pending-sig-probe = {}

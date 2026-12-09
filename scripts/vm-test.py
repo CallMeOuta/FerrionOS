@@ -1154,6 +1154,25 @@ def test_fork_wake(vm, args):
     return ok, note or "fork-wake, wake-signal race, killed shared/private waiters, timeout-exit, cond timedwait, and sys:stat cleanup passed"
 
 
+def test_futex_exits(vm, args):
+    """Checks that every finished futex wait exit leaves no waiter behind and allows a fresh wait on a new key (use --config desktop)."""
+    ok, note = user_probe(
+        vm,
+        args,
+        "futex-exits-probe",
+        (
+            "woken",
+            "etimedout",
+            "eintr",
+            "sigkill",
+            "eagain",
+            "enomem",
+        ),
+        timeout=120,
+    )
+    return ok, note or "all six futex wait exits left no waiter behind and allowed fresh waits"
+
+
 def test_ipc_fd(vm, args):
     """Firefox's IPC primitives: shm_open with a read-only reopen, posix_fallocate, socketpair, SCM_RIGHTS that copy descriptors, MSG_CMSG_CLOEXEC, epoll, and fork+exec with shared memory mapped (use --config firefox)."""
     ok, note = user_probe(vm, args, "ipc-fd-probe", ())
@@ -15443,6 +15462,7 @@ TESTS["dlopen-ctor"] = test_dlopen_ctor
 TESTS["dlopen-tls"] = test_dlopen_tls
 TESTS["cond-clock"] = test_cond_clock
 TESTS["fork-wake"] = test_fork_wake
+TESTS["futex-exits"] = test_futex_exits
 TESTS["ipc-fd"] = test_ipc_fd
 TESTS["jit-signal"] = test_jit_signal
 TESTS["fdtable-race"] = test_fdtable_race

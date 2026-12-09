@@ -1,0 +1,10 @@
+[package]
+description = "Checks that every finished futex wait leaves no waiter behind"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -O2 -Wall -Wextra -o "${COOKBOOK_STAGE}/usr/bin/futex-exits-probe" "${COOKBOOK_RECIPE}/futex-exits-probe.c" ${LDFLAGS} -lpthread
+"""

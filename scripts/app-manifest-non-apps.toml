@@ -105,6 +105,9 @@ reason = "In-OS test probe for Linux foreign-call checks."
 [non_app.fork-filetable-probe]
 reason = "In-OS test probe for fork file-table checks."
 
+[non_app.futex-exits-probe]
+reason = "In-OS test probe for futex wait-exit checks."
+
 [non_app.freefont]
 reason = "System font data package."
 
