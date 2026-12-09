@@ -1,0 +1,17 @@
+include = ["desktop.toml"]
+
+[packages]
+irq-vectors-probe = {}
+
+[[files]]
+path = "/usr/lib/init.d/90_irq_vectors_probe.service"
+data = """
+[unit]
+description = "Probe /scheme/irq vector reservations"
+requires_weak = ["00_base.target"]
+
+[service]
+cmd = "irq-vectors-probe"
+type = "oneshot"
+hardware = true
+"""

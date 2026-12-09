@@ -1,0 +1,15 @@
+[package]
+description = "Checks /scheme/irq MSI vector reservation, IPI vector reservations, and close isolation"
+
+[build]
+template = "custom"
+dependencies = [
+    "relibc",
+]
+script = """
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -std=gnu17 -O2 -Wall -Wextra -Werror -static \
+    -isystem "${COOKBOOK_SYSROOT}/usr/include" \
+    -o "${COOKBOOK_STAGE}/usr/bin/irq-vectors-probe" \
+    "${COOKBOOK_RECIPE}/main.c" -L"${COOKBOOK_SYSROOT}/lib" ${LDFLAGS}
+"""

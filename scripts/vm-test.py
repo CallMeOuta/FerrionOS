@@ -5228,6 +5228,13 @@ def run_cursor_cache(args, out):
     return check(args, out, VM, root_shell, run_status)
 
 
+def run_irq_vectors(args, out):
+    """Checks x86_64 /scheme/irq MSI vector reservation, IPI 0x40..=0x43 reservations, and AP close isolation (requires -smp >= 2); use --config irq-vectors-test."""
+    from irq_vectors import run_irq_vectors as check
+
+    return check(args, out, VM, root_shell, run_status)
+
+
 def run_gpu_dmabuf_client(args, out):
     """Checks zwp_linux_dmabuf_v1 and wp_linux_drm_syncobj_v1 client import, explicit sync, bounds and disconnect cleanup on Venus; use --config wm-columns."""
     from gpu_dmabuf_client import run_gpu_dmabuf_client as check
@@ -17376,6 +17383,7 @@ OWN_IMAGE["wm-input-flood"] = run_wm_input_flood
 OWN_IMAGE["gpu-heads"] = run_gpu_heads
 OWN_IMAGE["desktop-gpu"] = run_desktop_gpu
 OWN_IMAGE["cursor-cache"] = run_cursor_cache
+OWN_IMAGE["irq-vectors"] = run_irq_vectors
 OWN_IMAGE["gpu-dmabuf-client"] = run_gpu_dmabuf_client
 OWN_IMAGE["vkcube"] = run_vkcube
 OWN_IMAGE["wgpu-window"] = run_wgpu_window
