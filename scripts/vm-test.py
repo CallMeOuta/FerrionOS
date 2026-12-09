@@ -3448,7 +3448,7 @@ SIGCONT_DELIVERY_INFO_CASES = (
 
 
 def test_sigcont_delivery(vm, args):
-    """Checks that SIG_DFL SIGCONT and stop-continue do not interrupt blocking syscalls or net-probe, preserves handled SIGCONT, WCONTINUED, sigaction discard, exec readback, and signal controls, and records informational sigwait/sigpending rows."""
+    """Checks that SIG_DFL SIGCONT and stop-continue do not interrupt blocking syscalls or net-probe, preserves handled SIGCONT, WCONTINUED, sigaction discard, exec readback, and signal controls, and records informational sigwait/sigpending rows (use --config net-test)."""
     if not vm.wait_serial(r"login: ", args.timeout):
         return False, "no serial login"
     login_mark = vm.mark()
@@ -3476,6 +3476,14 @@ def test_sigcont_delivery(vm, args):
             return int(found.group(2)), found.group(1)
         return None, vm.text(since)
 
+    has_netprobe_rc, _ = run("command -v net-probe >/dev/null 2>&1", 15)
+    if has_netprobe_rc is None:
+        cfg = getattr(args, "config", "unknown")
+        return False, f"command -v net-probe got no answer within 15s (config {cfg})"
+    if has_netprobe_rc != 0:
+        cfg = getattr(args, "config", "unknown")
+        return False, f"wrong image: net-probe is not on this image (config {cfg}); sigcont-delivery needs --config net-test"
+
     started = time.monotonic()
     probe_rc, probe_out = run("sigcont-probe", 240)
     (vm.out / "sigcont-delivery.txt").write_text(probe_out)
@@ -3494,69 +3502,54 @@ def test_sigcont_delivery(vm, args):
         if name:
             cases[name] = rec
 
-    has_netprobe_rc, _ = run("command -v net-probe >/dev/null 2>&1", 15)
-    netprobe_required = getattr(args, "config", "") == "net-test"
-    netprobe_case = None
-    if has_netprobe_rc == 0:
-        np_rounds = 20
-        np_eintr = 0
-        np_passed = 0
-        np_rows = []
-        sink_rc, _ = run("sigcont-probe --udp-sink 19998 45000 >/tmp/sc-sink.out 2>&1 & echo $! >/tmp/sc-sink.pid; sleep 0.3", 15)
-        if sink_rc == 0:
-            for _ in range(np_rounds):
-                rc_i, out_i = run(
-                    "rm -f /tmp/sc-np.out; "
-                    "net-probe udp-send 127.0.0.1:19998 --bytes 64 --count 1 --expect-echo --timeout-ms 1000 >/tmp/sc-np.out 2>&1 & "
-                    "p=$!; sleep 0.25; kill -CONT $p 2>/dev/null || true; wait $p; cat /tmp/sc-np.out",
-                    20,
-                )
-                rec_i = None
-                for ln in reversed(out_i.splitlines()):
-                    s = ln.strip()
-                    li = s.find("{")
-                    ri = s.rfind("}")
-                    if li != -1 and ri > li:
-                        try:
-                            rec_i = json.loads(s[li : ri + 1])
-                            break
-                        except json.JSONDecodeError:
-                            continue
-                if rec_i is None:
-                    rec_i = {"raw": out_i.strip(), "rc": rc_i}
-                np_rows.append(rec_i)
-                err_val = rec_i.get("errno")
-                if err_val == 4:
-                    np_eintr += 1
-                elif err_val in (11, 110):
-                    np_passed += 1
-        run("kill $(cat /tmp/sc-sink.pid 2>/dev/null) 2>/dev/null || true; rm -f /tmp/sc-sink.pid /tmp/sc-sink.out /tmp/sc-np.out", 15)
-        netprobe_case = {
-            "name": "netprobe_udp_sigcont_dfl",
-            "gated": True,
-            "rounds": np_rounds,
-            "passed": np_passed,
-            "eintr": np_eintr,
-            "ok": np_passed == np_rounds and np_eintr == 0,
-            "samples": np_rows[:5],
-        }
-        cases["netprobe_udp_sigcont_dfl"] = netprobe_case
-    elif netprobe_required:
-        netprobe_case = {
-            "name": "netprobe_udp_sigcont_dfl",
-            "gated": True,
-            "rounds": 20,
-            "passed": 0,
-            "eintr": 0,
-            "ok": False,
-            "error": "net-probe binary missing on net-test image",
-        }
-        cases["netprobe_udp_sigcont_dfl"] = netprobe_case
+    np_rounds = 20
+    np_eintr = 0
+    np_passed = 0
+    np_rows = []
+    sink_rc, _ = run("sigcont-probe --udp-sink 19998 45000 >/tmp/sc-sink.out 2>&1 & echo $! >/tmp/sc-sink.pid; sleep 0.3", 15)
+    if sink_rc == 0:
+        for _ in range(np_rounds):
+            rc_i, out_i = run(
+                "rm -f /tmp/sc-np.out; "
+                "net-probe udp-send 127.0.0.1:19998 --bytes 64 --count 1 --expect-echo --timeout-ms 1000 >/tmp/sc-np.out 2>&1 & "
+                "p=$!; sleep 0.25; kill -CONT $p 2>/dev/null || true; wait $p; cat /tmp/sc-np.out",
+                20,
+            )
+            rec_i = None
+            for ln in reversed(out_i.splitlines()):
+                s = ln.strip()
+                li = s.find("{")
+                ri = s.rfind("}")
+                if li != -1 and ri > li:
+                    try:
+                        rec_i = json.loads(s[li : ri + 1])
+                        break
+                    except json.JSONDecodeError:
+                        continue
+            if rec_i is None:
+                rec_i = {"raw": out_i.strip(), "rc": rc_i}
+            np_rows.append(rec_i)
+            err_val = rec_i.get("errno")
+            if err_val == 4:
+                np_eintr += 1
+            elif err_val in (11, 110):
+                np_passed += 1
+    run("kill $(cat /tmp/sc-sink.pid 2>/dev/null) 2>/dev/null || true; rm -f /tmp/sc-sink.pid /tmp/sc-sink.out /tmp/sc-np.out", 15)
+    netprobe_case = {
+        "name": "netprobe_udp_sigcont_dfl",
+        "gated": True,
+        "rounds": np_rounds,
+        "passed": np_passed,
+        "eintr": np_eintr,
+        "ok": sink_rc == 0 and np_passed == np_rounds and np_eintr == 0,
+        "samples": np_rows[:5],
+    }
+    if sink_rc != 0:
+        netprobe_case["error"] = "udp sink did not start"
+    cases["netprobe_udp_sigcont_dfl"] = netprobe_case
 
     elapsed_s = round(time.monotonic() - started, 1)
-    expected_gated = list(SIGCONT_DELIVERY_GATED_CASES)
-    if netprobe_case is not None:
-        expected_gated.append("netprobe_udp_sigcont_dfl")
+    expected_gated = list(SIGCONT_DELIVERY_GATED_CASES) + ["netprobe_udp_sigcont_dfl"]
     missing_gated = [name for name in expected_gated if name not in cases]
     failed_gated = [name for name in expected_gated if name in cases and not cases[name].get("ok")]
     missing_info = [name for name in SIGCONT_DELIVERY_INFO_CASES if name not in cases]
