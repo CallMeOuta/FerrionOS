@@ -312,7 +312,8 @@ try:
     login, frame = None, None
     while time.monotonic() - start < timeout:
         frame = screen()
-        if frame.kind() == "login" and KERNEL.search(serial()):
+        log = serial()
+        if vm_test.is_login_frame(frame, log) and KERNEL.search(log):
             login = time.monotonic() - start
             break
         time.sleep(0.5)

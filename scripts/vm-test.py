@@ -886,14 +886,30 @@ def firmware_status_lines(frame):
     return Frame(frame.width, frame.height, bytes(top) + frame.rgb[top:]).kind() == "firmware"
 
 
+def is_login_frame(frame, serial):
+    """True for Orbital's graphical login or VT 3's text login once serial reaches `login: `."""
+    kind = frame.kind()
+    if kind == "login":
+        return True
+    plain = ANSI.sub(b"", serial.encode("utf-8", errors="ignore")).decode("utf-8", errors="ignore")
+    return kind == "text" and not firmware_status_lines(frame) and "login: " in plain
+
+
 def test_boot(vm, args):
-    """No text from power-on to the graphical login, and the login arrives in time."""
+    """No text from power-on to the login, and the login arrives in time."""
     seen = []
     while vm.elapsed() < args.timeout:
         frame = vm.screenshot()
         kind = frame.kind()
         if kind == "text" and firmware_status_lines(frame):
             kind = "firmware"
+        elif kind == "text":
+            serial_now = vm.text(0)
+            if "login: " not in serial_now and "fbcond: Performing handoff" in serial_now:
+                vm.wait_serial(r"login: ", 2)
+                serial_now = vm.text(0)
+            if is_login_frame(frame, serial_now):
+                kind = "login"
         if not seen or seen[-1][1] != kind:
             seen.append((round(vm.elapsed(), 1), kind))
             if kind in ("login", "text"):

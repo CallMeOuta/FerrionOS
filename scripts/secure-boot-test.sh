@@ -275,9 +275,9 @@ try:
             vm_test.sendkeys(monitor_command, passphrase + "\n")
             passphrase = None
         refused = REFUSED.search(log) or VERIFIED_REFUSED.search(log)
-        if expect == "boot" and frame.kind() == "login":
+        if expect == "boot" and vm_test.is_login_frame(frame, log):
             ok = not refused and KERNEL.search(log) is not None
-            note = f"graphical login at {time.monotonic() - start:.1f}s" if ok else "login seen, but the serial log disagrees"
+            note = f"login at {time.monotonic() - start:.1f}s" if ok else "login seen, but the serial log disagrees"
             break
         if refused:
             time.sleep(3)  # long enough for a bootloader that ran anyway to reach the kernel
