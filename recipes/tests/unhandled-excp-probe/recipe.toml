@@ -1,0 +1,16 @@
+[package]
+description = "Checks that an unhandled thread exception ends the process with its fault signal"
+
+[build]
+template = "custom"
+script = """
+mkdir -p "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra \
+    "${COOKBOOK_RECIPE}/unhandled-excp-probe.c" ${LDFLAGS} -pthread \
+    -o "${COOKBOOK_STAGE}/usr/bin/unhandled-excp-probe-static"
+
+DYNAMIC_INIT
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -fPIE -pie \
+    "${COOKBOOK_RECIPE}/unhandled-excp-probe.c" ${LDFLAGS} -pthread \
+    -o "${COOKBOOK_STAGE}/usr/bin/unhandled-excp-probe-dynamic"
+"""

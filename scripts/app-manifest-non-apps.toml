@@ -276,6 +276,9 @@ reason = "In-OS test probe for redox-rt spurious-signal trampoline restart check
 [non_app.stack-info-probe]
 reason = "In-OS test probe for pthread stack bounds checks."
 
+[non_app.unhandled-excp-probe]
+reason = "In-OS test probe for unhandled thread exception process termination checks."
+
 [non_app.thread-exit-handles-probe]
 reason = "In-OS test probe for thread-exit and CONSUME handle cleanup checks."
 

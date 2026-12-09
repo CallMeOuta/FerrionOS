@@ -106,6 +106,7 @@ tiocsctty-probe = {}
 thread-exit-handles-probe = {}
 dlopen-tls-probe = {}
 stack-info-probe = {}
+unhandled-excp-probe = {}
 ffmpeg = {}
 
 # A ferrion-run profile, one per program: ferrion-run-probe is the test helper the

@@ -15065,6 +15065,46 @@ def test_log_sink(vm, args):
     return True, summary
 
 
+def test_unhandled_excp(vm, args):
+    """Logs in as `user` and runs dynamic and static unhandled-excp probes verifying that single-threaded and multi-threaded unhandled hardware faults end the process promptly with SIGSEGV and SIGCHLD while a normal null dereference control also dies with SIGSEGV (use --config desktop)."""
+    if not user_bash(vm, args.timeout):
+        return False, "no user Bash prompt after login"
+    rows = (
+        "null-deref-control",
+        "single-thread-unhandled",
+        "multi-thread-unhandled",
+    )
+    problems = []
+    summaries = []
+    for variant in ("dynamic", "static"):
+        status, out = fenced_run(
+            vm,
+            f"/usr/bin/unhandled-excp-probe-{variant}",
+            60,
+            tag=f"unhandled-excp-{variant}",
+            shell="bash",
+        )
+        out_path = vm.out / f"unhandled-excp-{variant}.txt"
+        out_path.write_text(out)
+        if status is None:
+            problems.append(f"{variant} did not exit within 60s; see {out_path}")
+            continue
+        passed = [r for r in rows if f"unhandled-excp-probe: pass {r}" in out]
+        failed = [r for r in rows if f"unhandled-excp-probe: FAIL {r}" in out]
+        missing = [r for r in rows if r not in passed and r not in failed]
+        result_ok = f"unhandled-excp-probe: RESULT PASS {len(rows)}/{len(rows)}" in out
+        if status == 0 and result_ok and not failed and not missing:
+            summaries.append(f"{variant} {len(passed)}/{len(rows)}")
+        else:
+            problems.append(
+                f"{variant} exit={status} pass={len(passed)}/{len(rows)} "
+                f"fail={failed} missing={missing}; see {out_path}"
+            )
+    if problems:
+        return False, "; ".join(problems)
+    return True, "unhandled-excp passed (" + ", ".join(summaries) + ")"
+
+
 def test_stack_info(vm, args):
     """Logs in as `user` and runs static and dynamic stack-info probes, checking that pthread_getattr_np [base, base+size) (size <= 64 MiB) contains main/frame locals and worker local, that top - sizeof(uintptr_t) is readable on both threads, and that dynamic DSO constructor getauxval(AT_PAGESZ, AT_SECURE) succeeds (use --config desktop)."""
     if not user_bash(vm, args.timeout):
@@ -15484,6 +15524,7 @@ TESTS["fork-filetable"] = test_fork_filetable
 TESTS["exec-handles"] = test_exec_handles
 TESTS["thread-exit-handles"] = test_thread_exit_handles
 TESTS["stack-info"] = test_stack_info
+TESTS["unhandled-excp"] = test_unhandled_excp
 TESTS["dlopen-tls-threads"] = test_dlopen_tls_threads
 TESTS["forcekill-wakeup"] = test_forcekill_wakeup
 TESTS["sigkill-exit"] = test_sigkill_exit

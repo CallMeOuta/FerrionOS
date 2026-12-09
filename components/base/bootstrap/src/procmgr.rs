@@ -17,8 +17,9 @@ use arrayvec::ArrayString;
 use hashbrown::hash_map::{Entry, OccupiedEntry, VacantEntry};
 use hashbrown::{DefaultHashBuilder, HashMap};
 use libredox::protocol::{
-    PidfdCall, ProcCall, ProcKillTarget, ProcMeta, Rlimit, RtSigInfo, SIGCHLD, SIGCONT, SIGHUP,
-    SIGKILL, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, ThreadCall, WaitFlags,
+    PidfdCall, ProcCall, ProcKillTarget, ProcMeta, Rlimit, RtSigInfo, SIGBUS, SIGCHLD, SIGCONT,
+    SIGFPE, SIGHUP, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU,
+    ThreadCall, WaitFlags,
 };
 use redox_rt::proc::FdGuard;
 use redox_scheme::scheme::{IntoTag, Op, OpCall};
@@ -31,8 +32,8 @@ use syscall::schemev2::NewFdFlags;
 use syscall::{
     CallFlags, ContextStatus, ContextVerb, CtxtStsBuf, E2BIG, EACCES, EAGAIN, EBADF, EBADFD, EBUSY,
     ECANCELED, ECHILD, EEXIST, EINTR, EINVAL, ENOENT, ENOSYS, ENOTTY, EOPNOTSUPP, EOWNERDEAD,
-    EPERM, ERESTART, ESRCH, EWOULDBLOCK, Error, Event, EventFlags, FobtainFdFlags, MapFlags,
-    O_ACCMODE, O_CREAT, O_RDONLY, PAGE_SIZE, ProcSchemeAttrs, Result, SenderInfo,
+    EPERM, ERESTART, ESRCH, EWOULDBLOCK, Error, Event, EventFlags, Exception, FobtainFdFlags,
+    MapFlags, O_ACCMODE, O_CREAT, O_RDONLY, PAGE_SIZE, ProcSchemeAttrs, Result, SenderInfo,
     SetSighandlerData, SigProcControl, Sigcontrol, sig_bit,
 };
 
@@ -43,6 +44,42 @@ const MAX_EXEC_SIBLINGS: usize = 1024;
 const MAX_EXEC_UNSTARTED_CHILDREN: usize = 1024;
 const MAX_FORK_PRUNE_STEPS: usize = 2;
 const MAX_NEXT_EVENT_EINTR_RETRIES: usize = 64;
+const UNHANDLED_EXCP_MIN_READ: usize =
+    core::mem::size_of::<usize>() + core::mem::size_of::<Exception>();
+const _: () = assert!(core::mem::size_of::<CtxtStsBuf>() >= UNHANDLED_EXCP_MIN_READ);
+
+fn unhandled_excp_signal(excp: &Exception) -> usize {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let sig = match excp.kind {
+        0 | 16 | 19 => SIGFPE,
+        1 | 3 => SIGTRAP,
+        6 => SIGILL,
+        13 | 14 => SIGSEGV,
+        17 | 18 => SIGBUS,
+        _ => SIGSEGV,
+    };
+
+    #[cfg(target_arch = "aarch64")]
+    let sig = match excp.code {
+        0x20 | 0x24 => SIGSEGV,
+        0x22 | 0x26 => SIGBUS,
+        0x30 | 0x32 | 0x34 | 0x3c => SIGTRAP,
+        0x00 | 0x0e | 0x18 => SIGILL,
+        0x2c => SIGFPE,
+        _ => SIGSEGV,
+    };
+
+    #[cfg(target_arch = "riscv64")]
+    let sig = match excp.code {
+        0 | 4 | 6 | 18 | 19 => SIGBUS,
+        2 | 8 | 9 => SIGILL,
+        3 => SIGTRAP,
+        _ => SIGSEGV,
+    };
+
+    assert!(matches!(sig, 1..=64));
+    sig
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum VirtualId {
@@ -92,6 +129,7 @@ pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) -> 
     let mut states = HashMap::<VirtualId, PendingState, DefaultHashBuilder>::new();
     let mut awoken = VecDeque::<VirtualId>::new();
     let mut new_awoken = VecDeque::new();
+    let mut short_excp_read_logged = false;
 
     'outer: loop {
         log::trace!("AWOKEN {awoken:#?}");
@@ -159,18 +197,30 @@ pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) -> 
             let mut proc = proc_rc.borrow_mut();
             log::trace!("THREAD EVENT FROM {}, {}", event.data, thread.pid.0);
             let mut sts_buf = CtxtStsBuf::default();
-            thread.status_hndl.read(&mut sts_buf).unwrap();
+            let read_bytes = thread.status_hndl.read(&mut sts_buf).unwrap();
 
+            let is_unhandled_excp = sts_buf.status == ContextStatus::UnhandledExcp as usize;
             let status = if sts_buf.status == ContextStatus::Dead as usize {
                 // dont-care, already called explicit exit()
                 0
             } else if sts_buf.status == ContextStatus::ForceKilled as usize {
                 (SIGKILL << 8) as u16
-            } else if sts_buf.status == ContextStatus::UnhandledExcp as usize {
-                // TODO: translate arch-specific exception kind
-                // TODO: generate coredump (or let some other process do that)
-                // into signal (SIGSEGV, SIGBUS, SIGILL, SIGFPE)
-                1
+            } else if is_unhandled_excp {
+                let sig = if read_bytes < UNHANDLED_EXCP_MIN_READ {
+                    if !short_excp_read_logged {
+                        short_excp_read_logged = true;
+                        log::warn!(
+                            "short UnhandledExcp status read for PID {}: {} < {}, defaulting to SIGSEGV",
+                            pid.0,
+                            read_bytes,
+                            UNHANDLED_EXCP_MIN_READ,
+                        );
+                    }
+                    SIGSEGV
+                } else {
+                    unhandled_excp_signal(&sts_buf.excp)
+                };
+                (sig << 8) as u16
             } else {
                 // spurious event
                 continue;
@@ -190,7 +240,7 @@ pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) -> 
             if matches!(proc.status, ProcessStatus::Exiting { .. }) {
                 log::trace!("WAKING UP {}", proc.awaiting_threads_term.len(),);
                 awoken.extend(proc.awaiting_threads_term.drain(..)); // TODO(opt)
-            } else if proc.threads.is_empty() {
+            } else if proc.threads.is_empty() || is_unhandled_excp {
                 proc.terminating_siblings = None;
                 let internal_id = scheme.next_internal_id;
                 scheme.next_internal_id += 1;
