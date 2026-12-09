@@ -1,0 +1,15 @@
+[package]
+description = "Verifies failed pthread_create calls leak no TCB mapping, thread handle, or unstarted kernel context"
+
+[build]
+template = "custom"
+script = """
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -O2 -Wall -Wextra -Werror -pthread -static \
+    -o "${COOKBOOK_STAGE}/usr/bin/pthread-create-fail-probe-static" \
+    "${COOKBOOK_RECIPE}/pthread-create-fail-probe.c" ${LDFLAGS}
+DYNAMIC_INIT
+${CC} ${CFLAGS} -O2 -Wall -Wextra -Werror -pthread \
+    -o "${COOKBOOK_STAGE}/usr/bin/pthread-create-fail-probe" \
+    "${COOKBOOK_RECIPE}/pthread-create-fail-probe.c" ${LDFLAGS}
+"""

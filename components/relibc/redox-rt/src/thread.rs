@@ -1,8 +1,51 @@
 use core::mem::size_of;
 
-use syscall::Result;
+use syscall::{CallFlags, EAGAIN, EBUSY, EINTR, EOWNERDEAD, ESRCH, Error, Result};
 
-use crate::{RtTcb, arch::*, proc::*, static_proc_info};
+use crate::{RtTcb, arch::*, proc::*, static_proc_info, sys::sys_call};
+
+const THREAD_CALL_DISCARD_UNSTARTED: u64 = 0x4645_0005;
+const MAX_DISCARD_EINTR_RETRIES: usize = 16;
+
+fn discard_unstarted_thread_fd(raw_thr_fd: usize) -> Result<()> {
+    let _siglock = crate::signal::tmp_disable_signals();
+    let mut retried = false;
+    for _ in 0..MAX_DISCARD_EINTR_RETRIES {
+        match sys_call(
+            raw_thr_fd,
+            CallFlags::empty(),
+            &[THREAD_CALL_DISCARD_UNSTARTED],
+        ) {
+            Ok(_) => return Ok(()),
+            Err(Error { errno: EINTR }) => {
+                retried = true;
+                continue;
+            }
+            Err(Error {
+                errno: EOWNERDEAD | ESRCH,
+            }) if retried => return Ok(()),
+            Err(
+                err @ Error {
+                    errno: EAGAIN | ESRCH | EOWNERDEAD,
+                },
+            ) => wait_for_teardown("discard-unstarted", err),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(Error::new(EINTR))
+}
+
+struct UnstartedThreadGuard(Option<FdGuardUpper>);
+
+impl Drop for UnstartedThreadGuard {
+    fn drop(&mut self) {
+        if let Some(thr_fd) = self.0.take()
+            && let Err(err) = discard_unstarted_thread_fd(thr_fd.as_raw_fd())
+        {
+            panic!("rlct_clone: failed to discard unstarted thread: {err:?}");
+        }
+    }
+}
 
 /// Spawns a new context sharing the same address space as the current one (i.e. a new thread).
 pub unsafe fn rlct_clone_impl(stack: *mut usize, tcb: &RtTcb) -> Result<usize> {
@@ -10,7 +53,8 @@ pub unsafe fn rlct_clone_impl(stack: *mut usize, tcb: &RtTcb) -> Result<usize> {
     let cur_proc_fd = proc_info.proc_fd.as_ref().unwrap();
 
     let cur_thr_fd = RtTcb::current().thread_fd();
-    let new_thr_fd = cur_proc_fd.dup_into_upper(b"new-thread")?;
+    let mut new_thr_guard = UnstartedThreadGuard(Some(cur_proc_fd.dup_into_upper(b"new-thread")?));
+    let new_thr_fd = new_thr_guard.0.as_ref().unwrap();
 
     // Inherit existing address space
     {
@@ -40,13 +84,27 @@ pub unsafe fn rlct_clone_impl(stack: *mut usize, tcb: &RtTcb) -> Result<usize> {
 
     let start_fd = new_thr_fd.dup_into_upper(b"start")?;
 
+    let new_thr_fd = new_thr_guard.0.take().unwrap();
     let fd = new_thr_fd.as_raw_fd();
     unsafe {
         tcb.thr_fd.get().write(Some(new_thr_fd));
     }
 
     // Unblock context.
-    start_fd.write(&[0])?;
+    if let Err(err) = start_fd.write(&[0]) {
+        match discard_unstarted_thread_fd(fd) {
+            Ok(()) => {
+                drop(unsafe { (*tcb.thr_fd.get()).take() });
+                return Err(err);
+            }
+            Err(Error { errno: EBUSY }) => {
+                return Ok(fd);
+            }
+            Err(discard_err) => {
+                panic!("rlct_clone: discard after start failure failed: {discard_err:?}");
+            }
+        }
+    }
 
     Ok(fd)
 }

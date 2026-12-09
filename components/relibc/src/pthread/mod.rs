@@ -217,6 +217,11 @@ pub(crate) unsafe fn create(
 
     let current_tcb = unsafe { Tcb::current() }.expect("no TCB!");
     let new_tcb = unsafe { Tcb::new(current_tcb.tls_len) }.map_err(|_| Errno(ENOMEM))?;
+    let (tcb_base, tcb_map_size) = new_tcb.mapping_layout();
+    let tcb_raii = MmapGuard {
+        page_start: tcb_base.cast(),
+        mmap_size: tcb_map_size,
+    };
     new_tcb.pthread.flags = flags.bits().into();
     new_tcb.pthread.stack_base = stack_base;
     new_tcb.pthread.stack_size = stack_size;
@@ -251,8 +256,11 @@ pub(crate) unsafe fn create(
     }
 
     let Ok(os_tid) = (unsafe { Sys::rlct_clone(stack, &mut new_tcb.os_specific) }) else {
+        #[cfg(target_os = "redox")]
+        assert!(unsafe { (*new_tcb.os_specific.thr_fd.get()).is_none() });
         return Err(Errno(EAGAIN));
     };
+    core::mem::forget(tcb_raii);
     core::mem::forget(stack_raii);
 
     let sync_state = synchronization_mutex.lock();

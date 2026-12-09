@@ -203,6 +203,27 @@ impl Tcb {
         Ok(&mut *tcb_ptr)
     }
 
+    pub fn mapping_size(tls_len: usize) -> usize {
+        let page_size = Sys::getpagesize();
+        assert_eq!(tls_len % page_size, 0);
+        page_size
+            .checked_add(tls_len)
+            .and_then(|n| n.checked_add(page_size))
+            .expect("TCB mapping size overflow")
+    }
+
+    pub fn mapping_layout(&self) -> (*mut u8, usize) {
+        let page_size = Sys::getpagesize();
+        assert_eq!(self.tcb_len, page_size);
+        let total_size = Self::mapping_size(self.tls_len);
+        let base = unsafe { self.tls_end.sub(self.tls_len).sub(page_size) };
+        assert_eq!(
+            unsafe { base.add(page_size + self.tls_len) },
+            self.tcb_ptr.cast()
+        );
+        (base, total_size)
+    }
+
     /// Get the current TCB
     pub unsafe fn current() -> Option<&'static mut Self> {
         unsafe { Some(&mut *GenericTcb::<OsSpecific>::current_ptr()?.cast()) }
@@ -409,7 +430,8 @@ impl Tcb {
         size: usize,
     ) -> Result<(&'static mut [u8], &'static mut [u8], &'static mut [u8]), DlError> {
         let page_size = Sys::getpagesize();
-        let abi_tls_tcb = unsafe { Self::map(page_size + size + page_size)? };
+        let total_size = Self::mapping_size(size);
+        let abi_tls_tcb = unsafe { Self::map(total_size)? };
         let (abi, tls_tcb) = abi_tls_tcb.split_at_mut(page_size);
         let (tls, tcb) = tls_tcb.split_at_mut(size);
         Ok((abi, tls, tcb))

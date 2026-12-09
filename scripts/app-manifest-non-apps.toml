@@ -237,6 +237,9 @@ reason = "Icon theme data package."
 [non_app.printf-precision-probe]
 reason = "In-OS test probe for printf precision checks."
 
+[non_app.pthread-create-fail-probe]
+reason = "In-OS test probe for failed pthread_create cleanup."
+
 [non_app.pthread-sigmask-probe]
 reason = "In-OS test probe for pthread startup signal mask inheritance."
 

@@ -15011,9 +15011,253 @@ def test_pthread_sigmask(vm, args):
     return False, f"exit dyn={d_st} static={s_st}, passed {len(passed)}/{len(expected)}: {detail}; see {vm.out / 'pthread-sigmask.txt'}"
 
 
+def _parse_ctx_mem_kib(line):
+    m = re.search(r"([\d.]+)\s+([KMG]?B)\s+[\d.]+\s+[KMG]?B\s+\S", line)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2)
+    if unit == "B":
+        return val / 1024.0
+    if unit == "KB":
+        return val
+    if unit == "MB":
+        return val * 1024.0
+    if unit == "GB":
+        return val * 1024.0 * 1024.0
+    return None
+
+
+def _count_procmgr_and_pid_iostat(iostat_text, target_pid):
+    procmgr_kproc = 0
+    pid_fds = 0
+    pid_upper = 0
+    cur_section = None
+    for raw in iostat_text.splitlines():
+        line = raw.rstrip("\r")
+        hdr = re.match(r"^(\d+):\s+(\S.*)$", line)
+        if hdr:
+            sec_pid = int(hdr.group(1))
+            sec_name = hdr.group(2).strip()
+            if sec_name == "procmgr":
+                cur_section = "procmgr"
+            elif sec_pid == target_pid:
+                cur_section = "target"
+            else:
+                cur_section = None
+            continue
+        if cur_section == "procmgr" and "/scheme/kernel.proc/" in line:
+            procmgr_kproc += 1
+        elif cur_section == "target" and re.match(r"^(?:U\s+|\s+)\d+:", line):
+            pid_fds += 1
+            if line.startswith("U"):
+                pid_upper += 1
+    return procmgr_kproc, pid_fds, pid_upper
+
+
+def _read_root_iostat_snapshot(vm, tag, timeout=60):
+    for attempt in range(ROOT_CONTEXT_MAX_ATTEMPTS):
+        seq = vm._next_cmd_seq()
+        nonce = os.urandom(6).hex()
+        begin_expr = f"RIO-BEGIN-{tag}-{seq}-{nonce}-$((40+2))"
+        begin_mark = f"RIO-BEGIN-{tag}-{seq}-{nonce}-42"
+        end_expr = f"RIO-END-{tag}-{seq}-{nonce}-$((40+2))"
+        end_mark = f"RIO-END-{tag}-{seq}-{nonce}-42"
+        rc_expr = f"RIO-RC-{tag}-{seq}-{nonce}-$((40+2))"
+        rc_mark = f"RIO-RC-{tag}-{seq}-{nonce}-42"
+        tmp_path = f"/tmp/rio-{tag}.txt"
+        since = vm.mark()
+        vm.type(
+            f"bash -c 'sudo sh -c \"cat /scheme/sys/iostat > {tmp_path} "
+            f"&& echo {begin_expr} && cat {tmp_path} && echo {end_expr}\"; "
+            f"echo {rc_expr}-$?'\n"
+        )
+        rc_re = rf"{re.escape(rc_mark)}-(\d+)"
+        if vm.wait_serial(rf"\[sudo\] password|{rc_re}", timeout, since):
+            if not re.search(rc_re, vm.text(since)):
+                vm.type("\n")
+        found = vm.wait_serial(rc_re, timeout, since)
+        if not found or int(found.group(1)) != 0:
+            continue
+        cleaned = ANSI_WITH_CURSOR.sub("", vm.text(since))
+        block = re.search(
+            rf"(?s){re.escape(begin_mark)}\n(.*?){re.escape(end_mark)}",
+            cleaned,
+        )
+        if block and "0: procmgr" in block.group(1):
+            return block.group(1)
+    return None
+
+
+def test_pthread_create_fail(vm, args):
+    """Failed pthread_create calls leak no TCB mapping, upper fd, procmgr Thread handle, or unstarted kernel context."""
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, f"no serial login prompt within {args.timeout}s"
+    vm.type("user\n")
+    time.sleep(3)
+    user_uid = read_user_uid(vm, "pcf-uid")
+    if user_uid is None:
+        return False, f"could not read user uid; see {vm.out / 'serial.log'}"
+
+    problems = []
+    summaries = []
+    report_lines = []
+
+    for label, bin_path in (
+        ("dyn", "/usr/bin/pthread-create-fail-probe"),
+        ("static", "/usr/bin/pthread-create-fail-probe-static"),
+    ):
+        go1 = f"/tmp/pcf-{label}-go1"
+        go2 = f"/tmp/pcf-{label}-go2"
+        out_f = f"/tmp/pcf-{label}.out"
+        rc_f = f"/tmp/pcf-{label}.rc"
+        start = guest_run(
+            vm,
+            f"pcf-{label}-start",
+            f"rm -f {go1} {go2} {out_f} {rc_f}; "
+            f"({bin_path} --hold {go1} {go2} {label} >{out_f} 2>&1 & p=$!; wait $p; echo $? >{rc_f}) "
+            f"</dev/null >/dev/null 2>&1 & "
+            f"for i in $(seq 100); do grep -q PCF_BEFORE_READY {out_f} 2>/dev/null && break; sleep 0.2; done; "
+            f"cat {out_f} 2>/dev/null || true",
+            45,
+        )
+        start_out = start.out if not isinstance(start, NoAnswer) else ""
+        m_before = re.search(rf"PCF_BEFORE_READY label={label} pid=(\d+)", start_out)
+        if not m_before:
+            problems.append(f"{label}: did not reach PCF_BEFORE_READY ({start_out.strip()[-160:]})")
+            continue
+        probe_pid = int(m_before.group(1))
+
+        before_ctx = read_root_contexts(vm, f"pcf-{label}-ctx-before", timeout=60)
+        before_io = _read_root_iostat_snapshot(vm, f"pcf-{label}-io-before", timeout=60)
+        if before_ctx is None or before_io is None:
+            problems.append(f"{label}: failed to capture before root context/iostat")
+            guest_run(vm, f"pcf-{label}-abort", f"touch {go1} {go2}", 15)
+            continue
+        before_rows, _ = before_ctx
+        before_pid_rows = [r for r in before_rows if r.pid == probe_pid and r.euid == user_uid]
+        before_bs_kproc, before_pfds, before_pupper = _count_procmgr_and_pid_iostat(before_io, probe_pid)
+        before_mems = [m for m in (_parse_ctx_mem_kib(r.line) for r in before_pid_rows) if m is not None]
+        before_mem = max(before_mems) if before_mems else None
+
+        after_wait = guest_run(
+            vm,
+            f"pcf-{label}-run",
+            f"touch {go1}; "
+            f"for i in $(seq 400); do grep -q PCF_AFTER_READY {out_f} 2>/dev/null && break; "
+            f"test -f {rc_f} && break; sleep 0.25; done; "
+            f"cat {out_f} 2>/dev/null || true",
+            150,
+        )
+        after_out = after_wait.out if not isinstance(after_wait, NoAnswer) else ""
+        m_after = re.search(
+            rf"PCF_AFTER_READY label={label} pid={probe_pid} filled=(\d+) "
+            r"eagain1=(\d+) other1=(\d+) ok1=(\d+) "
+            r"eagain2=(\d+) other2=(\d+) ok2=(\d+) "
+            r"boundary3=(\d+) dworker=(-?\d+) dself=(-?\d+) dother=(-?\d+) wsurv=(\d+) exitrace=(\d+)",
+            after_out,
+        )
+        if not m_after:
+            problems.append(f"{label}: did not reach PCF_AFTER_READY ({after_out.strip()[-200:]})")
+            guest_run(vm, f"pcf-{label}-abort2", f"touch {go2}", 15)
+            continue
+
+        after_ctx = read_root_contexts(vm, f"pcf-{label}-ctx-after", timeout=60)
+        after_io = _read_root_iostat_snapshot(vm, f"pcf-{label}-io-after", timeout=60)
+        if after_ctx is None or after_io is None:
+            problems.append(f"{label}: failed to capture after root context/iostat")
+            guest_run(vm, f"pcf-{label}-abort3", f"touch {go2}", 15)
+            continue
+        after_rows, _ = after_ctx
+        after_pid_rows = [r for r in after_rows if r.pid == probe_pid]
+        after_bs_kproc, after_pfds, after_pupper = _count_procmgr_and_pid_iostat(after_io, probe_pid)
+        after_mems = [m for m in (_parse_ctx_mem_kib(r.line) for r in after_pid_rows) if m is not None]
+        after_mem = max(after_mems) if after_mems else None
+
+        done_wait = guest_run(
+            vm,
+            f"pcf-{label}-done",
+            f"touch {go2}; "
+            f"for i in $(seq 100); do test -f {rc_f} && break; sleep 0.2; done; "
+            f"echo RC=$(cat {rc_f} 2>/dev/null || echo MISSING); cat {out_f} 2>/dev/null || true",
+            45,
+        )
+        done_out = done_wait.out if not isinstance(done_wait, NoAnswer) else ""
+        m_rc = re.search(r"RC=(\d+)", done_out)
+        rc = int(m_rc.group(1)) if m_rc else None
+
+        exit_ctx = read_root_contexts(vm, f"pcf-{label}-ctx-exit", timeout=60)
+        exit_leftover = -1
+        if exit_ctx is not None:
+            exit_rows, _ = exit_ctx
+            exit_leftover = sum(
+                1 for r in exit_rows if r.pid == probe_pid or "pthread-create-fail-probe" in r.name
+            )
+
+        filled = int(m_after.group(1))
+        eagain1, other1, ok1 = int(m_after.group(2)), int(m_after.group(3)), int(m_after.group(4))
+        eagain2, other2, ok2 = int(m_after.group(5)), int(m_after.group(6)), int(m_after.group(7))
+        boundary3 = int(m_after.group(8))
+        dworker, dself, dother, wsurv, exitrace = (
+            int(m_after.group(9)),
+            int(m_after.group(10)),
+            int(m_after.group(11)),
+            int(m_after.group(12)),
+            int(m_after.group(13)),
+        )
+
+        ctx_before = len(before_pid_rows)
+        ctx_after = len(after_pid_rows)
+        bs_delta = after_bs_kproc - before_bs_kproc
+        pfd_delta = after_pfds - before_pfds
+        pupper_delta = after_pupper - before_pupper
+        mem_delta = (after_mem - before_mem) if (before_mem is not None and after_mem is not None) else None
+
+        row_line = (
+            f"{label}: pid={probe_pid} rc={rc} filled={filled} "
+            f"1slot={eagain1}/{other1}/{ok1} 2slot={eagain2}/{other2}/{ok2} boundary3={boundary3} "
+            f"discard_checks=(worker={dworker},self={dself},other={dother},surv={wsurv},exitrace={exitrace}) "
+            f"ctx={ctx_before}->{ctx_after} exit_leftover={exit_leftover} "
+            f"procmgr_kproc={before_bs_kproc}->{after_bs_kproc}(d={bs_delta}) "
+            f"probe_fds={before_pfds}->{after_pfds}(upper={before_pupper}->{after_pupper}) "
+            f"mem_kib={before_mem}->{after_mem}(d={mem_delta})"
+        )
+        report_lines.append(row_line)
+        summaries.append(row_line)
+
+        if ctx_before != 1:
+            problems.append(f"{label}: positive control expected 1 context before, saw {ctx_before}")
+        if ctx_after != 1:
+            problems.append(f"{label}: leaked contexts after failed pthread_create ({ctx_before}->{ctx_after})")
+        if exit_leftover != 0:
+            problems.append(f"{label}: leftover contexts after exit ({exit_leftover})")
+        if bs_delta > 6:
+            problems.append(f"{label}: procmgr kernel.proc handles grew by {bs_delta} ({before_bs_kproc}->{after_bs_kproc})")
+        if pfd_delta > 0 or pupper_delta > 0:
+            problems.append(f"{label}: probe fds grew ({before_pfds}->{after_pfds}, upper {before_pupper}->{after_pupper})")
+        if mem_delta is None or mem_delta > 256.0:
+            problems.append(f"{label}: probe memory grew by {mem_delta} KiB ({before_mem}->{after_mem})")
+        if eagain1 != 50 or other1 != 0 or ok1 != 0 or eagain2 != 50 or other2 != 0 or ok2 != 0:
+            problems.append(f"{label}: unexpected EMFILE slot results 1slot={eagain1}/{other1}/{ok1} 2slot={eagain2}/{other2}/{ok2}")
+        if boundary3 != 1:
+            problems.append(f"{label}: 3-slot boundary pthread_create/join failed")
+        if dworker != 16 or dself != 16 or dother != 1 or wsurv != 1 or exitrace != 1:
+            problems.append(f"{label}: DiscardUnstarted checks failed (dworker={dworker} dself={dself} dother={dother} wsurv={wsurv} exitrace={exitrace})")
+        if rc != 0:
+            problems.append(f"{label}: probe exit status {rc}")
+
+    (vm.out / "pthread-create-fail.txt").write_text("\n".join(report_lines) + "\n")
+    if "KERNEL PANIC" in vm.text(0):
+        problems.append("KERNEL PANIC on serial")
+    if problems:
+        return False, "; ".join(problems[:6]) + f"; see {vm.out / 'pthread-create-fail.txt'}"
+    return True, " | ".join(summaries) + f"; see {vm.out / 'pthread-create-fail.txt'}"
+
+
 TESTS = {"boot": test_boot, "shells": test_shells, "logout": test_logout, "ls-loop": test_ls_loop,
          "signal-handle": test_signal_handle, "tiocsctty": test_tiocsctty, "sigwinch": test_sigwinch,
-         "exec-sig": test_exec_sig, "exec-pending-sig": test_exec_pending_sig, "pthread-sigmask": test_pthread_sigmask, "log-sink": test_log_sink,
+         "exec-sig": test_exec_sig, "exec-pending-sig": test_exec_pending_sig, "pthread-sigmask": test_pthread_sigmask,
+         "pthread-create-fail": test_pthread_create_fail, "log-sink": test_log_sink,
          "login-file-scope": test_login_file_scope, "screenshots": test_screenshots,
          "tpm": test_tpm, "lockdown": test_lockdown, "login-namespace": test_login_namespace,
          "dev-parity": test_dev_parity, "firefox-headless": test_firefox_headless, "rand-seed": test_rand_seed,

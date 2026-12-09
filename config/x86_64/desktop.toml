@@ -95,6 +95,7 @@ exec-handles-probe = {}
 exec-sig-probe = {}
 exec-pending-sig-probe = {}
 pthread-sigmask-probe = {}
+pthread-create-fail-probe = {}
 forcekill-wakeup-probe = {}
 sigkill-exit-probe = {}
 sigcont-probe = {}
