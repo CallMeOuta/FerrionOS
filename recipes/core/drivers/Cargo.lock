@@ -349,16 +349,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "chashmap"
-version = "2.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3314f092b1220acf4f790cd7d89217bba5a53dc52bca31d58581d0e925e78b2"
-dependencies = [
- "owning_ref",
- "parking_lot",
-]
-
-[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1148,7 +1138,6 @@ version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
- "owning_ref",
  "scopeguard",
 ]
 
@@ -1288,15 +1277,6 @@ dependencies = [
  "libc",
  "libredox",
  "sdl2",
-]
-
-[[package]]
-name = "owning_ref"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ff55baddef9e4ad00f88b6c743a2a8062d4c6ade126c2a528644b8e444d52ce"
-dependencies = [
- "stable_deref_trait",
 ]
 
 [[package]]
@@ -2503,7 +2483,6 @@ name = "xhcid"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
- "chashmap",
  "common",
  "config",
  "crossbeam-channel",
@@ -2511,6 +2490,7 @@ dependencies = [
  "futures",
  "libredox",
  "log",
+ "parking_lot",
  "pcid",
  "plain",
  "redox-scheme",
