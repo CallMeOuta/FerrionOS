@@ -89,6 +89,45 @@ index f95b3355..78d2e696 100644
                  -1,
                  0,
              )
+diff --git a/AK/Rust/src/stack.rs b/AK/Rust/src/stack.rs
+index ebff678d..d61a2f6b 100644
+--- a/AK/Rust/src/stack.rs
++++ b/AK/Rust/src/stack.rs
+@@ -138,7 +138,33 @@ fn thread_stack_lowest_address() -> Option<usize> {
+     Some(low_limit + stack_guarantee as usize)
+ }
+ 
+-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
++#[cfg(target_os = "redox")]
++fn thread_stack_lowest_address() -> Option<usize> {
++    unsafe extern "C" {
++        fn pthread_getattr_np(native: libc::pthread_t, attr: *mut libc::pthread_attr_t) -> libc::c_int;
++        fn pthread_attr_getstack(
++            attr: *const libc::pthread_attr_t,
++            stackaddr: *mut *mut libc::c_void,
++            stacksize: *mut libc::size_t,
++        ) -> libc::c_int;
++    }
++    unsafe {
++        let mut attributes: libc::pthread_attr_t = std::mem::zeroed();
++        if pthread_getattr_np(libc::pthread_self(), &raw mut attributes) != 0 {
++            return None;
++        }
++        let mut address = std::ptr::null_mut();
++        let mut size = 0;
++        let result = pthread_attr_getstack(&raw const attributes, &raw mut address, &raw mut size);
++        libc::pthread_attr_destroy(&raw mut attributes);
++        if result != 0 {
++            return None;
++        }
++        Some(address as usize)
++    }
++}
++
++#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "redox", windows)))]
+ fn thread_stack_lowest_address() -> Option<usize> {
+     None
+ }
 diff --git a/AK/StackInfo.cpp b/AK/StackInfo.cpp
 index 80991b0d..c9ddf18c 100644
 --- a/AK/StackInfo.cpp
