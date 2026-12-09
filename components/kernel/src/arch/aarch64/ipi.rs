@@ -1,7 +1,9 @@
 use core::sync::atomic::Ordering;
 
 use crate::{
-    context::switch::drain_ipi_context_wakeups, percpu::PercpuBlock, sync::CleanLockToken,
+    context::{self, switch::drain_ipi_context_wakeups},
+    percpu::PercpuBlock,
+    sync::CleanLockToken,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -9,6 +11,7 @@ use crate::{
 pub enum IpiKind {
     Wakeup = 0,
     Tlb = 1,
+    Switch = 2,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -64,6 +67,17 @@ pub(crate) fn handle(hwirq: u32, raw_iar: u32) -> bool {
             unsafe { core::arch::asm!("dmb ish", options(nostack, preserves_flags)) };
             PercpuBlock::current().maybe_handle_tlb_shootdown();
             true
+        }
+        x if x == IpiKind::Switch as u32 => {
+            crate::arch::device::irqchip::end_root(raw_iar);
+            let mut token = unsafe { CleanLockToken::new() };
+            let being_sigkilled = { context::current().read(token.token()).being_sigkilled };
+            if being_sigkilled {
+                crate::syscall::exit_this_context(None, &mut token);
+            }
+            let _ = context::switch(&mut token);
+            context::signal::signal_handler(&mut token);
+            return true;
         }
         _ => false,
     };
