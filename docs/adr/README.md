@@ -62,4 +62,5 @@ Each record explains a decision a reader would otherwise reverse by mistake: its
 | [0061](0061-cryptography-policy.md) | Cryptography policy: hybrid X25519+sntrup761, ChaCha20/AES-256 on AES hardware, TLS 1.3+, four named exceptions and host check |
 | [0062](0062-gpu-quotas-and-compositor-reserve.md) | Per-handle, per-uid and global GPU quotas, wait-based submit backpressure and the Control-anchored compositor reserve |
 | [0063](0063-gpu-grant-and-user-session-access.md) | GPU grant for user sessions and ferrion-run narrowing |
+| [0064](0064-scheme-caller-uid-allowlist.md) | Scheme services receive caller uid/gid only on kernel-supplied opcodes via vendored redox-scheme |
 | [0065](0065-blocked-wait-spurious-wake-reblock.md) | Blocked kernel waits re-check pending signals under `ContextLock` and re-block on spurious wakes |
