@@ -5420,18 +5420,19 @@ HARDWARE_SCHEMES = ["irq", "serio", "kernel.acpi", "pci", "acpi"]
 
 
 def wait_and_login_screen(vm, args):
-    """Logs in through VT 3 text login for wm-session configs, or Orbital login otherwise."""
-    if args.config.startswith("wm-session"):
-        deadline = time.monotonic() + args.timeout
-        login = None
-        while time.monotonic() < deadline:
-            frame = vm.screenshot()
-            if frame.kind() == "text":
-                login = settle(vm, 10, still=1.5)
-                break
-            time.sleep(0.5)
-        if login is None:
-            return None, None, f"no text login on VT 3 within {args.timeout}s"
+    """Logs in through VT 3 text login for ferrion-wm configs, or Orbital login otherwise."""
+    deadline = time.monotonic() + args.timeout
+    login_kind = None
+    while time.monotonic() < deadline:
+        frame = vm.screenshot()
+        if is_login_frame(frame, vm.text(0)):
+            login_kind = frame.kind()
+            break
+        time.sleep(0.2)
+    if login_kind is None:
+        return None, None, f"no login within {args.timeout}s"
+    if login_kind == "text":
+        login = settle(vm, 10, still=1.5)
         login.save_png(vm.out / "login.png")
         sendkeys(vm.command, "user\n")
         session_deadline = time.monotonic() + args.timeout
@@ -5446,12 +5447,6 @@ def wait_and_login_screen(vm, args):
             desktop = settle(vm, 5)
         desktop.save_png(vm.out / "desktop.png")
         return login, desktop, None
-    kind = None
-    while vm.elapsed() < args.timeout and kind != "login":
-        kind = vm.screenshot().kind()
-        time.sleep(0.2)
-    if kind != "login":
-        return None, None, f"no graphical login within {args.timeout}s"
     login = settle(vm, 10)
     login.save_png(vm.out / "login.png")
     # The login screen has `user` filled in and an empty password: Enter logs in.
@@ -5512,6 +5507,11 @@ def test_lockdown(vm, args):
     missing = [driver for driver in LOCKDOWN_DRIVERS if driver not in processes]
     if missing:
         problems.append(f"drivers not running: {missing} (see {vm.out / 'ps.txt'})")
+    if login.kind() == "text":
+        wm_ctx = run("grep 'ferrion-wm' /scheme/sys/context", "wm-ctx") or ""
+        wm_euids = [int(m) for m in re.findall(r"(?m)^\s*\d+\s+(\d+)\s.*ferrion-wm\b", wm_ctx)]
+        if 1000 not in wm_euids:
+            problems.append(f"user ferrion-wm (euid 1000) not in /scheme/sys/context (saw {wm_euids})")
 
     listing = run("ls /scheme", "scheme-list")
     schemes = set(re.findall(r"[\w.-]+", listing or ""))
@@ -5609,6 +5609,16 @@ def test_driver_namespaces(vm, args):
     if iostat is None:
         return False, "/scheme/sys/iostat printed no process"
     (vm.out / "iostat.txt").write_text(iostat)
+    if login.kind() == "text":
+        since = vm.mark()
+        vm.type("grep 'ferrion-wm' /scheme/sys/context; echo wm-ctx-$((40+2))\n")
+        wm_ctx = vm.wait_serial(r"(?s)\n(.*)wm-ctx-42", 30, since)
+        wm_euids = [
+            int(m)
+            for m in re.findall(r"(?m)^\s*\d+\s+(\d+)\s.*ferrion-wm\b", wm_ctx.group(1) if wm_ctx else "")
+        ]
+        if 1000 not in wm_euids:
+            problems.append(f"user ferrion-wm (euid 1000) not in /scheme/sys/context (saw {wm_euids})")
     processes = iostat_processes(iostat)
     namespace_ids = {scheme for threads in processes.values() for _, rows in threads
                      for _, scheme, path in rows if path.startswith("namespace:")}
