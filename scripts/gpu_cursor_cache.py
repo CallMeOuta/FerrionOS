@@ -17,7 +17,7 @@ from desktop_gpu import (
 
 WM_LOG_PATH = "/tmp/ferrion-wm.log"
 PROBE_LOG_PATH = "/tmp/cc-files.log"
-TRACE_EVENTS = ("virtio_gpu_cmd_ctx_submit",)
+TRACE_EVENTS = ("virtio_gpu_cmd_ctx_submit", "virtio_gpu_cmd_set_scanout_blob")
 QMP_ABS_MAX = 32767
 FRAME_POLL_LIMIT = 80
 FRAME_POLL_INTERVAL_S = 0.15
@@ -34,6 +34,46 @@ READBACK_RE = re.compile(
 CURSOR_ACTION_RE = re.compile(
     r"DD2_CURSOR\s+action=(\w+)\s+serial=(\d+)\s+buf=(\d+)\s+hotspot=(-?\d+),(-?\d+)"
 )
+CTX_SUBMIT_RE = re.compile(r"\bvirtio_gpu_cmd_ctx_submit\b.*\bctx\s+(0x[0-9a-fA-F]+)")
+SCANOUT_BLOB_RE = re.compile(r"\bvirtio_gpu_cmd_set_scanout_blob\b")
+
+
+def summarize_trace_submits(lines):
+    blob_idxs = [i for i, line in enumerate(lines) if SCANOUT_BLOB_RE.search(line)]
+    if len(blob_idxs) < 2:
+        return {
+            "trace_frames": 0,
+            "ctx_submits": 0,
+            "ctx_submits_per_frame": None,
+            "ctx_submits_by_ctx": {},
+            "wm_ctx": None,
+            "wm_ctx_submits": 0,
+            "wm_ctx_submits_per_frame": None,
+        }
+    segment = lines[blob_idxs[0] : blob_idxs[-1]]
+    trace_frames = len(blob_idxs) - 1
+    by_ctx = {}
+    total = 0
+    for line in segment:
+        m = CTX_SUBMIT_RE.search(line)
+        if not m:
+            continue
+        ctx_id = m.group(1)
+        by_ctx[ctx_id] = by_ctx.get(ctx_id, 0) + 1
+        total += 1
+    wm_ctx_id = next(iter(by_ctx)) if len(by_ctx) == 1 else None
+    wm_submits = by_ctx[wm_ctx_id] if wm_ctx_id is not None else None
+    return {
+        "trace_frames": trace_frames,
+        "ctx_submits": total,
+        "ctx_submits_per_frame": round(total / trace_frames, 2),
+        "ctx_submits_by_ctx": by_ctx,
+        "wm_ctx": wm_ctx_id,
+        "wm_ctx_submits": wm_submits,
+        "wm_ctx_submits_per_frame": round(wm_submits / trace_frames, 2)
+        if wm_submits is not None
+        else None,
+    }
 
 
 def parse_frame_lines(text):
@@ -373,16 +413,19 @@ def run_cursor_cache(args, out, vm_cls, root_shell, run_status):
             report["phases"][name] = entry
             return entry
 
-        submits_before_stat = len(vm.trace("virtio_gpu_cmd_ctx_submit"))
+        trace_before_stat = len(vm.trace())
         l0 = wm_line_count(vm, run_status, args.timeout)
         stat_entry = record_phase("stationary_default", l0, STATIONARY_FRAMES, 0)
-        submits_after_stat = len(vm.trace("virtio_gpu_cmd_ctx_submit"))
-        stat_submits = submits_after_stat - submits_before_stat
-        stat_entry["ctx_submits"] = stat_submits
-        if stat_entry["frames"] > 0:
-            stat_entry["ctx_submits_per_frame"] = round(stat_submits / stat_entry["frames"], 2)
+        stat_trace = summarize_trace_submits(vm.trace()[trace_before_stat:])
+        stat_entry.update(stat_trace)
+        if stat_trace["trace_frames"] < 1:
+            problems.append("stationary_default: trace had < 2 set_scanout_blob events")
+        elif stat_trace["wm_ctx"] is None:
+            problems.append(
+                f"stationary_default: expected 1 GPU context, got {stat_trace['ctx_submits_by_ctx']}"
+            )
 
-        submits_before_motion = len(vm.trace("virtio_gpu_cmd_ctx_submit"))
+        trace_before_motion = len(vm.trace())
         l1 = wm_line_count(vm, run_status, args.timeout)
         for step in range(MOTION_STEPS):
             mx = bg_x + (step - MOTION_STEPS // 2) * 8.0
@@ -398,11 +441,14 @@ def run_cursor_cache(args, out, vm_cls, root_shell, run_status):
             wait_after_line=l1_post,
             min_post_frames=POST_ACTION_FRAMES,
         )
-        submits_after_motion = len(vm.trace("virtio_gpu_cmd_ctx_submit"))
-        motion_submits = submits_after_motion - submits_before_motion
-        motion_entry["ctx_submits"] = motion_submits
-        if motion_entry["frames"] > 0:
-            motion_entry["ctx_submits_per_frame"] = round(motion_submits / motion_entry["frames"], 2)
+        motion_trace = summarize_trace_submits(vm.trace()[trace_before_motion:])
+        motion_entry.update(motion_trace)
+        if motion_trace["trace_frames"] < 1:
+            problems.append("motion_only_default: trace had < 2 set_scanout_blob events")
+        elif motion_trace["wm_ctx"] is None:
+            problems.append(
+                f"motion_only_default: expected 1 GPU context, got {motion_trace['ctx_submits_by_ctx']}"
+            )
 
         l2 = wm_line_count(vm, run_status, args.timeout)
         send_abs(qmp_send, in_x / lw, in_y / lh)
@@ -602,10 +648,12 @@ def run_cursor_cache(args, out, vm_cls, root_shell, run_status):
             False,
             f"stationary_rb={stat.get('frame_cursor_readbacks')}/{stat.get('frames')}f "
             f"({stat.get('readbacks_per_frame')}/f) submits/f={stat.get('ctx_submits_per_frame')} "
+            f"wm={stat.get('wm_ctx_submits_per_frame')} "
             f"problems={len(problems)}: {'; '.join(problems[:4])}; see {report_path}",
         )
     return (
         True,
         f"stationary_rb=0/{stat.get('frames')}f (0.0/f) submits/f={stat.get('ctx_submits_per_frame')} "
-        f"all 15 phases green; see {report_path}",
+        f"wm={stat.get('wm_ctx_submits_per_frame')} ({stat.get('wm_ctx')}, {stat.get('trace_frames')} trace f) "
+        f"all 16 phases green; see {report_path}",
     )
