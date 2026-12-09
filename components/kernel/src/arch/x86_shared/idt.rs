@@ -46,14 +46,15 @@ impl Idt {
 
     #[inline]
     pub(crate) fn set_reserved(&mut self, index: u8, reserved: bool) {
-        let bit = 1 << (index % 32);
+        let bit = 1u32 << (index % 32);
         let word = &mut self.reservations[usize::from(index / 32)];
 
         if reserved {
-            *word |= 1 << bit;
+            *word |= bit;
         } else {
-            *word &= !(1 << bit);
+            *word &= !bit;
         }
+        assert_eq!(self.is_reserved(index), reserved);
     }
 }
 
