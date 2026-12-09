@@ -1,0 +1,24 @@
+FerrionOS: Respect OpenSSL system MinProtocol floor in wget
+
+Do not allow --secure-protocol (such as TLSv1_2) to lower the minimum
+TLS protocol version below an OpenSSL system policy floor configured
+in /etc/ssl/openssl.cnf. Check SSL_CTX_get_min_proto_version() before
+calling SSL_CTX_set_min_proto_version() and fail if the requested
+version is below the system floor.
+
+--- a/src/openssl.c
++++ b/src/openssl.c
+@@ -314,7 +314,12 @@ ssl_init (void)
+ 
+ #if !defined(LIBRESSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER >= 0x10100000L)
+   if (ssl_proto_version)
+-    SSL_CTX_set_min_proto_version(ssl_ctx, ssl_proto_version);
++    {
++      long policy_min = SSL_CTX_get_min_proto_version(ssl_ctx);
++      if (policy_min > 0 && ssl_proto_version < policy_min)
++        goto error;
++      SSL_CTX_set_min_proto_version(ssl_ctx, ssl_proto_version);
++    }
+ #endif
+ 
+   /* OpenSSL ciphers: https://www.openssl.org/docs/apps/ciphers.html
