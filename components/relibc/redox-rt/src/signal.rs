@@ -834,8 +834,10 @@ pub fn setup_sighandler(tcb: &RtTcb, first_thread: bool) {
     }
     setup_sighandler_thread(tcb);
 
-    // TODO: handle error
-    let _ = set_sigmask(Some(0), None);
+    if !first_thread {
+        // TODO: handle error
+        let _ = set_sigmask(Some(0), None);
+    }
 }
 pub type RtSigarea = RtTcb; // TODO
 pub fn current_setsighandler_struct() -> SetSighandlerData {
