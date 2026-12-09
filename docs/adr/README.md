@@ -53,6 +53,7 @@ Each record explains a decision a reader would otherwise reverse by mistake: its
 | [0048](0048-nw1-network-stack.md) | NW1 network stack transport, direct-IRQ virtio-netd, socket options, DNS retry/TCP fallback and IPv4 getifaddrs |
 | [0049](0049-fork-file-table-and-grants.md) | Fork, exec and posix_spawn lock order, child file-table reconciliation, fail-closed close-on-exec, grant snapshots and bounded child cleanup |
 | [0050](0050-exec-runtime-handles.md) | Upper-table runtime handle retention, separate scan handles and fail-closed enforcement across exec and posix_spawn |
+| [0051](0051-ferrion-wm-default-desktop.md) | ferrion-wm as the default desktop session on x86_64 with VT 3 login handoff and Wayland desktop apps |
 | [0053](0053-exec-sibling-threads.md) | Ending sibling threads on exec via FerrionOS-owned procmgr thread-handle verb `0x4645_0001` |
 | [0054](0054-app-manifests.md) | App manifests, undeclared means denied, and outside software through the broker |
 | [0055](0055-nw2-netd-leases.md) | NW2 ferrion-netd DHCPv4 lease daemon, read-only netstatus, root-only netctl, driver link state, and net-lease |

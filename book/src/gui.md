@@ -1,22 +1,21 @@
 # GUI
 
-The graphical session of FerrionOS is provided by programs that run in user space.
+The graphical session of FerrionOS on `x86_64` is provided by `ferrion-wm`, a user-owned Wayland compositor started from the console login on virtual terminal 3.
 
-- **Orbital** is the display server and window manager. It sets up the `orbital` scheme, manages the display, and handles requests for window creation, redraws and event polling.
-- **`orblogin`** is the graphical login screen.
-- **`launcher`** is the bar that starts applications.
+- **`ferrion-wm`** is the Wayland compositor and window manager. It manages outputs, input handoff, and Wayland client windows as the logged-in user (`euid=1000`), not as root.
+- **`login`** on virtual terminal 3 authenticates the user, opens the virtual terminal's input consumer descriptor, sets up `/var/run/user/<uid>` and `session.log`, sets `GSETTINGS_BACKEND=keyfile`, and hands off to `/usr/bin/ferrion-wm` as configured by `/etc/login-session.toml` and `/etc/ferrion-wm/session.kdl`. Exiting `ferrion-wm` (`Mod+Shift+E`) returns to the login prompt on virtual terminal 3 without auto-restarting.
 
-A filesystem configuration starts them from an init file: `config/desktop-minimal.toml` writes `/usr/lib/init.d/20_orbital`, which starts `orbital` with `orblogin` and `launcher` on the third virtual terminal.
+A filesystem configuration enables this session from an init unit: `config/desktop-minimal.toml` writes `/usr/lib/init.d/30_ferrion_session.service`, which runs `getty 3` with `FERRION_LOGIN_SESSION=1` on the third virtual terminal.
 
 ## Programs
 
-The `desktop` configuration currently installs these programs with a graphical interface:
+The `desktop` configuration currently installs these programs with a Wayland graphical interface:
 
 - COSMIC Terminal (`cosmic-term`), a terminal emulator
 - COSMIC Files (`cosmic-files`), a file manager
 - COSMIC Editor (`cosmic-edit`), a text editor
-- The graphical installer (`installer-gui`)
-- Orbital's own utilities (`orbutils`)
+- Loupe (`loupe`), an image viewer
+- The graphical installer (`installer-gui`), which runs as the unprivileged user and delegates disk writes to `/usr/libexec/ferrion-install-helper` via `sudo -S`
 
 Which desktop apps FerrionOS ships is not settled and may change. One consistent desktop is a goal ([Influences](./influences.md)).
 

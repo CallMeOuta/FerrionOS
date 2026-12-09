@@ -9,11 +9,11 @@ On UEFI, FerrionOS boots without printing text on the screen:
 1. The screen stays black for one second. A key pressed in this second opens the bootloader's menu and brings back the text log of the boot.
 2. Without a key, the bootloader takes the best display mode, fills the screen with the background color and starts the kernel.
 3. A splash appears: the background color and a progress bar that advances on real boot events.
-4. The graphical login appears.
+4. The login prompt appears on virtual terminal 3.
 
 A key pressed while the splash is shown replaces it with the boot log. The kernel's messages go to the serial port in every case. Errors, panics and the password prompt of an encrypted filesystem still appear on the screen.
 
-In QEMU, the desktop image goes from power-on to the graphical login in about 3 seconds this way, and `scripts/vm-test.py boot` checks that no text appears before the login ([Testing](./testing-practices.md)).
+In QEMU, the desktop image goes from power-on to the login prompt in a few seconds this way, and `scripts/vm-test.py boot` checks that no text appears before the login ([Testing](./testing-practices.md)).
 
 A boot through BIOS is not quiet: the bootloader shows its menu and waits, as described below.
 
@@ -105,14 +105,14 @@ The initfs stage loads the drivers and daemons that are needed to reach the root
 
 ### Root Filesystem Stage
 
-Init then continues with the files on the root filesystem, in `/usr/lib/init.d` and `/etc/init.d`. They start everything that is not needed to reach the storage device: the remaining PCI drivers, `ptyd`, the `sudo` daemon, the network stack (`netstack`) with `dhcpd`, the audio daemon and the consoles. The units of the `base` package are in `init.d` of its source, and a filesystem configuration adds its own files: `config/desktop-minimal.toml`, for example, writes `/usr/lib/init.d/20_orbital`, which starts Orbital.
+Init then continues with the files on the root filesystem, in `/usr/lib/init.d` and `/etc/init.d`. They start everything that is not needed to reach the storage device: the remaining PCI drivers, `ptyd`, the `sudo` daemon, the network stack (`netstack`) with `dhcpd`, the audio daemon and the consoles. The units of the `base` package are in `init.d` of its source, and a filesystem configuration adds its own files: `config/desktop-minimal.toml`, for example, writes `/usr/lib/init.d/30_ferrion_session.service`, which starts the graphical session login on virtual terminal 3.
 
 ## Login
 
 After the init units have started the drivers and daemons, the system offers a login:
 
-- On an image with a desktop, Orbital starts the graphical login, `orblogin`.
-- A text console and the serial console show the prompt `ferrion login:`, where `ferrion` is the host name from `/etc/hostname`.
+- On an `x86_64` desktop image, virtual terminal 3 shows the `ferrion login:` prompt and starts the user-owned `ferrion-wm` Wayland session after authentication; exiting the session returns to the prompt.
+- Virtual terminal 2 (`Super+F2`) and the serial console show the text login prompt `ferrion login:`, where `ferrion` is the host name from `/etc/hostname`.
 
 The login program prints `/etc/motd` and starts the user's login shell. In the x86_64 desktop image the login shell of `user` is Nushell, and `root` uses Ion ([Shells](./shell.md)). The accounts of an image built from the repository's configurations are development accounts ([Security](./security.md)).
 
