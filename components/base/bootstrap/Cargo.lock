@@ -20,7 +20,7 @@ version = "0.0.0"
 dependencies = [
  "arrayvec",
  "hashbrown",
- "libredox",
+ "libredox 0.1.25",
  "linked_list_allocator",
  "log",
  "plain",
@@ -84,6 +84,16 @@ dependencies = [
  "bitflags",
  "libc",
  "plain",
+ "redox_syscall",
+]
+
+[[package]]
+name = "libredox"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "482919959e69f0d67493e9220edb433ffc42ae98e59ceba4ed58697eb49b9bf8"
+dependencies = [
+ "libc",
  "redox_syscall",
 ]
 
@@ -157,7 +167,7 @@ dependencies = [
  "generic-rt",
  "goblin",
  "ioslice",
- "libredox",
+ "libredox 0.1.25",
  "plain",
  "redox-path",
  "redox_syscall",
@@ -165,11 +175,9 @@ dependencies = [
 
 [[package]]
 name = "redox-scheme"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19c965a2cf25eaf2bab12a7aa83165b018b880293ce1005ab76eb9ab795cc89c"
+version = "0.13.0"
 dependencies = [
- "libredox",
+ "libredox 0.2.0",
  "redox_syscall",
 ]
 
