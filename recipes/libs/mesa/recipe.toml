@@ -15,6 +15,7 @@ patches = [
     "ferrion-libsync-wait.patch",
     "ferrion-venus.patch",
     "ferrion-zink.patch",
+    "ferrion-zink-dmabuf-sync-file.patch",
     "ferrion-gbm.patch",
     "ferrion-wayland-clock.patch",
     "ferrion-wayland-egl.patch",
