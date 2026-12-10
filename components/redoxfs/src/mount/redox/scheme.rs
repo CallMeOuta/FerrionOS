@@ -284,7 +284,6 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                                 parent_ptr_opt,
                                 node.ptr(),
                                 Some(data),
-                                uid,
                             ),
                             PhantomData,
                         ))
@@ -293,13 +292,7 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                         return Err(Error::new(EISDIR));
                     } else {
                         Handle::ResourceDir((
-                            DirResource::new(
-                                path.to_string(),
-                                parent_ptr_opt,
-                                node.ptr(),
-                                None,
-                                uid,
-                            ),
+                            DirResource::new(path.to_string(), parent_ptr_opt, node.ptr(), None),
                             PhantomData,
                         ))
                     }
@@ -385,7 +378,7 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                     }
 
                     Handle::ResourceFile((
-                        FileResource::new(path.to_string(), parent_ptr_opt, node_ptr, flags, uid),
+                        FileResource::new(path.to_string(), parent_ptr_opt, node_ptr, flags),
                         PhantomData,
                     ))
                 }
@@ -441,12 +434,12 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
 
                 if dir {
                     Handle::ResourceDir((
-                        DirResource::new(path.to_string(), parent_ptr_opt, node_ptr, None, uid),
+                        DirResource::new(path.to_string(), parent_ptr_opt, node_ptr, None),
                         PhantomData,
                     ))
                 } else {
                     Handle::ResourceFile((
-                        FileResource::new(path.to_string(), parent_ptr_opt, node_ptr, flags, uid),
+                        FileResource::new(path.to_string(), parent_ptr_opt, node_ptr, flags),
                         PhantomData,
                     ))
                 }
@@ -1152,11 +1145,12 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         Ok(())
     }
 
-    fn futimens(&mut self, id: usize, times: &[TimeSpec], _ctx: &CallerCtx) -> Result<()> {
+    fn futimens(&mut self, id: usize, times: &[TimeSpec], ctx: &CallerCtx) -> Result<()> {
         // println!("Futimens {}, {}", id, times.len());
+        let (_pid, uid, _gid) = get_uid_gid_from_pid(&self.proc_creds_capability, ctx.pid)?;
         self.writable()?;
         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
-        self.fs.tx(|tx| file.utimens(times, tx))
+        self.fs.tx(|tx| file.utimens(times, uid, tx))
     }
 
     fn getdents<'buf>(

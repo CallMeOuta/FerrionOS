@@ -76,8 +76,6 @@ pub trait Resource<D: Disk> {
 
     fn node_ptr(&self) -> TreePtr<Node>;
 
-    fn uid(&self) -> u32;
-
     fn set_path(&mut self, path: &str);
 
     fn read(
@@ -152,7 +150,7 @@ pub trait Resource<D: Disk> {
         let mut node = tx.read_tree(self.node_ptr())?;
 
         let old_uid = node.data().uid();
-        if old_uid == self.uid() || self.uid() == 0 {
+        if old_uid == caller_uid || caller_uid == 0 {
             let mut node_changed = false;
 
             if uid as i32 != -1 {
@@ -230,7 +228,12 @@ pub trait Resource<D: Disk> {
         tx: &mut Transaction<D>,
     ) -> Result<CacheUpdate>;
 
-    fn utimens(&mut self, times: &[TimeSpec], tx: &mut Transaction<D>) -> Result<()>;
+    fn utimens(
+        &mut self,
+        times: &[TimeSpec],
+        caller_uid: u32,
+        tx: &mut Transaction<D>,
+    ) -> Result<()>;
 
     fn getdents<'buf>(
         &mut self,
@@ -250,7 +253,6 @@ pub struct DirResource {
     parent_ptr_opt: Option<TreePtr<Node>>,
     node_ptr: TreePtr<Node>,
     data: Option<Vec<Entry>>,
-    uid: u32,
 }
 
 impl DirResource {
@@ -259,14 +261,12 @@ impl DirResource {
         parent_ptr_opt: Option<TreePtr<Node>>,
         node_ptr: TreePtr<Node>,
         data: Option<Vec<Entry>>,
-        uid: u32,
     ) -> DirResource {
         DirResource {
             path,
             parent_ptr_opt,
             node_ptr,
             data,
-            uid,
         }
     }
 }
@@ -278,10 +278,6 @@ impl<D: Disk> Resource<D> for DirResource {
 
     fn node_ptr(&self) -> TreePtr<Node> {
         self.node_ptr
-    }
-
-    fn uid(&self) -> u32 {
-        self.uid
     }
 
     fn set_path(&mut self, path: &str) {
@@ -353,10 +349,15 @@ impl<D: Disk> Resource<D> for DirResource {
         Err(Error::new(EBADF))
     }
 
-    fn utimens(&mut self, times: &[TimeSpec], tx: &mut Transaction<D>) -> Result<()> {
+    fn utimens(
+        &mut self,
+        times: &[TimeSpec],
+        caller_uid: u32,
+        tx: &mut Transaction<D>,
+    ) -> Result<()> {
         let mut node = tx.read_tree(self.node_ptr)?;
 
-        if node.data().uid() == self.uid || self.uid == 0 {
+        if node.data().uid() == caller_uid || caller_uid == 0 {
             if let &[atime, mtime] = times {
                 let mut node_changed = false;
 
@@ -432,7 +433,6 @@ pub struct FileResource {
     parent_ptr_opt: Option<TreePtr<Node>>,
     node_ptr: TreePtr<Node>,
     flags: usize,
-    uid: u32,
 }
 
 impl FileResource {
@@ -441,14 +441,12 @@ impl FileResource {
         parent_ptr_opt: Option<TreePtr<Node>>,
         node_ptr: TreePtr<Node>,
         flags: usize,
-        uid: u32,
     ) -> FileResource {
         FileResource {
             path,
             parent_ptr_opt,
             node_ptr,
             flags,
-            uid,
         }
     }
 }
@@ -460,10 +458,6 @@ impl<D: Disk> Resource<D> for FileResource {
 
     fn node_ptr(&self) -> TreePtr<Node> {
         self.node_ptr
-    }
-
-    fn uid(&self) -> u32 {
-        self.uid
     }
 
     fn set_path(&mut self, path: &str) {
@@ -567,10 +561,15 @@ impl<D: Disk> Resource<D> for FileResource {
         }
     }
 
-    fn utimens(&mut self, times: &[TimeSpec], tx: &mut Transaction<D>) -> Result<()> {
+    fn utimens(
+        &mut self,
+        times: &[TimeSpec],
+        caller_uid: u32,
+        tx: &mut Transaction<D>,
+    ) -> Result<()> {
         let mut node = tx.read_tree(self.node_ptr)?;
 
-        if node.data().uid() == self.uid || self.uid == 0 {
+        if node.data().uid() == caller_uid || caller_uid == 0 {
             if let &[atime, mtime] = times {
                 let mut node_changed = false;
 
