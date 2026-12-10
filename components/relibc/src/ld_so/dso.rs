@@ -150,6 +150,7 @@ pub(super) struct Dynamic<'data> {
     hash_table: HashTable<'data>,
     pub(super) dynstrtab: StringTable<'data>,
     soname: Option<&'data str>,
+    preinit_array: &'data [unsafe extern "C" fn()],
     init_array: &'data [unsafe extern "C" fn()],
     fini_array: &'data [unsafe extern "C" fn()],
     rela: &'data [Rela],
@@ -392,6 +393,7 @@ pub struct DSO {
 
     /// Whether constructors have been called, or are running.
     init_called: AtomicBool,
+    preinit_called: AtomicBool,
 
     /// Is this DSO for ld.so?
     is_me: bool,
@@ -399,7 +401,7 @@ pub struct DSO {
 
 impl DSO {
     pub unsafe fn init_self_stack_chk_guard(base: *const u8, dyns: &[Dyn], guard: usize) {
-        let Ok((dynamic, _)) = Self::parse_dynamic("", base, true, dyns) else {
+        let Ok((dynamic, _)) = Self::parse_dynamic("", base, true, false, dyns) else {
             return;
         };
         let Some((_, sym)) = dynamic.hash_table.find(
@@ -432,7 +434,7 @@ impl DSO {
     ) -> (Self, Master) {
         // FIXME: What should `path` be set to?
         // FIXME: this function and `parse_dynamic` should be unsafe.
-        let (dynamic, _debug) = Self::parse_dynamic("", base, true, dyns).unwrap();
+        let (dynamic, _debug) = Self::parse_dynamic("", base, true, false, dyns).unwrap();
 
         let tcb_master = phdrs
             .iter()
@@ -478,6 +480,7 @@ impl DSO {
                 scope: spin::Once::new(),
                 pie: true,
                 init_called: AtomicBool::new(false),
+                preinit_called: AtomicBool::new(false),
                 is_me: true,
             },
             tcb_master,
@@ -489,6 +492,7 @@ impl DSO {
         data: &[u8],
         base_addr: Option<usize>,
         dlopened: bool,
+        is_main: bool,
         id: usize,
         tls_module_id: usize,
         tls_offset: usize,
@@ -498,7 +502,7 @@ impl DSO {
         let path_c = CString::new(path).map_err(|err| err.to_string())?;
         let path_cc = CStr::borrow(&path_c);
         let (mmap, link_guard, mut tcb_master, dynamic) =
-            DSO::mmap_and_copy(path, &path_cc, &elf, data, base_addr, tls_offset)?;
+            DSO::mmap_and_copy(path, &path_cc, &elf, data, base_addr, is_main, tls_offset)?;
         if let Some(master) = tcb_master.as_mut() {
             master.is_static = !dlopened;
         }
@@ -547,10 +551,16 @@ impl DSO {
             dynamic,
             scope: spin::Once::new(),
             init_called: AtomicBool::new(false),
+            preinit_called: AtomicBool::new(false),
             is_me: false,
         };
 
         Ok((dso, tcb_master, elf.elf_program_headers().to_vec()))
+    }
+
+    #[inline]
+    pub fn is_me(&self) -> bool {
+        self.is_me
     }
 
     #[inline]
@@ -658,6 +668,15 @@ impl DSO {
         }
     }
 
+    pub fn run_preinit(&self) {
+        if self.preinit_called.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        for f in self.dynamic.preinit_array {
+            unsafe { f() }
+        }
+    }
+
     /// Caller must serialize loading without holding the Linker state mutex.
     pub fn run_init(&self) {
         if self.init_called() {
@@ -710,6 +729,7 @@ impl DSO {
         elf: &ElfFile<'a>,
         data: &'a [u8],
         base_addr: Option<usize>,
+        is_main: bool,
         tls_offset: usize,
     ) -> Result<
         (
@@ -905,7 +925,7 @@ impl DSO {
         let dynamic = dynamic.ok_or_else(|| "Unable to find PT_DYNAMIC section".to_string())?;
 
         let (parsed_dynamic, debug) =
-            Self::parse_dynamic(path, mmap.as_ptr(), is_pie_enabled(elf), dynamic.1)
+            Self::parse_dynamic(path, mmap.as_ptr(), is_pie_enabled(elf), is_main, dynamic.1)
                 .map_err(|e| e.to_string())?;
 
         if let Some(i) = debug {
@@ -977,6 +997,7 @@ impl DSO {
         path: &str,
         mmap: *const u8,
         is_pie: bool,
+        allow_preinit: bool,
         entries: &[Dyn],
     ) -> object::Result<(Dynamic<'a>, Option<usize>)> {
         let mut runpath = None;
@@ -993,6 +1014,8 @@ impl DSO {
         let (mut rel_ptr, mut rel_len) = (None, None);
         let (mut relr_ptr, mut relr_len) = (None, None);
         let (mut strtab_offset, mut strtab_size) = (None, None);
+        let (mut preinit_array_ptr, mut preinit_array_len) = (None, None);
+        let mut preinit_array_seen = false;
         let (mut init_array_ptr, mut init_array_len) = (None, None);
         let (mut fini_array_ptr, mut fini_array_len) = (None, None);
         let (mut rela_offset, mut rela_len) = (None, None);
@@ -1119,6 +1142,20 @@ impl DSO {
                 }
                 elf::DT_PLTRELSZ => pltrelsz = Some(val_usize),
 
+                elf::DT_PREINIT_ARRAY => {
+                    if val != 0 {
+                        preinit_array_seen = true;
+                        preinit_array_ptr = Some(ptr.cast::<InitFn>());
+                    }
+                }
+                elf::DT_PREINIT_ARRAYSZ => {
+                    assert_eq!(val_usize % size_of::<InitFn>(), 0);
+                    if val_usize != 0 {
+                        preinit_array_seen = true;
+                    }
+                    preinit_array_len = Some(val_usize / size_of::<InitFn>());
+                }
+
                 elf::DT_INIT_ARRAY if val != 0 => init_array_ptr = Some(ptr.cast::<InitFn>()),
                 elf::DT_INIT_ARRAYSZ => init_array_len = Some(val_usize / size_of::<InitFn>()),
 
@@ -1219,6 +1256,33 @@ impl DSO {
             }
         }
 
+        let preinit_array = if allow_preinit {
+            match (preinit_array_ptr, preinit_array_len) {
+                (Some(_), Some(0)) | (None, None) | (None, Some(0)) => &[],
+                (Some(ptr), Some(len)) => {
+                    assert_eq!(ptr.align_offset(core::mem::align_of::<InitFn>()), 0);
+                    unsafe { core::slice::from_raw_parts(ptr, len) }
+                }
+                (Some(_), None) => {
+                    panic!("DT_PREINIT_ARRAY present without DT_PREINIT_ARRAYSZ");
+                }
+                (None, Some(_)) => {
+                    panic!("DT_PREINIT_ARRAYSZ non-zero without DT_PREINIT_ARRAY");
+                }
+            }
+        } else {
+            if preinit_array_seen {
+                static WARNED_SHARED_PREINIT: AtomicBool = AtomicBool::new(false);
+                if !WARNED_SHARED_PREINIT.swap(true, Ordering::Relaxed) {
+                    log::warn!(
+                        "[ld.so] ignoring DT_PREINIT_ARRAY in shared object '{}'",
+                        path
+                    );
+                }
+            }
+            &[]
+        };
+
         let init_array = unsafe { get_array(init_array_ptr, init_array_len) };
         let fini_array = unsafe { get_array(fini_array_ptr, fini_array_len) };
         let rela = unsafe { get_array(rela_offset, rela_len) };
@@ -1235,6 +1299,7 @@ impl DSO {
                 soname,
                 hash_table,
                 dynstrtab,
+                preinit_array,
                 init_array,
                 fini_array,
                 rela,

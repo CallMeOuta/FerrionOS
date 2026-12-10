@@ -1733,7 +1733,7 @@ def test_dlopen_tls_threads(vm, args):
 
 
 def test_dynamic_init(vm, args):
-    """Checks that dynamic executables linked with ld.bfd and ld.lld (including executables exporting array boundary symbols) and static executables run constructors and destructors once in dependency order (use --config desktop)."""
+    """Checks that dynamic executables linked with ld.bfd and ld.lld (including executables exporting array boundary symbols) and static executables run preinit_array (with pthread and environ ready), init_array, and fini_array once in order, while shared objects carrying DT_PREINIT_ARRAY load without running preinit (use --config desktop)."""
     passes = (
         "bfd-ctor-dtor",
         "lld-ctor-dtor",
@@ -1743,7 +1743,7 @@ def test_dynamic_init(vm, args):
     ok, note = user_probe(vm, args, "dynamic-init-probe", passes, timeout=60)
     if not ok:
         return False, note
-    return True, "dynamic (ld.bfd, ld.lld, ld.lld --export-dynamic) and static init/fini arrays ran once in order"
+    return True, "dynamic (ld.bfd, ld.lld, ld.lld --export-dynamic) and static preinit/init/fini arrays ran once in order and shared-object DT_PREINIT_ARRAY was ignored"
 
 
 def test_exec_handles(vm, args):

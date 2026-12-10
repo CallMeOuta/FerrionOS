@@ -1,5 +1,5 @@
 [package]
-description = "Checks dynamic and static init_array and fini_array execution counts across ld.bfd and ld.lld"
+description = "Checks dynamic and static preinit_array, init_array, and fini_array execution across ld.bfd and ld.lld"
 
 [build]
 template = "custom"
@@ -10,23 +10,29 @@ mkdir -p lld-bin
 ln -sf "$(command -v ld.lld)" lld-bin/ld.lld
 ${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
     "${COOKBOOK_RECIPE}/libinitdep.c" ${LDFLAGS} -o libinitdep.so
-${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie \
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
+    -Blld-bin -fuse-ld=lld -Wl,-rpath,/usr/lib/dynamic-init-probe \
+    "${COOKBOOK_RECIPE}/libpreinit_needed.c" -L. -linitdep ${LDFLAGS} -o libpreinit-needed.so
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared \
+    -Blld-bin -fuse-ld=lld \
+    "${COOKBOOK_RECIPE}/libpreinit_dlopen.c" ${LDFLAGS} -o libpreinit-dlopen.so
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie -pthread \
     -Wl,-rpath,/usr/lib/dynamic-init-probe \
-    "${COOKBOOK_RECIPE}/dynamic-init-worker.c" -L. -linitdep ${LDFLAGS} -o worker-bfd
-${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie \
+    "${COOKBOOK_RECIPE}/dynamic-init-worker.c" -L. -linitdep -lpreinit-needed ${LDFLAGS} -pthread -ldl -o worker-bfd
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie -pthread \
     -Blld-bin -fuse-ld=lld -Wl,-dynamic-linker,/lib/ld64.so.1 \
     -Wl,-rpath,/usr/lib/dynamic-init-probe \
-    "${COOKBOOK_RECIPE}/dynamic-init-worker.c" -L. -linitdep ${LDFLAGS} -o worker-lld
-${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie \
+    "${COOKBOOK_RECIPE}/dynamic-init-worker.c" -L. -linitdep -lpreinit-needed ${LDFLAGS} -pthread -ldl -o worker-lld
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie -pthread \
     -DEXPORT_ARRAY_SYMS=1 -Blld-bin -fuse-ld=lld -Wl,-dynamic-linker,/lib/ld64.so.1 \
     -Wl,--export-dynamic -Wl,-rpath,/usr/lib/dynamic-init-probe \
-    "${COOKBOOK_RECIPE}/dynamic-init-worker.c" -L. -linitdep ${LDFLAGS} -o worker-lld-export
-${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -DSTATIC_BUILD=1 -static \
-    "${COOKBOOK_RECIPE}/dynamic-init-worker.c" -o worker-static
+    "${COOKBOOK_RECIPE}/dynamic-init-worker.c" -L. -linitdep -lpreinit-needed ${LDFLAGS} -pthread -ldl -o worker-lld-export
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -DSTATIC_BUILD=1 -static -pthread \
+    "${COOKBOOK_RECIPE}/dynamic-init-worker.c" -pthread -o worker-static
 ${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie \
     "${COOKBOOK_RECIPE}/dynamic-init-probe.c" ${LDFLAGS} -o dynamic-init-probe
 mkdir -p "${COOKBOOK_STAGE}/usr/bin" "${COOKBOOK_STAGE}/usr/lib/dynamic-init-probe" "${COOKBOOK_STAGE}/usr/libexec/dynamic-init-probe"
 cp dynamic-init-probe "${COOKBOOK_STAGE}/usr/bin/"
-cp libinitdep.so "${COOKBOOK_STAGE}/usr/lib/dynamic-init-probe/"
+cp libinitdep.so libpreinit-needed.so libpreinit-dlopen.so "${COOKBOOK_STAGE}/usr/lib/dynamic-init-probe/"
 cp worker-bfd worker-lld worker-lld-export worker-static "${COOKBOOK_STAGE}/usr/libexec/dynamic-init-probe/"
 """

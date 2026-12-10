@@ -498,6 +498,17 @@ impl Linker {
             },
             ScopeKind::Global,
         )?;
+        unsafe {
+            if crate::platform::environ.is_null() {
+                crate::platform::environ = crate::platform::OUR_ENVIRON.unsafe_mut().as_mut_ptr();
+            }
+        }
+        for obj in &new_objects {
+            if obj.is_me() {
+                obj.run_init();
+            }
+        }
+        dso.run_preinit();
         for obj in &new_objects {
             obj.run_init();
         }
@@ -1010,11 +1021,13 @@ impl Linker {
         let path = self.search_object(name, parent_runpath)?;
         let file = self.read_file(&path)?;
         let data = file.data();
+        let is_main = !dlopened && dependent_scope.is_none();
         let (obj, tcb_master, elf) = DSO::new(
             &path,
             data,
             base_addr,
             dlopened,
+            is_main,
             self.next_object_id,
             self.next_tls_module_id,
             // Ensure TLS is aligned to 16 bytes for SSE

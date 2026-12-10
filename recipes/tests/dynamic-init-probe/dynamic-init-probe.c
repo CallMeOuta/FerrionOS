@@ -21,6 +21,7 @@ struct case_spec {
     const char *path;
     int expect_dep;
     int expect_export;
+    int expect_so;
     const char *expect_order;
 };
 
@@ -124,9 +125,17 @@ static int run_case(const struct case_spec *spec) {
     close(pipefd[0]);
 
     int exit_ok = !hung && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    int preinit_runs = -1;
+    int preinit_pthread_ok = -1;
+    int preinit_env_ok = -1;
     int dep_init_runs = -1;
     int main_init_runs = -1;
     int export_ok = -1;
+    int so_needed_preinit = -1;
+    int so_needed_init = -1;
+    int so_dlopen_ok = -1;
+    int so_dlopen_preinit = -1;
+    int so_dlopen_init = -1;
     char order[256];
     order[0] = '\0';
 
@@ -134,10 +143,21 @@ static int run_case(const struct case_spec *spec) {
     if (sum != NULL) {
         (void)sscanf(
             sum,
-            "summary dep_init_runs=%d main_init_runs=%d export_ok=%d order=%255s",
+            "summary preinit_runs=%d preinit_pthread_ok=%d preinit_env_ok=%d "
+            "dep_init_runs=%d main_init_runs=%d export_ok=%d "
+            "so_needed_preinit=%d so_needed_init=%d "
+            "so_dlopen_ok=%d so_dlopen_preinit=%d so_dlopen_init=%d order=%255s",
+            &preinit_runs,
+            &preinit_pthread_ok,
+            &preinit_env_ok,
             &dep_init_runs,
             &main_init_runs,
             &export_ok,
+            &so_needed_preinit,
+            &so_needed_init,
+            &so_dlopen_ok,
+            &so_dlopen_preinit,
+            &so_dlopen_init,
             order);
     }
 
@@ -145,36 +165,88 @@ static int run_case(const struct case_spec *spec) {
     int dep_fini_runs = count_prefix_lines(out, "dep_fini_run=");
 
     int ok = exit_ok &&
+        preinit_runs == 1 &&
+        preinit_pthread_ok == 1 &&
+        preinit_env_ok == 1 &&
         dep_init_runs == spec->expect_dep &&
         dep_fini_runs == spec->expect_dep &&
         main_init_runs == 1 &&
         main_fini_runs == 1 &&
         export_ok == spec->expect_export &&
+        so_needed_preinit == 0 &&
+        so_needed_init == spec->expect_so &&
+        so_dlopen_ok == spec->expect_so &&
+        so_dlopen_preinit == 0 &&
+        so_dlopen_init == spec->expect_so &&
         strcmp(order, spec->expect_order) == 0;
 
     printf(
-        "dynamic-init-probe: %s %s hung=%d exit_ok=%d status=0x%x ms=%d dep_init=%d dep_fini=%d main_init=%d main_fini=%d export_ok=%d order=%s\n",
+        "dynamic-init-probe: %s %s hung=%d exit_ok=%d status=0x%x ms=%d "
+        "preinit=%d preinit_pth=%d preinit_env=%d dep_init=%d dep_fini=%d "
+        "main_init=%d main_fini=%d export_ok=%d "
+        "so_need=%d/%d so_dl=%d/%d/%d order=%s\n",
         ok ? "pass" : "FAIL",
         spec->name,
         hung,
         exit_ok,
         status,
         elapsed_ms,
+        preinit_runs,
+        preinit_pthread_ok,
+        preinit_env_ok,
         dep_init_runs,
         dep_fini_runs,
         main_init_runs,
         main_fini_runs,
         export_ok,
+        so_needed_preinit,
+        so_needed_init,
+        so_dlopen_ok,
+        so_dlopen_preinit,
+        so_dlopen_init,
         order[0] ? order : "(none)");
     return ok;
 }
 
 int main(void) {
+    if (setenv("DYNAMIC_INIT_ENV", "ok", 1) != 0) {
+        printf("dynamic-init-probe: FAIL setenv err=%d\n", errno);
+        return 1;
+    }
+
     const struct case_spec cases[] = {
-        {"bfd-ctor-dtor", "/usr/libexec/dynamic-init-probe/worker-bfd", 1, 0, "dep_init,main_init"},
-        {"lld-ctor-dtor", "/usr/libexec/dynamic-init-probe/worker-lld", 1, 0, "dep_init,main_init"},
-        {"lld-export-ctor-dtor", "/usr/libexec/dynamic-init-probe/worker-lld-export", 1, 1, "dep_init,main_init"},
-        {"static-ctor-dtor", "/usr/libexec/dynamic-init-probe/worker-static", 0, 0, "main_init"},
+        {
+            "bfd-ctor-dtor",
+            "/usr/libexec/dynamic-init-probe/worker-bfd",
+            1,
+            0,
+            1,
+            "main_preinit,dep_init,so_needed_init,main_init",
+        },
+        {
+            "lld-ctor-dtor",
+            "/usr/libexec/dynamic-init-probe/worker-lld",
+            1,
+            0,
+            1,
+            "main_preinit,dep_init,so_needed_init,main_init",
+        },
+        {
+            "lld-export-ctor-dtor",
+            "/usr/libexec/dynamic-init-probe/worker-lld-export",
+            1,
+            1,
+            1,
+            "main_preinit,dep_init,so_needed_init,main_init",
+        },
+        {
+            "static-ctor-dtor",
+            "/usr/libexec/dynamic-init-probe/worker-static",
+            0,
+            0,
+            0,
+            "main_preinit,main_init",
+        },
     };
     const size_t total = sizeof(cases) / sizeof(cases[0]);
     size_t passed = 0;
