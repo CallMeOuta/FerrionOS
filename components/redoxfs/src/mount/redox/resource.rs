@@ -115,12 +115,22 @@ pub trait Resource<D: Disk> {
         tx: &mut Transaction<D>,
     ) -> Result<()>;
 
-    fn fchmod(&mut self, mode: u16, tx: &mut Transaction<D>) -> Result<()> {
+    fn fchmod(
+        &mut self,
+        mode: u16,
+        caller_uid: u32,
+        caller_gid: u32,
+        tx: &mut Transaction<D>,
+    ) -> Result<()> {
         let mut node = tx.read_tree(self.node_ptr())?;
 
-        if node.data().uid() == self.uid() || self.uid() == 0 {
+        if node.data().uid() == caller_uid || caller_uid == 0 {
             let old_mode = node.data().mode();
-            let new_mode = (old_mode & !MODE_PERM) | (mode & MODE_PERM);
+            let mut perm = mode & MODE_PERM;
+            if caller_uid != 0 && node.data().gid() != caller_gid {
+                perm &= !0o2000;
+            }
+            let new_mode = (old_mode & !MODE_PERM) | perm;
             if old_mode != new_mode {
                 node.data_mut().set_mode(new_mode);
                 tx.sync_tree(node)?;

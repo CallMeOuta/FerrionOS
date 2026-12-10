@@ -482,6 +482,23 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
         })
     }
 
+    fn may_remove_entry(parent: &Node, child: &Node, uid: u32, gid: u32) -> Result<()> {
+        if !parent.permission(uid, gid, Node::MODE_WRITE) {
+            return Err(Error::new(EACCES));
+        }
+        if uid == 0 {
+            return Ok(());
+        }
+        if child.is_dir() {
+            if !child.permission(uid, gid, Node::MODE_WRITE) {
+                return Err(Error::new(EACCES));
+            }
+        } else if child.uid() != uid {
+            return Err(Error::new(EPERM));
+        }
+        Ok(())
+    }
+
     fn unlink_internal(
         &mut self,
         start_ptr: TreePtr<Node>,
@@ -508,18 +525,12 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                 return Err(Error::new(EPERM));
             };
 
-            if !parent.data().permission(uid, gid, Node::MODE_WRITE) {
-                // println!("dir not writable {:o}", parent.1.mode);
-                return Err(Error::new(EACCES));
-            }
+            Self::may_remove_entry(parent.data(), child.data(), uid, gid)?;
 
             // Check AT_REMOVEDIR
             if flags & syscall::AT_REMOVEDIR == syscall::AT_REMOVEDIR {
                 // --- rmdir ---
                 if child.data().is_dir() {
-                    if !child.data().permission(uid, gid, Node::MODE_WRITE) {
-                        return Err(Error::new(EACCES));
-                    }
                     let removed = tx.remove_node(parent.ptr(), &child_name, Node::MODE_DIR)?;
                     touch_dir(tx, parent.ptr())?;
                     Ok(removed)
@@ -529,11 +540,6 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
             } else {
                 // --- unlink ---
                 if !child.data().is_dir() {
-                    if child.data().uid() != uid && uid != 0 {
-                        // println!("file not owned by current user {}", parent.1.uid);
-                        return Err(Error::new(EACCES));
-                    }
-
                     let mode = if child.data().is_symlink() {
                         Node::MODE_SYMLINK
                     } else if child.data().is_sock() {
@@ -834,10 +840,6 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                 return Err(Error::new(EBUSY));
             };
 
-            if !orig_parent.data().permission(uid, gid, Node::MODE_WRITE) {
-                return Err(Error::new(EACCES));
-            }
-
             let mut new_nodes = SmallVec::new();
             let new_node_opt = Self::path_nodes(
                 scheme_name,
@@ -854,14 +856,19 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                 return Err(Error::new(EPERM));
             };
 
-            if !new_parent.data().permission(uid, gid, Node::MODE_WRITE) {
+            if !orig_parent.data().permission(uid, gid, Node::MODE_WRITE)
+                || !new_parent.data().permission(uid, gid, Node::MODE_WRITE)
+            {
                 return Err(Error::new(EACCES));
             }
 
-            if flags & libredox::flag::RENAME_NOREPLACE != 0 {
-                if tx.find_node(new_parent.ptr(), new_name.as_ref()).is_ok() {
-                    return Err(Error::new(EEXIST));
-                }
+            if flags & libredox::flag::RENAME_NOREPLACE != 0 && new_node_opt.is_some() {
+                return Err(Error::new(EEXIST));
+            }
+
+            Self::may_remove_entry(orig_parent.data(), orig_node.data(), uid, gid)?;
+            if let Some((ref new_node, _)) = new_node_opt {
+                Self::may_remove_entry(new_parent.data(), new_node.data(), uid, gid)?;
             }
 
             if let Some((ref new_node, _)) = new_node_opt {
@@ -986,10 +993,11 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         self.fs.tx(|tx| file.fsize(tx))
     }
 
-    fn fchmod(&mut self, id: usize, mode: u16, _ctx: &CallerCtx) -> Result<()> {
+    fn fchmod(&mut self, id: usize, mode: u16, ctx: &CallerCtx) -> Result<()> {
+        let (_pid, uid, gid) = get_uid_gid_from_pid(&self.proc_creds_capability, ctx.pid)?;
         self.writable()?;
         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
-        self.fs.tx(|tx| file.fchmod(mode, tx))
+        self.fs.tx(|tx| file.fchmod(mode, uid, gid, tx))
     }
 
     fn fchown(&mut self, id: usize, new_uid: u32, new_gid: u32, ctx: &CallerCtx) -> Result<()> {
