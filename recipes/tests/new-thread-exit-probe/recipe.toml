@@ -1,0 +1,16 @@
+[package]
+description = "Checks that thread creation racing with process exit never leaves an unreaped process"
+
+[build]
+template = "custom"
+script = """
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} -std=c11 -O2 -Wall -Wextra -pthread -static \
+    -o "${COOKBOOK_STAGE}/usr/bin/new-thread-exit-probe-static" \
+    "${COOKBOOK_RECIPE}/new-thread-exit-probe.c"
+
+DYNAMIC_INIT
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -fPIE -pie \
+    -o "${COOKBOOK_STAGE}/usr/bin/new-thread-exit-probe" \
+    "${COOKBOOK_RECIPE}/new-thread-exit-probe.c" ${LDFLAGS} -lpthread
+"""

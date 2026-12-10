@@ -210,6 +210,9 @@ reason = "Base network configuration and host lookup data."
 [non_app.netutils]
 reason = "Base command-line network tools."
 
+[non_app.new-thread-exit-probe]
+reason = "In-OS test probe for new-thread creation racing with process exit."
+
 [non_app.noto-sans-cjk]
 reason = "CJK system font data package."
 

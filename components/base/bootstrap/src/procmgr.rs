@@ -102,6 +102,49 @@ enum VirtualId {
     InternalId(u64),
 }
 
+fn enter_exiting(
+    process: &mut Process,
+    status: u8,
+    signal: Option<NonZeroU8>,
+    awoken: &mut VecDeque<VirtualId>,
+) {
+    process.terminating_siblings = None;
+    awoken.extend(process.awaiting_threads_term.drain(..));
+    process.status = ProcessStatus::Exiting {
+        status,
+        signal,
+        remaining_threads: process.threads.len(),
+    };
+}
+
+fn drain_sigkill_exits(
+    scheme: &mut ProcScheme<'_>,
+    states: &mut HashMap<VirtualId, PendingState, DefaultHashBuilder>,
+    awoken: &mut VecDeque<VirtualId>,
+) {
+    let count = scheme.sigkill_exits.get_mut().len();
+    for _ in 0..count {
+        let Some(pid) = scheme.sigkill_exits.get_mut().pop_front() else {
+            break;
+        };
+        let Some(proc_rc) = scheme.processes.get(&pid) else {
+            continue;
+        };
+        if !matches!(proc_rc.borrow().status, ProcessStatus::Exiting { .. }) {
+            continue;
+        }
+        let internal_id = scheme.next_internal_id;
+        scheme.next_internal_id += 1;
+        let vid = VirtualId::InternalId(internal_id);
+        let Entry::Vacant(entry) = states.entry(vid) else {
+            log::error!("internal ID reuse!");
+            continue;
+        };
+        entry.insert(PendingState::AwaitingThreadsTermination(pid, None));
+        awoken.push_back(vid);
+    }
+}
+
 pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) -> ! {
     // TODO?
     let socket_ident = socket.inner().raw();
@@ -146,6 +189,7 @@ pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) -> 
     let mut short_excp_read_logged = false;
 
     'outer: loop {
+        drain_sigkill_exits(&mut scheme, &mut states, &mut awoken);
         log::trace!("AWOKEN {awoken:#?}");
         while !awoken.is_empty() || !new_awoken.is_empty() {
             awoken.append(&mut new_awoken);
@@ -187,8 +231,10 @@ pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) -> 
                 let Ready(resp) =
                     handle_scheme(req, &socket, &mut scheme, &mut states, &mut awoken)
                 else {
+                    drain_sigkill_exits(&mut scheme, &mut states, &mut awoken);
                     continue 'reqs;
                 };
+                drain_sigkill_exits(&mut scheme, &mut states, &mut awoken);
                 match socket.write_response(resp, SignalBehavior::Restart) {
                     Ok(false) => break 'outer,
                     Ok(_) => {}
@@ -251,7 +297,14 @@ pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) -> 
             if !proc.awaiting_threads_term.is_empty() {
                 awoken.extend(proc.awaiting_threads_term.drain(..));
             }
-            if matches!(proc.status, ProcessStatus::Exiting { .. }) {
+            let remaining = proc.threads.len();
+            if let ProcessStatus::Exiting {
+                ref mut remaining_threads,
+                ..
+            } = proc.status
+            {
+                assert!(remaining < *remaining_threads);
+                *remaining_threads = remaining;
                 log::trace!("WAKING UP {}", proc.awaiting_threads_term.len(),);
                 awoken.extend(proc.awaiting_threads_term.drain(..)); // TODO(opt)
             } else if proc.threads.is_empty() || is_unhandled_excp {
@@ -584,6 +637,7 @@ enum ProcessStatus {
     Exiting {
         signal: Option<NonZeroU8>,
         status: u8,
+        remaining_threads: usize,
     },
     Exited {
         signal: Option<NonZeroU8>,
@@ -610,6 +664,7 @@ struct ProcScheme<'a> {
     handles: Slab<Handle>,
 
     thread_lookup: HashMap<usize, Weak<RefCell<Thread>>>,
+    sigkill_exits: RefCell<VecDeque<ProcessId>>,
 
     next_internal_id: u64,
 
@@ -772,6 +827,7 @@ impl<'a> ProcScheme<'a> {
             groups: HashMap::new(),
             sessions: HashMap::new(),
             thread_lookup: HashMap::new(),
+            sigkill_exits: RefCell::new(VecDeque::new()),
             handles: Slab::new(),
             init_claimed: false,
             next_id: ProcessId(2),
@@ -1123,7 +1179,12 @@ impl<'a> ProcScheme<'a> {
         // TODO: deduplicate code with fork
         let proc_rc = self.processes.get_mut(&pid).ok_or(Error::new(EBADFD))?;
         let mut proc = proc_rc.borrow_mut();
-        if proc.terminating_siblings.is_some() {
+        if proc.terminating_siblings.is_some()
+            || matches!(
+                proc.status,
+                ProcessStatus::Exiting { .. } | ProcessStatus::Exited { .. }
+            )
+        {
             return Err(Error::new(EAGAIN));
         }
 
@@ -2546,9 +2607,7 @@ impl<'a> ProcScheme<'a> {
             (0, NonZeroU8::new(sig))
         };
 
-        process.terminating_siblings = None;
-        awoken.extend(process.awaiting_threads_term.drain(..));
-        process.status = ProcessStatus::Exiting { status, signal };
+        enter_exiting(process, status, signal, awoken);
         if !process.threads.is_empty() {
             // terminate all threads (possibly including the caller, resulting in EINTR and a
             // to-be-ignored cancellation request to this scheme).
@@ -2880,11 +2939,17 @@ impl<'a> ProcScheme<'a> {
                 };
                 let mut proc_guard = proc_rc.borrow_mut();
                 let proc = &mut *proc_guard;
+                if let ProcessStatus::Exiting {
+                    remaining_threads, ..
+                } = proc.status
+                {
+                    assert!(proc.threads.len() <= remaining_threads);
+                }
 
                 if proc.threads.is_empty() {
                     log::trace!("WORKING ON AWAIT TERM");
                     let (signal, status) = match proc.status {
-                        ProcessStatus::Exiting { signal, status } => (signal, status),
+                        ProcessStatus::Exiting { signal, status, .. } => (signal, status),
                         ProcessStatus::Exited { .. } => {
                             return if let Some(tag) = tag {
                                 Response::ready_ok(0, tag)
@@ -3543,6 +3608,7 @@ impl<'a> ProcScheme<'a> {
                 };
             }
             if sig == SIGKILL {
+                enter_exiting(target_proc, 0, NonZeroU8::new(SIGKILL as u8), awoken);
                 for thread in &target_proc.threads {
                     let thread = thread.borrow();
                     thread
@@ -3550,6 +3616,9 @@ impl<'a> ProcScheme<'a> {
                         .write(&(ContextVerb::ForceKill as usize).to_ne_bytes())
                         .expect("TODO");
                 }
+                let mut sigkill_exits = self.sigkill_exits.borrow_mut();
+                assert!(sigkill_exits.len() < self.processes.len());
+                sigkill_exits.push_back(target_pid);
 
                 *killed_self |= is_self;
 

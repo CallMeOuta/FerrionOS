@@ -15539,10 +15539,58 @@ def test_rlimit_nofile(vm, args):
     return False, f"exit dyn={d_st} static={s_st}, passed {len(passed)}/{len(expected)}: {detail}; see {vm.out / 'rlimit-nofile.txt'}"
 
 
+def test_new_thread_exit(vm, args):
+    """Creating a thread while a process is exiting cannot prevent the process from being reaped."""
+    if not user_bash(vm, args.timeout):
+        return False, f"no user bash shell within {args.timeout}s"
+    d_st, d_out = fenced_run(vm, "/usr/bin/new-thread-exit-probe dyn", 180, tag="new-thread-exit-dyn", shell="bash")
+    s_st, s_out = fenced_run(vm, "/usr/bin/new-thread-exit-probe-static static", 180, tag="new-thread-exit-static", shell="bash")
+    ctx_res = read_root_contexts(vm, "nte-ctx", 30)
+    ctx_ok = ctx_res is not None
+    ctx_rows = ctx_res[0] if ctx_res is not None else []
+    leftover = [
+        r for r in ctx_rows
+        if "new-thread-exit" in r.name
+    ]
+    out = (
+        f"=== dyn (rc={d_st}) ===\n{d_out}\n"
+        f"=== static (rc={s_st}) ===\n{s_out}\n"
+        f"=== root contexts (ok={ctx_ok}, leftover={len(leftover)}) ===\n"
+        + "\n".join(r.line for r in leftover)
+        + "\n"
+    )
+    (vm.out / "new-thread-exit.txt").write_text(out)
+    if d_st is None or s_st is None:
+        return False, f"new-thread-exit did not complete (dyn={d_st}, static={s_st}); see {vm.out / 'new-thread-exit.txt'}"
+    lines = [line.strip() for line in (d_out + "\n" + s_out).splitlines() if line.strip()]
+    expected = (
+        "PASS dyn_row1_control_pthread_exit ",
+        "PASS dyn_row2_pthread_exit_race ",
+        "PASS dyn_row3_pthread_sigkill_race ",
+        "PASS dyn_row4_direct_new_thread_race ",
+        "PASS static_row1_control_pthread_exit ",
+        "PASS static_row2_pthread_exit_race ",
+        "PASS static_row3_pthread_sigkill_race ",
+        "PASS static_row4_direct_new_thread_race ",
+    )
+    passed = [p for p in expected if any(line.startswith(p) for line in lines)]
+    failed = [line for line in lines if line.startswith("FAIL ")]
+    if d_st == 0 and s_st == 0 and len(passed) == len(expected) and not failed and ctx_ok and not leftover:
+        return True, (
+            f"8/8 new-thread-exit rows passed (dyn+static control, pthread exit race, SIGKILL race, direct new-thread race; "
+            f"0 leftover contexts); see {vm.out / 'new-thread-exit.txt'}"
+        )
+    detail = " | ".join(failed[:6]) if failed else f"ctx_ok={ctx_ok} leftover={len(leftover)}"
+    if leftover:
+        detail += f" | leftover_ctx={len(leftover)} ({leftover[0].stat} pid={leftover[0].pid})"
+    return False, f"exit dyn={d_st} static={s_st}, passed {len(passed)}/{len(expected)}: {detail}; see {vm.out / 'new-thread-exit.txt'}"
+
+
 TESTS = {"boot": test_boot, "shells": test_shells, "logout": test_logout, "ls-loop": test_ls_loop,
          "signal-handle": test_signal_handle, "tiocsctty": test_tiocsctty, "sigwinch": test_sigwinch,
          "exec-sig": test_exec_sig, "exec-pending-sig": test_exec_pending_sig, "pthread-sigmask": test_pthread_sigmask,
-         "pthread-create-fail": test_pthread_create_fail, "rlimit-nofile": test_rlimit_nofile, "log-sink": test_log_sink,
+         "pthread-create-fail": test_pthread_create_fail, "rlimit-nofile": test_rlimit_nofile,
+         "new-thread-exit": test_new_thread_exit, "log-sink": test_log_sink,
          "login-file-scope": test_login_file_scope, "screenshots": test_screenshots,
          "tpm": test_tpm, "lockdown": test_lockdown, "login-namespace": test_login_namespace,
          "dev-parity": test_dev_parity, "firefox-headless": test_firefox_headless, "rand-seed": test_rand_seed,
