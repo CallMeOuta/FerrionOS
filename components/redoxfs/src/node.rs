@@ -428,21 +428,18 @@ impl Node {
     /// Tests if the current user has enough permissions to view the file, op is the operation,
     /// like read and write, these modes are MODE_EXEC, MODE_READ, and MODE_WRITE
     pub fn permission(&self, uid: u32, gid: u32, op: u16) -> bool {
-        let mut perm = self.mode() & 0o7;
-        if self.uid() == uid {
-            // If self.mode is 101100110, >> 6 would be 000000101
-            // 0o7 is octal for 111, or, when expanded to 9 digits is 000000111
-            perm |= (self.mode() >> 6) & 0o7;
-            // Since we erased the GID and OTHER bits when >>6'ing, |= will keep those bits in place.
-        }
-        if self.gid() == gid || gid == 0 {
-            perm |= (self.mode() >> 3) & 0o7;
-        }
         if uid == 0 {
-            //set the `other` bits to 111
-            perm |= 0o7;
+            return (0o7 & op) == op;
         }
-        perm & op == op
+        let mode = self.mode();
+        let perm = if self.uid() == uid {
+            (mode >> 6) & 0o7
+        } else if self.gid() == gid {
+            (mode >> 3) & 0o7
+        } else {
+            mode & 0o7
+        };
+        (perm & op) == op
     }
 }
 
@@ -576,7 +573,7 @@ fn check_node_perms() {
     assert!(node.permission(root_uid, other_gid, 0o7));
     assert!(node.permission(root_uid, other_gid, 0o5));
     assert!(!node.permission(other_uid, root_gid, 0o7));
-    assert!(node.permission(other_uid, root_gid, 0o5));
+    assert_eq!(node.permission(other_uid, root_gid, 0o5), gid == root_gid);
 
     assert!(!node.owner(other_uid));
     assert!(!node.permission(other_uid, other_gid, 0o7));

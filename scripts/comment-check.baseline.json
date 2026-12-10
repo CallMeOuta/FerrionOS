@@ -2499,7 +2499,7 @@
   "components/redoxfs/src/mount/redox/resource.rs": 5,
   "components/redoxfs/src/mount/redox/scheme.rs": 54,
   "components/redoxfs/src/mount/stub.rs": 0,
-  "components/redoxfs/src/node.rs": 70,
+  "components/redoxfs/src/node.rs": 66,
   "components/redoxfs/src/page_cache.rs": 0,
   "components/redoxfs/src/record.rs": 0,
   "components/redoxfs/src/tests.rs": 76,
