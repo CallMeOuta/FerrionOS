@@ -9,6 +9,7 @@ publish = false
 daemon = { path = "../../../../components/base/daemon" }
 scheme-utils = { path = "../../../../components/base/scheme-utils" }
 redox_syscall = { version = "0.9.5", features = ["std"] }
+redox_event = "0.5.0"
 libredox = { version = "0.2.0", features = ["mkns"] }
 redox-scheme = { git = "https://gitlab.redox-os.org/redox-os/redox-scheme.git", default-features = false }
 libc = "0.2.181"
