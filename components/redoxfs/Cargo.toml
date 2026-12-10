@@ -97,8 +97,11 @@ fuser = { version = "0.16", optional = true }
 redox-rings = { git = "https://gitlab.redox-os.org/redox-os/redox-rings.git", features = ["userspace", "sync"] }
 libredox = { version = "0.1.20", optional = true }
 redox-path = "0.4.1"
-redox-scheme = { version = "0.12", optional = true }
+redox-scheme = { version = "0.13", optional = true }
 redox-buffer-pool = { git = "https://gitlab.redox-os.org/redox-os/redox-buffer-pool.git" }
+
+[patch.crates-io]
+redox-scheme = { path = "../base/vendor/redox-scheme" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

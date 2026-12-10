@@ -479,11 +479,9 @@ dependencies = [
 
 [[package]]
 name = "redox-scheme"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19c965a2cf25eaf2bab12a7aa83165b018b880293ce1005ab76eb9ab795cc89c"
+version = "0.13.0"
 dependencies = [
- "libredox 0.1.25",
+ "libredox 0.2.2",
  "redox_syscall 0.9.5",
 ]
 

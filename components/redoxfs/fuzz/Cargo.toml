@@ -28,3 +28,6 @@ path = "fuzz_targets/fuse_fuzz_target.rs"
 test = false
 doc = false
 bench = false
+
+[patch.crates-io]
+redox-scheme = { path = "../../base/vendor/redox-scheme" }
