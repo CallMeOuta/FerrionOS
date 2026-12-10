@@ -1,0 +1,16 @@
+[operated]
+hosts = [
+    "callmeouta.github.io",
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+]
+
+[depended]
+hosts = [
+    "github.com",
+    "codeload.github.com",
+    "gitlab.redox-os.org",
+    "static.redox-os.org",
+    "index.crates.io",
+    "static.crates.io",
+]

@@ -30,6 +30,10 @@ The fixed `/hw-live` policy lives inside the image, rather than in an editable s
 
 `make -n` still parses every makefile. With `PODMAN_BUILD=0`, which image targets also pass to a nested make, that parse calls `rustc`, and rustup then installs the pinned toolchain when it is missing.
 
+## Hosting and readiness checks
+
+`python3 scripts/tls-endpoint-check.py --fixtures` runs local `openssl s_server` fixtures against the shared chains of `scripts/tls_test_chains.py` (which refuses output directories inside the repository outside `build/`) and confirms that the checker flags P-256 CA keys (served and verified trust anchor), missing `X25519MLKEM768`, TLS below 1.3, hostname mismatches, non-server certificates, ambiguous anchors and connection failures while accepting a P-256 leaf under a P-384 chain. `python3 scripts/tls-endpoint-check.py` checks every host in `scripts/tls-endpoints.toml` against FerrionOS's staged CA bundle (sending only a TLS ClientHello with SNI), failing when any `operated` host fails and reporting `depended` hosts; it needs OpenSSL 3.5 or later, network access and `recipes/data/ca-certificates` cooked (`CI=1 COOKBOOK_LOGS=true make r.ca-certificates`). Run it before any change to hosting, and weekly until desktop images distrust P-256 CA keys (whether `github.com` is clean decides the switch date).
+
 ## Spending a run well
 
 - A cook or an image build is the most expensive action here. A first `make all` builds the container, the toolchain prefix and every package of the config, and the book's [Developer FAQ](../book/src/developer-faq.md) asks for "50GB of storage space or more". Start one when the task needs its result, once, at the end.
