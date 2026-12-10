@@ -14,3 +14,6 @@ debug-assertions = true
 overflow-checks = true
 
 [workspace]
+
+[patch.crates-io]
+redox-scheme = { path = "../../components/base/vendor/redox-scheme" }

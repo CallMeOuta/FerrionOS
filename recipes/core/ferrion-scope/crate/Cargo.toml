@@ -18,10 +18,13 @@ path = "src/bin/ferrion-scope-proxy.rs"
 
 [target.'cfg(target_os = "redox")'.dependencies]
 libc = "0.2.191"
-libredox = { version = "0.1.25", default-features = false, features = ["call", "std", "mkns"] }
+libredox = { version = "0.1.25", default-features = false, features = ["call", "std", "mkns", "redox_syscall"] }
 ioslice = "0.6"
 redox_syscall = { version = "0.9.5", features = ["std"] }
-redox-scheme = "0.12"
+redox-scheme = "0.13"
 
 [profile.release]
 panic = "abort"
+
+[patch.crates-io]
+redox-scheme = { path = "../../../../components/base/vendor/redox-scheme" }

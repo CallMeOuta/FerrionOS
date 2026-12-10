@@ -25,3 +25,6 @@ toml = "1"
 libredox = { version = "0.2.0", features = ["mkns"] }
 ioslice = "0.6"
 redox_syscall = { version = "0.9.5", features = ["std"] }
+
+[patch.crates-io]
+redox-scheme = { path = "../../../../components/base/vendor/redox-scheme" }
