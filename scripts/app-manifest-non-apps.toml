@@ -42,6 +42,9 @@ reason = "In-OS test probe for DRM display checks."
 [non_app.drivers]
 reason = "Hardware drivers started by init and the driver tree."
 
+[non_app.dynamic-init-probe]
+reason = "In-OS test probe for dynamic and static init, fini, and preinit array execution."
+
 [non_app.event-poll-probe]
 reason = "In-OS test probe for event polling checks."
 

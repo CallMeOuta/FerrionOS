@@ -1732,6 +1732,20 @@ def test_dlopen_tls_threads(vm, args):
     return True, "pre-existing (1, 10, 64; DTV-init and DTV-resize), constructor, and post-dlopen dynamic ELF TLS passed across sequential dlopen()s"
 
 
+def test_dynamic_init(vm, args):
+    """Checks that dynamic executables linked with ld.bfd and ld.lld (including executables exporting array boundary symbols) and static executables run constructors and destructors once in dependency order (use --config desktop)."""
+    passes = (
+        "bfd-ctor-dtor",
+        "lld-ctor-dtor",
+        "lld-export-ctor-dtor",
+        "static-ctor-dtor",
+    )
+    ok, note = user_probe(vm, args, "dynamic-init-probe", passes, timeout=60)
+    if not ok:
+        return False, note
+    return True, "dynamic (ld.bfd, ld.lld, ld.lld --export-dynamic) and static init/fini arrays ran once in order"
+
+
 def test_exec_handles(vm, args):
     """Checks that an exec'd or spawned program from a single-threaded or multithreaded parent, or through ferrion-run and ferrion-scoped, holds only the runtime handles exec gives it and that exec ends sibling threads before the new program runs (use --config desktop)."""
     passes = (
@@ -15644,6 +15658,7 @@ TESTS["thread-exit-handles"] = test_thread_exit_handles
 TESTS["stack-info"] = test_stack_info
 TESTS["unhandled-excp"] = test_unhandled_excp
 TESTS["dlopen-tls-threads"] = test_dlopen_tls_threads
+TESTS["dynamic-init"] = test_dynamic_init
 TESTS["forcekill-wakeup"] = test_forcekill_wakeup
 TESTS["sigkill-exit"] = test_sigkill_exit
 TESTS["spawn-failure"] = test_spawn_failure

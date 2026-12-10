@@ -136,7 +136,11 @@ test-once: sysroot/$(TARGET)
 	$(MAKE) -C tests run-once TESTBIN=$(TESTBIN)
 
 
-$(BUILD)/$(PROFILE)/libc.so: $(BUILD)/$(PROFILE)/ld_so.o $(BUILD)/$(PROFILE)/libc.a
+$(BUILD)/%/empty_arrays.o: ld_so/empty_arrays.S
+	mkdir -p $(dir $@)
+	$(CC) -c -fPIC $(CPPFLAGS) -o $@ $<
+
+$(BUILD)/$(PROFILE)/libc.so: $(BUILD)/$(PROFILE)/ld_so.o $(BUILD)/$(PROFILE)/empty_arrays.o $(BUILD)/$(PROFILE)/libc.a
 	# Specifying a dynamic list makes all non-local `STV_DEFAULT`
 	# definitions non-preemptible, except for the symbols listed in
 	# `dynlst.txt`. So, the symbols defined in `dynlst.txt` may be

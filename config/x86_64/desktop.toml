@@ -107,6 +107,7 @@ spurious-sig-probe = {}
 tiocsctty-probe = {}
 thread-exit-handles-probe = {}
 dlopen-tls-probe = {}
+dynamic-init-probe = {}
 stack-info-probe = {}
 unhandled-excp-probe = {}
 ffmpeg = {}
