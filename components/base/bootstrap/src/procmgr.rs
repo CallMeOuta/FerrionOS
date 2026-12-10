@@ -167,6 +167,14 @@ pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) -> 
     let pty_auth_fd = socket
         .create_this_scheme_fd(0, pty_auth_id, 0, 0)
         .expect("failed to issue pty authority fd");
+    let proc_creds_id = scheme.handles.insert(Handle::ProcCredsCapability);
+    let proc_creds_fd = socket
+        .create_this_scheme_fd(0, proc_creds_id, 0, 0)
+        .expect("failed to issue proc creds capability fd");
+    let init_cap_id = scheme.handles.insert(Handle::InitCapability);
+    let init_cap_fd = socket
+        .create_this_scheme_fd(0, init_cap_id, 0, 0)
+        .expect("failed to issue init capability fd");
 
     log::debug!("process manager started");
     let _ = redox_rt::sys::sys_call_wo(
@@ -178,6 +186,18 @@ pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) -> 
     let _ = redox_rt::sys::sys_call_wo(
         write_fd.as_raw_fd(),
         &pty_auth_fd.to_ne_bytes(),
+        CallFlags::FD,
+        &[],
+    );
+    let _ = redox_rt::sys::sys_call_wo(
+        write_fd.as_raw_fd(),
+        &proc_creds_fd.to_ne_bytes(),
+        CallFlags::FD,
+        &[],
+    );
+    let _ = redox_rt::sys::sys_call_wo(
+        write_fd.as_raw_fd(),
+        &init_cap_fd.to_ne_bytes(),
         CallFlags::FD,
         &[],
     );
@@ -377,6 +397,10 @@ fn handle_scheme<'a>(
                 Op::Fpath(mut op) => {
                     let scheme_path: &[u8] = match &scheme.handles[op.fd] {
                         Handle::PtyAuthority => b"/scheme/proc/pty-authority",
+                        Handle::ProcCredsCapability => b"/scheme/proc/proc-creds-capability",
+                        Handle::InitCapability => b"/scheme/proc/init-capability",
+                        Handle::Init => b"/scheme/proc/init",
+                        Handle::Proc(pid) if *pid == INIT_PID => b"/scheme/proc/init-proc",
                         _ => b"/scheme/proc/",
                     };
                     let buf = op.buf();
@@ -668,7 +692,7 @@ struct ProcScheme<'a> {
 
     next_internal_id: u64,
 
-    init_claimed: bool,
+    init_issued: bool,
     next_id: ProcessId,
 
     queue: &'a RawEventQueue,
@@ -762,6 +786,7 @@ enum Handle {
 
     // A handle that grants the holder the capability to open process scheme resource.
     SchemeRoot,
+    InitCapability,
     PtyAuthority,
     PtyAccessCheck,
 }
@@ -829,7 +854,7 @@ impl<'a> ProcScheme<'a> {
             thread_lookup: HashMap::new(),
             sigkill_exits: RefCell::new(VecDeque::new()),
             handles: Slab::new(),
-            init_claimed: false,
+            init_issued: false,
             next_id: ProcessId(2),
             next_internal_id: 1,
             queue,
@@ -1239,15 +1264,6 @@ impl<'a> ProcScheme<'a> {
             Handle::SchemeRoot => {
                 let path = path.trim_start_matches('/');
                 match path {
-                    "init" => {
-                        if core::mem::replace(&mut self.init_claimed, true) {
-                            return Err(Error::new(EEXIST));
-                        }
-                        Ok(OpenResult::ThisScheme {
-                            number: self.handles.insert(Handle::Init),
-                            flags: NewFdFlags::empty(),
-                        })
-                    }
                     "ps" => {
                         let data = self.ps_data(ctx)?;
                         Ok(OpenResult::ThisScheme {
@@ -1269,6 +1285,21 @@ impl<'a> ProcScheme<'a> {
                     }
                     _ => Err(Error::new(ENOENT)),
                 }
+            }
+            Handle::InitCapability => {
+                let path = path.trim_start_matches('/');
+                if path != "init" {
+                    return Err(Error::new(ENOENT));
+                }
+                if self.init_issued {
+                    return Err(Error::new(EEXIST));
+                }
+                assert!(!self.processes.contains_key(&INIT_PID));
+                self.init_issued = true;
+                Ok(OpenResult::ThisScheme {
+                    number: self.handles.insert(Handle::Init),
+                    flags: NewFdFlags::empty(),
+                })
             }
             Handle::PtyAuthority => {
                 if let Some(rest) = path.strip_prefix("attach-ctty/") {
@@ -1527,6 +1558,7 @@ impl<'a> ProcScheme<'a> {
                 Ok(dst_buf.len())
             }
             Handle::Init
+            | Handle::InitCapability
             | Handle::Thread(_)
             | Handle::ProcCredsCapability
             | Handle::SchemeRoot
@@ -1609,6 +1641,7 @@ impl<'a> ProcScheme<'a> {
                 })
             }
             Handle::Init
+            | Handle::InitCapability
             | Handle::Ps(_)
             | Handle::ProcCredsCapability
             | Handle::SchemeRoot
@@ -1965,9 +1998,10 @@ impl<'a> ProcScheme<'a> {
                     _ => Response::ready_err(EINVAL, op),
                 }
             }
-            Handle::SchemeRoot | Handle::PtyAuthority | Handle::PtyAccessCheck => {
-                Response::ready_err(EBADF, op)
-            }
+            Handle::SchemeRoot
+            | Handle::InitCapability
+            | Handle::PtyAuthority
+            | Handle::PtyAccessCheck => Response::ready_err(EBADF, op),
         }
     }
     fn on_getpgid(&mut self, caller_pid: ProcessId, target_pid: ProcessId) -> Result<ProcessId> {

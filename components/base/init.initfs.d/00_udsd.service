@@ -6,3 +6,4 @@ default_dependencies = false
 [service]
 cmd = "udsd"
 type = "notify"
+proc_creds_capability = true

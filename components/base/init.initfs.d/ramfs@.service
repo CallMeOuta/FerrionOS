@@ -7,3 +7,4 @@ requires_weak = ["00_ipcd.service", "00_randd.service"]
 cmd = "ramfs"
 args = ["$INSTANCE"]
 type = { scheme = "$INSTANCE" }
+proc_creds_capability = true

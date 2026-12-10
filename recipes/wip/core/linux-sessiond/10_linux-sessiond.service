@@ -4,3 +4,4 @@ description = "Linux session file systems"
 [service]
 cmd = "linux-sessiond"
 type = "notify"
+proc_creds_capability = true

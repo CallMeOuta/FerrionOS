@@ -106,6 +106,7 @@ fn run(unit: &mut Unit, config: &mut InitConfig) {
                 &config.envs,
                 &mut config.pty_authority_fd,
                 &mut config.log_sink_authority_fd,
+                config.proc_creds_cap_fd,
             );
         }
         UnitKind::Target {} => {

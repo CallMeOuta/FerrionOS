@@ -6,3 +6,4 @@ default_dependencies = false
 cmd = "logd"
 type = { scheme = "log" }
 log_sink_provider = true
+proc_creds_capability = true

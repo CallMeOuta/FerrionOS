@@ -137,7 +137,7 @@ pub fn main() -> ! {
         scheme_creation_cap,
         kernel_schemes,
         false,
-        false,
+        0,
         |write_fd, socket, _, _| unsafe {
             crate::initfs::run(
                 core::slice::from_raw_parts(initfs_start, initfs_length),
@@ -159,7 +159,7 @@ pub fn main() -> ! {
         .unwrap();
     }
 
-    let (scheme_creation_cap, auth, kernel_schemes, proc_fd, pty_auth_fd) = spawn(
+    let (scheme_creation_cap, auth, kernel_schemes, proc_fd, procmgr_extra) = spawn(
         "process manager",
         "procmgr",
         auth,
@@ -167,7 +167,7 @@ pub fn main() -> ! {
         scheme_creation_cap,
         kernel_schemes,
         true,
-        true,
+        3,
         |write_fd, socket, auth, mut kernel_schemes| {
             let event = kernel_schemes
                 .0
@@ -177,8 +177,19 @@ pub fn main() -> ! {
             crate::procmgr::run(write_fd, socket, auth, event)
         },
     );
-    let pty_auth_fd = pty_auth_fd.expect("failed to receive pty authority fd");
+    let mut procmgr_extra = procmgr_extra.into_iter();
+    let pty_auth_fd = procmgr_extra
+        .next()
+        .expect("failed to receive pty authority fd");
+    let proc_creds_fd = procmgr_extra
+        .next()
+        .expect("failed to receive proc creds capability fd");
+    let init_cap_fd = procmgr_extra
+        .next()
+        .expect("failed to receive init capability fd");
     let pty_auth_raw = pty_auth_fd.as_raw_fd();
+    let proc_creds_raw = proc_creds_fd.as_raw_fd();
+    let init_cap_raw = init_cap_fd.as_raw_fd();
 
     let scheme_creation_cap_dup = scheme_creation_cap
         .dup(b"")
@@ -191,9 +202,11 @@ pub fn main() -> ! {
         scheme_creation_cap,
         kernel_schemes,
         false,
-        false,
+        0,
         |write_fd, socket, _, kernel_schemes| {
             drop(FdGuard::new(pty_auth_raw));
+            drop(FdGuard::new(proc_creds_raw));
+            drop(FdGuard::new(init_cap_raw));
             let mut schemes = HashMap::default();
             for (scheme, fd) in kernel_schemes.0.into_iter() {
                 schemes.insert(scheme.as_str().to_string(), Arc::new(fd));
@@ -210,7 +223,9 @@ pub fn main() -> ! {
         },
     );
 
-    let (init_proc_fd, init_thr_fd) = unsafe { make_init(proc_fd.take()) };
+    drop(proc_fd);
+    let (init_proc_fd, init_thr_fd) = unsafe { make_init(init_cap_fd.as_raw_fd()) };
+    drop(init_cap_fd);
     // from this point, this_thr_fd is no longer valid
 
     const CWD: &[u8] = b"/scheme/initfs";
@@ -244,9 +259,22 @@ pub fn main() -> ! {
         0,
     )
     .expect("failed to move pty authority fd for init");
+    assert_eq!(pty_auth_init_fd, 3);
     let _ = pty_auth_fd.take();
     let pty_auth_env = alloc::format!("INIT_PTY_AUTHORITY={pty_auth_init_fd}");
     envs.push(pty_auth_env.as_bytes());
+
+    let proc_creds_init_fd = redox_rt::sys::fdcntl(
+        proc_creds_fd.as_raw_fd(),
+        Some(4),
+        syscall::FileTableVerb::Move,
+        0,
+    )
+    .expect("failed to move proc creds capability fd for init");
+    assert_eq!(proc_creds_init_fd, 4);
+    let _ = proc_creds_fd.take();
+    let proc_creds_env = alloc::format!("INIT_PROC_CREDS_CAP={proc_creds_init_fd}");
+    envs.push(proc_creds_env.as_bytes());
 
     let exe_path = "/scheme/initfs/bin/init";
     let exe_reference = "bin/init";
@@ -309,9 +337,11 @@ pub(crate) fn spawn(
     scheme_creation_cap: FdGuard,
     kernel_schemes: KernelSchemeMap,
     nonblock: bool,
-    extra_fd: bool,
+    extra_fds: usize,
     inner: impl FnOnce(FdGuard, Socket, FdGuard, KernelSchemeMap) -> !,
-) -> (FdGuard, FdGuard, KernelSchemeMap, FdGuard, Option<FdGuard>) {
+) -> (FdGuard, FdGuard, KernelSchemeMap, FdGuard, Vec<FdGuard>) {
+    const MAX_EXTRA_FDS: usize = 8;
+    assert!(extra_fds <= MAX_EXTRA_FDS);
     let read = FdGuard::new(
         redox_rt::sys::openat(
             kernel_schemes
@@ -366,7 +396,9 @@ pub(crate) fn spawn(
                 &[],
             ) {}
 
-            let extra = if extra_fd {
+            let mut extras = Vec::with_capacity(extra_fds);
+            const MAX_EXTRA_FD_RETRIES: usize = 16;
+            for _ in 0..extra_fds {
                 let mut extra_raw = usize::MAX;
                 let extra_bytes = unsafe {
                     core::slice::from_raw_parts_mut(
@@ -374,7 +406,6 @@ pub(crate) fn spawn(
                         core::mem::size_of::<usize>(),
                     )
                 };
-                const MAX_EXTRA_FD_RETRIES: usize = 16;
                 let mut received = false;
                 for _ in 0..MAX_EXTRA_FD_RETRIES {
                     match redox_rt::sys::sys_call_ro(
@@ -392,17 +423,15 @@ pub(crate) fn spawn(
                     }
                 }
                 assert!(received, "exceeded retries receiving extra fd");
-                Some(FdGuard::new(extra_raw))
-            } else {
-                None
-            };
+                extras.push(FdGuard::new(extra_raw));
+            }
 
             (
                 scheme_creation_cap,
                 auth,
                 kernel_schemes,
                 FdGuard::new(new_fd),
-                extra,
+                extras,
             )
         }
     }

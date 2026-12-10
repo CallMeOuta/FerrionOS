@@ -90,12 +90,20 @@ impl LogSchemeData {
             .open("/scheme/debug")
             .unwrap();
 
-        let proc_creds_cap = libredox::Fd::open(
-            "/scheme/proc/proc-creds-capability",
-            libredox::flag::O_RDONLY | libredox::flag::O_CLOEXEC,
-            0,
+        let proc_creds_fd: usize = std::env::var("PROC_CREDS_CAP_FD")
+            .ok()
+            .and_then(|v| {
+                unsafe { std::env::remove_var("PROC_CREDS_CAP_FD") };
+                v.parse().ok()
+            })
+            .expect("logd: missing PROC_CREDS_CAP_FD");
+        libredox::call::fcntl(
+            proc_creds_fd,
+            libredox::flag::F_SETFD as usize,
+            libredox::flag::O_CLOEXEC as usize,
         )
-        .expect("logd: failed to open proc-creds-capability");
+        .expect("logd: failed to set FD_CLOEXEC on PROC_CREDS_CAP_FD");
+        let proc_creds_cap = libredox::Fd::new(proc_creds_fd);
 
         let mut kernel_sys_log = std::fs::File::open("/scheme/sys/log").unwrap();
 

@@ -26,6 +26,30 @@ fn switch_stdio(stdio: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn take_init_cap_fd(var: &str) -> Option<RawFd> {
+    match env::var(var) {
+        Ok(val) => {
+            unsafe { env::remove_var(var) };
+            match val.parse::<RawFd>() {
+                Ok(fd) if fd >= 0 => {
+                    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+                        eprintln!("init: failed to set FD_CLOEXEC on {var}");
+                        unsafe { libc::close(fd) };
+                        None
+                    } else {
+                        Some(fd)
+                    }
+                }
+                _ => {
+                    eprintln!("init: invalid {var}={val:?}");
+                    None
+                }
+            }
+        }
+        Err(_) => None,
+    }
+}
+
 struct InitConfig {
     log_debug: bool,
     skip_cmd: Vec<String>,
@@ -33,6 +57,7 @@ struct InitConfig {
     cwd: OsString,
     pty_authority_fd: Option<RawFd>,
     log_sink_authority_fd: Option<RawFd>,
+    proc_creds_cap_fd: Option<RawFd>,
 }
 
 impl InitConfig {
@@ -43,27 +68,8 @@ impl InitConfig {
             Ok(v) if !v.is_empty() => v.split(',').map(|s| s.to_string()).collect(),
             _ => Vec::new(),
         };
-        let pty_authority_fd = match env::var("INIT_PTY_AUTHORITY") {
-            Ok(val) => {
-                unsafe { env::remove_var("INIT_PTY_AUTHORITY") };
-                match val.parse::<RawFd>() {
-                    Ok(fd) if fd >= 0 => {
-                        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
-                            eprintln!("init: failed to set FD_CLOEXEC on INIT_PTY_AUTHORITY");
-                            unsafe { libc::close(fd) };
-                            None
-                        } else {
-                            Some(fd)
-                        }
-                    }
-                    _ => {
-                        eprintln!("init: invalid INIT_PTY_AUTHORITY={val:?}");
-                        None
-                    }
-                }
-            }
-            Err(_) => None,
-        };
+        let pty_authority_fd = take_init_cap_fd("INIT_PTY_AUTHORITY");
+        let proc_creds_cap_fd = take_init_cap_fd("INIT_PROC_CREDS_CAP");
 
         Self {
             log_debug,
@@ -72,6 +78,7 @@ impl InitConfig {
             cwd: "/scheme/initfs".into(),
             pty_authority_fd,
             log_sink_authority_fd: None,
+            proc_creds_cap_fd,
         }
     }
 }
@@ -232,6 +239,9 @@ fn main() {
         unsafe { libc::close(fd) };
     }
     if let Some(fd) = init_config.log_sink_authority_fd.take() {
+        unsafe { libc::close(fd) };
+    }
+    if let Some(fd) = init_config.proc_creds_cap_fd.take() {
         unsafe { libc::close(fd) };
     }
 

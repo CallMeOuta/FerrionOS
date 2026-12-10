@@ -44,6 +44,8 @@ pub struct Service {
     pub log_sink_provider: bool,
     #[serde(default)]
     pub log_sink_authority: bool,
+    #[serde(default)]
+    pub proc_creds_capability: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -79,6 +81,7 @@ impl Service {
         base_envs: &BTreeMap<String, OsString>,
         pty_authority_fd: &mut Option<RawFd>,
         log_sink_authority_fd: &mut Option<RawFd>,
+        proc_creds_cap_fd: Option<RawFd>,
     ) {
         let mut command = Command::new(&self.cmd);
         command.args(self.args.iter().map(|arg| subst_env(arg)));
@@ -115,6 +118,12 @@ impl Service {
         } else {
             None
         };
+
+        if self.proc_creds_capability {
+            if let Some(fd) = proc_creds_cap_fd {
+                unsafe { pass_fd(&mut command, "PROC_CREDS_CAP_FD", fd) };
+            }
+        }
 
         if let Some(priority) = self.priority {
             unsafe {

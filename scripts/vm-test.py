@@ -1902,11 +1902,13 @@ def test_exec_handles(vm, args):
             s for (s, _), items in p1_handles.items()
             if any(p.startswith("/scheme/proc/") or p == "/scheme/proc" for _, p in items)
         }
+        p0_handles = upper_by_pid.get(0, {})
         boot_descs = ()
         if len(initfs_schemes) == 1 and len(procmgr_schemes) == 1:
-            candidate = ((next(iter(procmgr_schemes)), 0), (next(iter(initfs_schemes)), 1))
-            if all(desc in p1_handles for desc in candidate):
-                boot_descs = candidate
+            procmgr_root = (next(iter(procmgr_schemes)), 0)
+            initfs_root = (next(iter(initfs_schemes)), 1)
+            if procmgr_root in p0_handles and procmgr_root not in p1_handles and initfs_root in p1_handles:
+                boot_descs = (procmgr_root, initfs_root)
         if not boot_descs:
             problems.append("boot descriptions not found")
         boot_holders_outside_init = []

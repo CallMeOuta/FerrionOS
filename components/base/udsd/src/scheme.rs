@@ -148,23 +148,21 @@ pub struct UdsScheme<'sock, S: Socket> {
     pub(super) next_id: usize,
     pub(super) socket: &'sock SchemeSocket,
     pub(super) scheme_name: String,
-    pub(super) proc_creds_capability: Fd,
+    pub(super) proc_creds_capability: Rc<Fd>,
 }
 
 impl<'sock, S: Socket> UdsScheme<'sock, S> {
-    pub fn new(socket: &'sock SchemeSocket, scheme_name: String) -> Result<Self> {
+    pub fn new(
+        socket: &'sock SchemeSocket,
+        scheme_name: String,
+        proc_creds_capability: Rc<Fd>,
+    ) -> Result<Self> {
         Ok(Self {
             handles: BTreeMap::new(),
             next_id: 0,
             socket,
             scheme_name,
-            proc_creds_capability: {
-                libredox::Fd::open(
-                    "/scheme/proc/proc-creds-capability",
-                    libredox::flag::O_RDONLY,
-                    0,
-                )?
-            },
+            proc_creds_capability,
         })
     }
 

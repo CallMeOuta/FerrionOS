@@ -174,11 +174,15 @@ impl<'a> Scheme<'a> {
             filesystem: Filesystem::new(root_mode)?,
             handles: HandleMap::new(),
             proc_creds_capability: {
-                Fd::open(
-                    "/scheme/proc/proc-creds-capability",
-                    libredox::flag::O_RDONLY,
-                    0,
-                )?
+                let raw: usize = std::env::var("PROC_CREDS_CAP_FD")
+                    .ok()
+                    .and_then(|v| {
+                        unsafe { std::env::remove_var("PROC_CREDS_CAP_FD") };
+                        v.parse().ok()
+                    })
+                    .ok_or(Error::new(EINVAL))?;
+                libredox::call::fcntl(raw, flag::F_SETFD as usize, flag::O_CLOEXEC as usize)?;
+                Fd::new(raw)
             },
 
             queue,

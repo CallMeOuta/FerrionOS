@@ -1,4 +1,7 @@
+use std::rc::Rc;
+
 use event::{EventFlags, EventQueue};
+use libredox::Fd;
 use redox_scheme::scheme::register_sync_scheme;
 use redox_scheme::Socket;
 use scheme_utils::ReadinessBased;
@@ -36,18 +39,41 @@ fn inner(daemon: daemon::Daemon) -> anyhow::Result<()> {
         }
     }
 
+    let proc_creds_raw: usize = std::env::var("PROC_CREDS_CAP_FD")
+        .ok()
+        .and_then(|v| {
+            unsafe { std::env::remove_var("PROC_CREDS_CAP_FD") };
+            v.parse().ok()
+        })
+        .ok_or_else(|| anyhow::anyhow!("udsd: missing PROC_CREDS_CAP_FD"))?;
+    libredox::call::fcntl(
+        proc_creds_raw,
+        libredox::flag::F_SETFD as usize,
+        libredox::flag::O_CLOEXEC as usize,
+    )
+    .map_err(|e| anyhow::anyhow!("udsd: failed to set FD_CLOEXEC on PROC_CREDS_CAP_FD: {e}"))?;
+    let proc_creds_cap = Rc::new(Fd::new(proc_creds_raw));
+
     // Prepare uds stream scheme
     let uds_stream_socket = Socket::nonblock()
         .map_err(|e| anyhow::anyhow!("failed to create uds stream scheme: {e}"))?;
-    let mut uds_stream = UdsStreamScheme::new(&uds_stream_socket, "uds_stream".to_owned())
-        .map_err(|e| anyhow::anyhow!("failed to create uds stream scheme: {e}"))?;
+    let mut uds_stream = UdsStreamScheme::new(
+        &uds_stream_socket,
+        "uds_stream".to_owned(),
+        Rc::clone(&proc_creds_cap),
+    )
+    .map_err(|e| anyhow::anyhow!("failed to create uds stream scheme: {e}"))?;
     let mut uds_stream_handler = ReadinessBased::new(&uds_stream_socket, 16);
 
     // Prepare uds dgram scheme
     let uds_dgram_socket = Socket::nonblock()
         .map_err(|e| anyhow::anyhow!("failed to create uds dgram scheme: {e}"))?;
-    let mut uds_dgram = UdsDgramScheme::new(&uds_dgram_socket, "uds_dgram".to_owned())
-        .map_err(|e| anyhow::anyhow!("failed to create uds dgram scheme: {e}"))?;
+    let mut uds_dgram = UdsDgramScheme::new(
+        &uds_dgram_socket,
+        "uds_dgram".to_owned(),
+        proc_creds_cap,
+    )
+    .map_err(|e| anyhow::anyhow!("failed to create uds dgram scheme: {e}"))?;
     let mut uds_dgram_handler = ReadinessBased::new(&uds_dgram_socket, 16);
 
     register_sync_scheme(&uds_stream_socket, "uds_stream", &mut uds_stream)

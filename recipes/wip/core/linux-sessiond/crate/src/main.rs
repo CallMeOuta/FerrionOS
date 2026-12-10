@@ -79,17 +79,23 @@ fn drop_hardware() -> Result<()> {
 /// the process and the handle of its scheme; the namespace is dropped. `name` is the one the
 /// session registers the handle under too (`linux-root`, `linux-mem`), so that paths the file
 /// system reports (fpath) name it in the session.
-fn serve(name: &str, args: &[&str]) -> Result<(Child, usize)> {
+fn serve(name: &str, args: &[&str], proc_creds_cap: i32) -> Result<(Child, usize)> {
     let iov: Vec<libc::iovec> = SERVER_SCHEMES
         .iter()
         .map(|s| libc::iovec { iov_base: s.as_ptr() as *mut _, iov_len: s.len() })
         .collect();
     let ns = raw(unsafe { redox_mkns_v1(iov.as_ptr(), iov.len(), 0) })?;
+    let child_cap = unsafe { libc::fcntl(proc_creds_cap, libc::F_DUPFD, 3) };
+    if child_cap < 0 {
+        unsafe { redox_close_v1(ns) };
+        return Err(Error::new(EIO));
+    }
     let mut cmd = Command::new(REDOXFS);
     cmd.arg("--no-daemon")
         .args(args)
         .arg(&name)
         .env_clear()
+        .env("PROC_CREDS_CAP_FD", child_cap.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null());
     unsafe {
@@ -102,6 +108,7 @@ fn serve(name: &str, args: &[&str]) -> Result<(Child, usize)> {
         });
     }
     let spawned = cmd.spawn();
+    unsafe { libc::close(child_cap) };
     let mut child = match spawned {
         Ok(child) => child,
         Err(e) => {
@@ -226,6 +233,7 @@ impl Session {
 
 struct Sessions {
     root: usize,
+    proc_creds_cap: i32,
     sessions: BTreeMap<usize, Session>,
     leaders: BTreeMap<usize, usize>,
     next: usize,
@@ -296,7 +304,7 @@ impl SchemeSync for Sessions {
         if session.memory.is_some() {
             return Err(Error::new(EEXIST));
         }
-        let (child, fd) = serve("linux-mem", &["--memory", &mib.to_string()])?;
+        let (child, fd) = serve("linux-mem", &["--memory", &mib.to_string()], self.proc_creds_cap)?;
         session.memory = Some(child);
         Ok(OpenResult::OtherScheme { fd })
     }
@@ -387,10 +395,28 @@ fn run() -> Result<()> {
         .ok()
         .and_then(|s| s.parse().ok())
         .ok_or(Error::new(EINVAL))?;
+    let proc_creds_cap: i32 = std::env::var("PROC_CREDS_CAP_FD")
+        .ok()
+        .and_then(|s| {
+            unsafe { std::env::remove_var("PROC_CREDS_CAP_FD") };
+            s.parse().ok()
+        })
+        .filter(|&fd| fd >= 0)
+        .ok_or(Error::new(EINVAL))?;
+    if unsafe { libc::fcntl(proc_creds_cap, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        unsafe { libc::close(proc_creds_cap) };
+        return Err(Error::new(EIO));
+    }
     drop_hardware()?;
-    let (_root_server, root) = serve("linux-root", &["--read-only", ROOT_IMAGE])?;
+    let (_root_server, root) = serve("linux-root", &["--read-only", ROOT_IMAGE], proc_creds_cap)?;
     let socket = Socket::create()?;
-    let mut sessions = Sessions { root, sessions: BTreeMap::new(), leaders: BTreeMap::new(), next: 0 };
+    let mut sessions = Sessions {
+        root,
+        proc_creds_cap,
+        sessions: BTreeMap::new(),
+        leaders: BTreeMap::new(),
+        next: 0,
+    };
     let mut state = SchemeState::new();
     register_sync_scheme(&socket, "linux-session", &mut sessions)?;
     syscall::write(notify, &[0])?;

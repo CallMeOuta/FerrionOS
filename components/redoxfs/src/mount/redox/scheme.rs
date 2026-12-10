@@ -96,7 +96,7 @@ pub struct FileScheme<'sock, D: Disk> {
     // Map of file id to other scheme's file descriptor.
     other_scheme_fd_map: BTreeMap<u32, Fd>,
 
-    proc_creds_capability: Fd,
+    proc_creds_capability: Option<Fd>,
 }
 
 fn touch_dir<D: Disk>(tx: &mut Transaction<D>, dir: TreePtr<Node>) -> Result<()> {
@@ -121,12 +121,21 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
             handles: BTreeMap::new(),
             fmap: super::resource::Fmaps::new(),
             other_scheme_fd_map: BTreeMap::new(),
-            proc_creds_capability: {
-                libredox::Fd::open(
-                    "/scheme/proc/proc-creds-capability",
-                    libredox::flag::O_RDONLY,
-                    0,
-                )?
+            proc_creds_capability: match std::env::var("PROC_CREDS_CAP_FD") {
+                Ok(v) => {
+                    unsafe { std::env::remove_var("PROC_CREDS_CAP_FD") };
+                    let raw: usize = v.parse().map_err(|_| Error::new(EINVAL))?;
+                    libredox::call::fcntl(
+                        raw,
+                        libredox::flag::F_SETFD as usize,
+                        libredox::flag::O_CLOEXEC as usize,
+                    )?;
+                    Some(Fd::new(raw))
+                }
+                Err(_) => {
+                    eprintln!("redoxfs: running without credential lookup capability");
+                    None
+                }
             },
         })
     }
@@ -138,9 +147,11 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
     }
 
     pub fn process_alive(&self, pid: usize) -> bool {
+        let Some(ref cap_fd) = self.proc_creds_capability else {
+            return true;
+        };
         let mut buffer = [0u8; mem::size_of::<libredox::protocol::ProcMeta>()];
-        libredox::call::get_proc_credentials(self.proc_creds_capability.raw(), pid, &mut buffer)
-            .is_ok()
+        libredox::call::get_proc_credentials(cap_fd.raw(), pid, &mut buffer).is_ok()
     }
 
     /// EROFS when the file system is served read-only (`redoxfs --read-only`).
@@ -937,7 +948,8 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
 
     fn unlinkat(&mut self, dirfd: usize, path: &str, flags: usize, ctx: &CallerCtx) -> Result<()> {
         self.writable()?;
-        let (_pid, uid, gid) = get_uid_gid_from_pid(&self.proc_creds_capability, ctx.pid)?;
+        let (_pid, uid, gid) =
+            get_uid_gid_from_pid(self.proc_creds_capability.as_ref(), ctx.pid)?;
         let path = RedoxReference::new(path).ok_or(Error::new(EINVAL))?;
         let path = match Handle::get_resource_or(self.handles.get(&dirfd))? {
             // If pathname is absolute, then dirfd is ignored.
@@ -987,7 +999,8 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
     }
 
     fn fchmod(&mut self, id: usize, mode: u16, ctx: &CallerCtx) -> Result<()> {
-        let (_pid, uid, gid) = get_uid_gid_from_pid(&self.proc_creds_capability, ctx.pid)?;
+        let (_pid, uid, gid) =
+            get_uid_gid_from_pid(self.proc_creds_capability.as_ref(), ctx.pid)?;
         self.writable()?;
         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
         self.fs.tx(|tx| file.fchmod(mode, uid, gid, tx))
@@ -1059,7 +1072,8 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
             Some(res) => res.node_ptr(),
             None => TreePtr::root(),
         };
-        let (_pid, uid, gid) = get_uid_gid_from_pid(&self.proc_creds_capability, ctx.pid)?;
+        let (_pid, uid, gid) =
+            get_uid_gid_from_pid(self.proc_creds_capability.as_ref(), ctx.pid)?;
         self.flink_internal(id, dir_ptr, path, flags, uid, gid)
     }
 
@@ -1098,7 +1112,8 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
             None => TreePtr::root(),
         };
 
-        let (_pid, uid, gid) = get_uid_gid_from_pid(&self.proc_creds_capability, ctx.pid)?;
+        let (_pid, uid, gid) =
+            get_uid_gid_from_pid(self.proc_creds_capability.as_ref(), ctx.pid)?;
 
         self.frename_internal(
             old_dir_ptr,
@@ -1147,7 +1162,8 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
 
     fn futimens(&mut self, id: usize, times: &[TimeSpec], ctx: &CallerCtx) -> Result<()> {
         // println!("Futimens {}, {}", id, times.len());
-        let (_pid, uid, _gid) = get_uid_gid_from_pid(&self.proc_creds_capability, ctx.pid)?;
+        let (_pid, uid, _gid) =
+            get_uid_gid_from_pid(self.proc_creds_capability.as_ref(), ctx.pid)?;
         self.writable()?;
         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
         self.fs.tx(|tx| file.utimens(times, uid, tx))
@@ -1296,7 +1312,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
             return Err(Error::new(EOPNOTSUPP));
         }
         Handle::get_resource(self.handles.get(&id))?;
-        let (_, uid, _) = get_uid_gid_from_pid(&self.proc_creds_capability, ctx.pid)?;
+        let (_, uid, _) = get_uid_gid_from_pid(self.proc_creds_capability.as_ref(), ctx.pid)?;
         if uid != 0 {
             return Err(Error::new(EPERM));
         }
@@ -1353,7 +1369,8 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
             StdFsCallKind::Fchown => {
                 let new_uid = metadata.arg1 as u32;
                 let new_gid = (metadata.arg1 >> 32) as u32;
-                let (_pid, uid, gid) = get_uid_gid_from_pid(&self.proc_creds_capability, ctx.pid)?;
+                let (_pid, uid, gid) =
+            get_uid_gid_from_pid(self.proc_creds_capability.as_ref(), ctx.pid)?;
                 if uid != 0
                     && ((new_uid != u32::MAX && new_uid != uid)
                         || (new_gid != u32::MAX && new_gid != gid))
@@ -1375,7 +1392,10 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
     }
 }
 
-fn get_uid_gid_from_pid(cap_fd: &Fd, target_pid: usize) -> Result<(u32, u32, u32)> {
+fn get_uid_gid_from_pid(cap_fd: Option<&Fd>, target_pid: usize) -> Result<(u32, u32, u32)> {
+    let Some(cap_fd) = cap_fd else {
+        return Err(Error::new(EPERM));
+    };
     let mut buffer = [0u8; mem::size_of::<libredox::protocol::ProcMeta>()];
     let _ = libredox::call::get_proc_credentials(cap_fd.raw(), target_pid, &mut buffer).map_err(
         |e| {
