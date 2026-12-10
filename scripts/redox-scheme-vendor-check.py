@@ -3,12 +3,15 @@
 import argparse
 import hashlib
 import os
+import re
 import sys
 import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FERRION_VENDOR_REL = Path("components") / "base" / "vendor" / "redox-scheme"
+KERNEL_USER_SCHEME_REL = Path("components") / "kernel" / "src" / "scheme" / "user.rs"
+VENDOR_SCHEME_RS_REL = FERRION_VENDOR_REL / "src" / "scheme.rs"
 DEFAULT_HW_REL = Path("recipes") / "core" / "drivers" / "source"
 MAX_FILES = 128
 MAX_BYTES = 2 * 1024 * 1024
@@ -18,6 +21,8 @@ MAX_RECIPE_DIRS = 2048
 MAX_FETCHED_SOURCE_DEPTH = 2
 MAX_ENTRIES_PER_DIR = 4096
 MAX_PACKAGES_PER_LOCK = 16384
+MAX_RUST_SOURCE_BYTES = 1 * 1024 * 1024
+MAX_SYNTAX_ITEMS = 4096
 
 FETCHED_ALLOWLIST: dict[str, tuple[str, str]] = {
     "recipes/core/userutils": (
@@ -37,6 +42,13 @@ FETCHED_ALLOWLIST: dict[str, tuple[str, str]] = {
         "client only, no scheme server; dependencies 06",
     ),
 }
+
+OPCODE_TOKEN_RE = re.compile(r"\bOpcode::([A-Za-z0-9_]+)\b")
+OPCODE_LITERAL_RE = re.compile(r"^Opcode::([A-Za-z0-9_]+)$")
+SQE_OPCODE_FIELD_RE = re.compile(r"\bopcode\s*:\s*([^,\n\}]+)")
+SQE_LITERAL_OPCODE_RE = re.compile(r"^Opcode::([A-Za-z0-9_]+)\s+as\s+u8$")
+METHOD_CALL_RE = re.compile(r"\.\s*(call|call_with_fds|call_generic)\s*\(")
+SQE_STRUCT_RE = re.compile(r"\bSqe\s*\{")
 
 
 def git_tree_hash(directory: Path) -> str:
@@ -75,6 +87,350 @@ def git_tree_hash(directory: Path) -> str:
         return hashlib.sha1(f"tree {len(body)}\0".encode("ascii") + body).digest()
 
     return hash_dir(directory).hex()
+
+
+def strip_rust_comments_and_strings(source: str) -> str:
+    out: list[str] = []
+    n = len(source)
+    i = 0
+    while i < n:
+        ch = source[i]
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+            continue
+        if ch == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = source[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if source[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+                if c == '"':
+                    break
+            continue
+        if ch == "'" and i + 1 < n:
+            if source[i + 1] == "\\":
+                end = source.find("'", i + 2, min(n, i + 10))
+                if end != -1 and "\n" not in source[i:end]:
+                    out.append(" " * (end - i + 1))
+                    i = end + 1
+                    continue
+            elif i + 2 < n and source[i + 2] == "'" and source[i + 1] != "\n":
+                out.append("   ")
+                i += 3
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def find_matching_delim(text: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return idx
+    raise ValueError(f"unterminated {open_ch}...{close_ch} at offset {open_idx}")
+
+
+def split_top_level_args(args_text: str) -> list[tuple[str, int, int]]:
+    args: list[tuple[str, int, int]] = []
+    depth_paren = 0
+    depth_brace = 0
+    depth_bracket = 0
+    start = 0
+    for idx, ch in enumerate(args_text):
+        if ch == "(":
+            depth_paren += 1
+        elif ch == ")":
+            depth_paren -= 1
+        elif ch == "{":
+            depth_brace += 1
+        elif ch == "}":
+            depth_brace -= 1
+        elif ch == "[":
+            depth_bracket += 1
+        elif ch == "]":
+            depth_bracket -= 1
+        elif ch == "," and depth_paren == 0 and depth_brace == 0 and depth_bracket == 0:
+            args.append((args_text[start:idx], start, idx))
+            start = idx + 1
+    if start < len(args_text) and args_text[start:].strip():
+        args.append((args_text[start:], start, len(args_text)))
+    return args
+
+
+def line_at(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
+
+
+def find_fn_body_span(text: str, fn_name: str) -> tuple[int, int]:
+    pattern = re.compile(rf"\bfn\s+{re.escape(fn_name)}\b")
+    matches = list(pattern.finditer(text))
+    if len(matches) != 1:
+        raise ValueError(f"expected exactly 1 fn {fn_name}, found {len(matches)}")
+    pos = matches[0].end()
+    paren_open = text.find("(", pos)
+    if paren_open == -1:
+        raise ValueError(f"fn {fn_name}: missing parameter list")
+    paren_close = find_matching_delim(text, paren_open, "(", ")")
+    brace_open = text.find("{", paren_close + 1)
+    if brace_open == -1:
+        raise ValueError(f"fn {fn_name}: missing body")
+    brace_close = find_matching_delim(text, brace_open, "{", "}")
+    return brace_open, brace_close
+
+
+def parse_kernel_user_opcodes(user_rs: Path) -> tuple[set[str], set[str], list[str]]:
+    failures: list[str] = []
+    if not user_rs.is_file():
+        return set(), set(), [f"missing kernel scheme file: {user_rs}"]
+    raw = user_rs.read_bytes()
+    if len(raw) > MAX_RUST_SOURCE_BYTES:
+        return set(), set(), [f"{user_rs}: exceeds {MAX_RUST_SOURCE_BYTES} bytes"]
+    stripped = strip_rust_comments_and_strings(raw.decode("utf-8", errors="replace"))
+
+    try:
+        fn_call_span = find_fn_body_span(stripped, "call")
+        fn_call_with_fds_span = find_fn_body_span(stripped, "call_with_fds")
+        fn_call_generic_span = find_fn_body_span(stripped, "call_generic")
+    except ValueError as exc:
+        return set(), set(), [f"{KERNEL_USER_SCHEME_REL}: {exc}"]
+
+    packed: set[str] = set()
+    unpacked: set[str] = set()
+    covered_spans: list[tuple[int, int]] = []
+    helper_delegations = 0
+    helper_packed_sqe = 0
+    helper_generic_sqe = 0
+    item_count = 0
+
+    for m in SQE_STRUCT_RE.finditer(stripped):
+        item_count += 1
+        if item_count > MAX_SYNTAX_ITEMS:
+            failures.append(f"{KERNEL_USER_SCHEME_REL}: syntax scan exceeded {MAX_SYNTAX_ITEMS} items")
+            return packed, unpacked, failures
+        brace_open = m.end() - 1
+        try:
+            brace_close = find_matching_delim(stripped, brace_open, "{", "}")
+        except ValueError as exc:
+            failures.append(f"{KERNEL_USER_SCHEME_REL}: {exc}")
+            continue
+        body = stripped[brace_open + 1 : brace_close]
+        ln = line_at(stripped, m.start())
+        has_pack = "uid_gid_hack_merge" in body
+        field_m = SQE_OPCODE_FIELD_RE.search(body)
+        if field_m is None:
+            failures.append(f"{KERNEL_USER_SCHEME_REL}:{ln}: Sqe literal missing opcode field")
+            continue
+        expr = field_m.group(1).strip()
+        if fn_call_with_fds_span[0] <= m.start() <= fn_call_with_fds_span[1]:
+            if expr == "opcode as u8" and has_pack:
+                helper_packed_sqe += 1
+            else:
+                failures.append(
+                    f"{KERNEL_USER_SCHEME_REL}:{ln}: call_with_fds Sqe must pack uid_gid_hack_merge with opcode as u8"
+                )
+            continue
+        if fn_call_generic_span[0] <= m.start() <= fn_call_generic_span[1]:
+            if expr == "opcode as u8" and not has_pack:
+                helper_generic_sqe += 1
+            else:
+                failures.append(
+                    f"{KERNEL_USER_SCHEME_REL}:{ln}: call_generic Sqe must not pack uid_gid_hack_merge"
+                )
+            continue
+        lit_m = SQE_LITERAL_OPCODE_RE.match(expr)
+        if lit_m is None:
+            failures.append(
+                f"{KERNEL_USER_SCHEME_REL}:{ln}: unclassifiable Sqe opcode expression '{expr}'"
+            )
+            continue
+        op_name = lit_m.group(1)
+        abs_start = brace_open + 1 + field_m.start(1)
+        abs_end = brace_open + 1 + field_m.end(1)
+        covered_spans.append((abs_start, abs_end))
+        if has_pack:
+            packed.add(op_name)
+        else:
+            unpacked.add(op_name)
+
+    if helper_packed_sqe != 1:
+        failures.append(
+            f"{KERNEL_USER_SCHEME_REL}: expected 1 packed Sqe in call_with_fds, found {helper_packed_sqe}"
+        )
+    if helper_generic_sqe != 1:
+        failures.append(
+            f"{KERNEL_USER_SCHEME_REL}: expected 1 unpacked Sqe in call_generic, found {helper_generic_sqe}"
+        )
+
+    for m in METHOD_CALL_RE.finditer(stripped):
+        item_count += 1
+        if item_count > MAX_SYNTAX_ITEMS:
+            failures.append(f"{KERNEL_USER_SCHEME_REL}: syntax scan exceeded {MAX_SYNTAX_ITEMS} items")
+            return packed, unpacked, failures
+        method = m.group(1)
+        paren_open = m.end() - 1
+        try:
+            paren_close = find_matching_delim(stripped, paren_open, "(", ")")
+        except ValueError as exc:
+            failures.append(f"{KERNEL_USER_SCHEME_REL}: {exc}")
+            continue
+        args_text = stripped[paren_open + 1 : paren_close]
+        args = split_top_level_args(args_text)
+        ln = line_at(stripped, m.start())
+        arg_idx = 0 if method == "call_generic" else 2
+        if len(args) <= arg_idx:
+            failures.append(
+                f"{KERNEL_USER_SCHEME_REL}:{ln}: .{method}() has too few arguments to classify opcode"
+            )
+            continue
+        raw_arg, rel_s, rel_e = args[arg_idx]
+        expr = raw_arg.strip()
+        if (
+            method == "call_with_fds"
+            and fn_call_span[0] <= m.start() <= fn_call_span[1]
+            and expr == "opcode"
+        ):
+            helper_delegations += 1
+            continue
+        lit_m = OPCODE_LITERAL_RE.match(expr)
+        if lit_m is None:
+            failures.append(
+                f"{KERNEL_USER_SCHEME_REL}:{ln}: unclassifiable opcode expression '{expr}' in .{method}()"
+            )
+            continue
+        op_name = lit_m.group(1)
+        covered_spans.append((paren_open + 1 + rel_s, paren_open + 1 + rel_e))
+        if method == "call_generic":
+            unpacked.add(op_name)
+        else:
+            packed.add(op_name)
+
+    if helper_delegations != 1:
+        failures.append(
+            f"{KERNEL_USER_SCHEME_REL}: expected 1 call -> call_with_fds delegation, found {helper_delegations}"
+        )
+
+    for tok in OPCODE_TOKEN_RE.finditer(stripped):
+        s, e = tok.start(), tok.end()
+        if not any(cs <= s and e <= ce for cs, ce in covered_spans):
+            ln = line_at(stripped, s)
+            failures.append(
+                f"{KERNEL_USER_SCHEME_REL}:{ln}: unclassified Opcode::{tok.group(1)} outside call/call_with_fds/call_generic/Sqe"
+            )
+
+    overlap = sorted(packed & unpacked)
+    if overlap:
+        failures.append(
+            f"{KERNEL_USER_SCHEME_REL}: opcodes classified as both packed and unpacked: {', '.join(overlap)}"
+        )
+    if not packed:
+        failures.append(f"{KERNEL_USER_SCHEME_REL}: parsed zero packed opcodes")
+
+    return packed, unpacked, failures
+
+
+def parse_sqe_caller_opcodes(scheme_rs: Path) -> tuple[set[str], list[str]]:
+    failures: list[str] = []
+    if not scheme_rs.is_file():
+        return set(), [f"missing vendored scheme file: {scheme_rs}"]
+    raw = scheme_rs.read_bytes()
+    if len(raw) > MAX_RUST_SOURCE_BYTES:
+        return set(), [f"{scheme_rs}: exceeds {MAX_RUST_SOURCE_BYTES} bytes"]
+    stripped = strip_rust_comments_and_strings(raw.decode("utf-8", errors="replace"))
+
+    try:
+        body_open, body_close = find_fn_body_span(stripped, "sqe_caller")
+    except ValueError as exc:
+        return set(), [f"{VENDOR_SCHEME_RS_REL}: {exc}"]
+
+    body = stripped[body_open + 1 : body_close]
+    some_m = re.search(r"\bSome\s*\(", body)
+    if some_m is None:
+        return set(), [f"{VENDOR_SCHEME_RS_REL}: sqe_caller missing Some(...) allow-list arm"]
+    paren_open = some_m.end() - 1
+    try:
+        paren_close = find_matching_delim(body, paren_open, "(", ")")
+    except ValueError as exc:
+        return set(), [f"{VENDOR_SCHEME_RS_REL}: sqe_caller {exc}"]
+
+    after_arm = body[paren_close + 1 :]
+    if not re.match(r"\s*=>\s*\(\s*sqe\.args\[5\]", after_arm):
+        return set(), [
+            f"{VENDOR_SCHEME_RS_REL}: sqe_caller Some(...) arm does not decode sqe.args[5]"
+        ]
+
+    allow_text = body[paren_open + 1 : paren_close]
+    opcodes: set[str] = set()
+    for tok in OPCODE_TOKEN_RE.finditer(allow_text):
+        opcodes.add(tok.group(1))
+
+    for tok in OPCODE_TOKEN_RE.finditer(body):
+        name = tok.group(1)
+        if name == "try_from_raw":
+            continue
+        if not (paren_open < tok.start() and tok.end() <= paren_close):
+            failures.append(
+                f"{VENDOR_SCHEME_RS_REL}: unexpected Opcode::{name} outside sqe_caller allow-list"
+            )
+
+    if not opcodes:
+        failures.append(f"{VENDOR_SCHEME_RS_REL}: parsed zero opcodes in sqe_caller")
+
+    return opcodes, failures
+
+
+def verify_opcode_allowlist(repo_root: Path) -> tuple[list[str], int, int]:
+    user_rs = repo_root / KERNEL_USER_SCHEME_REL
+    scheme_rs = repo_root / VENDOR_SCHEME_RS_REL
+    kernel_packed, _kernel_unpacked, k_failures = parse_kernel_user_opcodes(user_rs)
+    sqe_opcodes, s_failures = parse_sqe_caller_opcodes(scheme_rs)
+    failures = k_failures + s_failures
+    if not failures:
+        missing = sorted(kernel_packed - sqe_opcodes)
+        extra = sorted(sqe_opcodes - kernel_packed)
+        if missing:
+            failures.append(
+                f"sqe_caller missing kernel-packed opcodes from {KERNEL_USER_SCHEME_REL}: "
+                + ", ".join(missing)
+            )
+        if extra:
+            failures.append(
+                f"sqe_caller lists opcodes not packed by {KERNEL_USER_SCHEME_REL}: "
+                + ", ".join(extra)
+            )
+    return failures, len(sqe_opcodes), len(kernel_packed)
 
 
 def parse_lockfile_packages(lock_path: Path, rel: Path) -> tuple[list[dict], str | None]:
@@ -245,9 +601,9 @@ def scan_fetched_source_lockfiles(
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Verify vendored redox-scheme copies match, no in-tree lockfile resolves "
-            "non-vendored redox-scheme, and fetched recipe source lockfiles only use "
-            "allow-listed entries."
+            "Verify vendored redox-scheme copies match, sqe_caller matches kernel "
+            "packed opcodes, no in-tree lockfile resolves non-vendored redox-scheme, "
+            "and fetched recipe source lockfiles only use allow-listed entries."
         )
     )
     parser.add_argument(
@@ -279,6 +635,9 @@ def main() -> int:
 
     failures = []
     ferrion_tree = git_tree_hash(ferrion_vendor)
+    opcode_failures, sqe_count, kernel_count = verify_opcode_allowlist(repo_root)
+    failures.extend(opcode_failures)
+
     in_tree_failures, in_tree_count = scan_in_tree_lockfiles(
         repo_root,
         [repo_root / "components", repo_root / "recipes", repo_root / "sim"],
@@ -314,12 +673,13 @@ def main() -> int:
     if hw_root.is_dir():
         print(
             f"OK: vendored redox-scheme tree {ferrion_tree} matches in FerrionOS and "
-            f"ferrion-hardware (in-tree lockfiles: {in_tree_count}, "
-            f"fetched source/ lockfiles: {fetched_count})"
+            f"ferrion-hardware (opcodes: {sqe_count}/{kernel_count}, "
+            f"in-tree lockfiles: {in_tree_count}, fetched source/ lockfiles: {fetched_count})"
         )
     else:
         print(
             f"OK: vendored redox-scheme tree {ferrion_tree} (ferrion-hardware not present; "
+            f"opcodes: {sqe_count}/{kernel_count}, "
             f"in-tree lockfiles: {in_tree_count}, fetched source/ lockfiles: {fetched_count})"
         )
     if checked_allowlist:
