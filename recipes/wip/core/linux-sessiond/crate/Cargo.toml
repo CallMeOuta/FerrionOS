@@ -10,7 +10,10 @@ publish = false
 libc = "0.2.191"
 libredox = { version = "0.1.25", default-features = false, features = ["call"] }
 redox_syscall = { version = "0.9.5", features = ["std"] }
-redox-scheme = "0.12"
+redox-scheme = "0.13"
 
 [profile.release]
 panic = "abort"
+
+[patch.crates-io]
+redox-scheme = { path = "../../../../../components/base/vendor/redox-scheme" }

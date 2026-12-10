@@ -21,6 +21,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "libredox"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "482919959e69f0d67493e9220edb433ffc42ae98e59ceba4ed58697eb49b9bf8"
+dependencies = [
+ "libc",
  "redox_syscall",
 ]
 
@@ -29,18 +38,16 @@ name = "linux-sessiond"
 version = "0.1.0"
 dependencies = [
  "libc",
- "libredox",
+ "libredox 0.1.25",
  "redox-scheme",
  "redox_syscall",
 ]
 
 [[package]]
 name = "redox-scheme"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19c965a2cf25eaf2bab12a7aa83165b018b880293ce1005ab76eb9ab795cc89c"
+version = "0.13.0"
 dependencies = [
- "libredox",
+ "libredox 0.2.0",
  "redox_syscall",
 ]
 
