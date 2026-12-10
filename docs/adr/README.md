@@ -64,4 +64,3 @@ Each record explains a decision a reader would otherwise reverse by mistake: its
 | [0063](0063-gpu-grant-and-user-session-access.md) | GPU grant for user sessions and ferrion-run narrowing |
 | [0064](0064-scheme-caller-uid-allowlist.md) | Scheme services receive caller uid/gid only on kernel-supplied opcodes via vendored redox-scheme |
 | [0065](0065-blocked-wait-spurious-wake-reblock.md) | Blocked kernel waits re-check pending signals under `ContextLock` and re-block on spurious wakes |
-| [0066](0066-boot-capabilities.md) | Boot-minted capability handles sealed at startup, explicit fd handoff through init and `boot-capabilities` audit |

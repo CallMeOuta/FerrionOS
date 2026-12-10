@@ -1271,6 +1271,18 @@ impl<'a> ProcScheme<'a> {
                             flags: NewFdFlags::POSITIONED,
                         })
                     }
+                    "proc-creds-capability" => {
+                        if ctx.uid != 0 {
+                            return Err(Error::new(EACCES));
+                        }
+                        if flags & O_ACCMODE != O_RDONLY {
+                            return Err(Error::new(EINVAL));
+                        }
+                        Ok(OpenResult::ThisScheme {
+                            number: self.handles.insert(Handle::ProcCredsCapability),
+                            flags: NewFdFlags::empty(),
+                        })
+                    }
                     _ => Err(Error::new(ENOENT)),
                 }
             }
