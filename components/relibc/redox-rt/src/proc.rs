@@ -144,9 +144,11 @@ const EXEC_RANDOM_MAX_READS: usize = 64;
 const ASLR_MAP_MAX_TRIES: usize = 16;
 const ASLR_STACK_ALIGN: usize = 16;
 const ASLR_HIGH_EXEC_MMAP_BUDGET: usize = 64 * 1024 * 1024;
+pub const MAIN_STACK_GUARD_SIZE: usize = 4 * PAGE_SIZE;
 
 const _: () = {
     assert!(EXEC_ENTROPY_BYTES <= EXEC_RANDOM_MAX_BYTES);
+    assert!(MAIN_STACK_GUARD_SIZE >= PAGE_SIZE && MAIN_STACK_GUARD_SIZE % PAGE_SIZE == 0);
     assert!(ASLR_PIE_BASE >= PAGE_SIZE);
     assert!(ASLR_PIE_BASE % PAGE_SIZE == 0);
     assert!(ASLR_PIE_WINDOW >= PAGE_SIZE && ASLR_PIE_WINDOW % PAGE_SIZE == 0);
@@ -161,7 +163,7 @@ const _: () = {
     assert!(ASLR_INTERP_BASE + ASLR_INTERP_WINDOW < ASLR_MMAP_BASE);
     assert!(
         ASLR_MMAP_BASE + ASLR_MMAP_WINDOW + ASLR_MMAP_BUDGET
-            <= ASLR_STACK_CEILING - ASLR_STACK_WINDOW - STACK_SIZE
+            <= ASLR_STACK_CEILING - ASLR_STACK_WINDOW - STACK_SIZE - MAIN_STACK_GUARD_SIZE
     );
 };
 
@@ -550,18 +552,26 @@ pub fn fexec_impl(
         (mapped_range.clone(), None)
     };
 
-    let (stack_bottom, stack_top, mut sp) = if has_random {
+    let stack_span = STACK_SIZE + MAIN_STACK_GUARD_SIZE;
+    let (guard_bottom, stack_bottom, stack_top, mut sp) = if has_random {
         let stack_seed = aslr_seed_word(&entropy, 3);
-        let stack_base_min = ASLR_STACK_CEILING - ASLR_STACK_WINDOW - STACK_SIZE;
-        let s_bottom = mmap_anon_remote_aslr(
+        let stack_base_min = ASLR_STACK_CEILING - ASLR_STACK_WINDOW - stack_span;
+        let g_bottom = mmap_anon_remote_aslr(
             &grants_fd,
             stack_base_min,
             ASLR_STACK_WINDOW,
             ASLR_STACK_CEILING,
-            STACK_SIZE,
+            stack_span,
             MapFlags::PROT_READ | MapFlags::PROT_WRITE,
             stack_seed,
         )?;
+        mprotect_remote(
+            &grants_fd,
+            g_bottom,
+            MAIN_STACK_GUARD_SIZE,
+            MapFlags::PROT_NONE,
+        )?;
+        let s_bottom = g_bottom + MAIN_STACK_GUARD_SIZE;
         let s_top = s_bottom + STACK_SIZE;
         if s_top < STACK_TOP {
             mmap_anon_remote(
@@ -574,17 +584,24 @@ pub fn fexec_impl(
         }
         let sub_slots = PAGE_SIZE / ASLR_STACK_ALIGN;
         let sub_jitter = (((stack_seed >> 56) as usize) % sub_slots) * ASLR_STACK_ALIGN;
-        (s_bottom, s_top, s_top - sub_jitter)
+        (g_bottom, s_bottom, s_top, s_top - sub_jitter)
     } else {
-        let s_bottom = STACK_TOP - STACK_SIZE;
+        let g_bottom = STACK_TOP - stack_span;
         mmap_anon_remote(
             &grants_fd,
             0,
-            s_bottom,
-            STACK_SIZE,
+            g_bottom,
+            stack_span,
             MapFlags::PROT_READ | MapFlags::PROT_WRITE | MapFlags::MAP_FIXED_NOREPLACE,
         )?;
-        (s_bottom, STACK_TOP, STACK_TOP)
+        mprotect_remote(
+            &grants_fd,
+            g_bottom,
+            MAIN_STACK_GUARD_SIZE,
+            MapFlags::PROT_NONE,
+        )?;
+        let s_bottom = g_bottom + MAIN_STACK_GUARD_SIZE;
+        (g_bottom, s_bottom, STACK_TOP, STACK_TOP)
     };
 
     let standard_layout = has_random && min_mmap_addr <= ASLR_MMAP_BASE;
@@ -594,12 +611,12 @@ pub fn fexec_impl(
             min_mmap_addr = aslr_random_page_addr(ASLR_MMAP_BASE, ASLR_MMAP_WINDOW, mmap_seed);
             if min_mmap_addr
                 .checked_add(ASLR_MMAP_BUDGET)
-                .is_none_or(|end| end > stack_bottom)
+                .is_none_or(|end| end > guard_bottom)
             {
                 return Err(Error::new(ENOMEM));
             }
         } else {
-            let Some(avail) = stack_bottom.checked_sub(min_mmap_addr) else {
+            let Some(avail) = guard_bottom.checked_sub(min_mmap_addr) else {
                 return Err(Error::new(ENOMEM));
             };
             if avail < ASLR_HIGH_EXEC_MMAP_BUDGET {
@@ -611,17 +628,21 @@ pub fn fexec_impl(
                 min_mmap_addr = aslr_random_page_addr(min_mmap_addr, eff_window, mmap_seed);
             }
         }
-    } else if min_mmap_addr >= stack_bottom {
+    } else if min_mmap_addr >= guard_bottom {
         return Err(Error::new(ENOMEM));
     }
 
     assert!(exec_range.start < exec_range.end);
+    assert_eq!(guard_bottom + MAIN_STACK_GUARD_SIZE, stack_bottom);
     assert!(stack_bottom < stack_top);
-    assert!(exec_range.end <= stack_bottom);
+    assert!(exec_range.end <= guard_bottom);
+    if standard_layout {
+        assert!(min_mmap_addr + ASLR_MMAP_BUDGET <= guard_bottom);
+    }
     if let Some(ref ir) = interp_range {
         assert!(ir.start < ir.end);
         assert!(exec_range.end <= ir.start || ir.end <= exec_range.start);
-        assert!(ir.end <= stack_bottom);
+        assert!(ir.end <= guard_bottom);
         assert!(min_mmap_addr >= ir.end);
     }
     assert!(min_mmap_addr.is_multiple_of(PAGE_SIZE));
@@ -810,6 +831,7 @@ pub fn fexec_impl(
                 extrainfo.filetable_fd.unwrap_or(usize::MAX),
             )?;
             push_auxv(AT_REDOX_STACK_BASE, stack_bottom)?;
+            push_auxv(AT_REDOX_STACK_GUARD, MAIN_STACK_GUARD_SIZE)?;
 
             assert!(auxv_count <= MAX_AUXV_ENTRIES);
         }
@@ -1448,7 +1470,10 @@ pub struct ForkAllocHooks {
 static FORK_ALLOC_HOOKS: AtomicPtr<ForkAllocHooks> = AtomicPtr::new(ptr::null_mut());
 
 pub fn set_fork_alloc_hooks(hooks: &'static ForkAllocHooks) {
-    FORK_ALLOC_HOOKS.store(hooks as *const ForkAllocHooks as *mut ForkAllocHooks, Ordering::Release);
+    FORK_ALLOC_HOOKS.store(
+        hooks as *const ForkAllocHooks as *mut ForkAllocHooks,
+        Ordering::Release,
+    );
 }
 
 pub(crate) unsafe fn unlock_fork_alloc_child() {
@@ -1695,23 +1720,23 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
             let fd_guard = fdtbl.fd.lock();
 
             let new_filetable_slot = fdtbl_guard.reserve_upper_slot_raw(0, fd_guard.as_ref())?;
-            let cur_addr_space_slot =
-                match fdtbl_guard.reserve_upper_slot_raw(0, fd_guard.as_ref()) {
-                    Ok(slot) => slot,
-                    Err(err) => {
-                        let _ = fdtbl_guard.remove(new_filetable_slot);
-                        return Err(err);
-                    }
-                };
-            let new_addr_space_slot =
-                match fdtbl_guard.reserve_upper_slot_raw(0, fd_guard.as_ref()) {
-                    Ok(slot) => slot,
-                    Err(err) => {
-                        let _ = fdtbl_guard.remove(cur_addr_space_slot);
-                        let _ = fdtbl_guard.remove(new_filetable_slot);
-                        return Err(err);
-                    }
-                };
+            let cur_addr_space_slot = match fdtbl_guard.reserve_upper_slot_raw(0, fd_guard.as_ref())
+            {
+                Ok(slot) => slot,
+                Err(err) => {
+                    let _ = fdtbl_guard.remove(new_filetable_slot);
+                    return Err(err);
+                }
+            };
+            let new_addr_space_slot = match fdtbl_guard.reserve_upper_slot_raw(0, fd_guard.as_ref())
+            {
+                Ok(slot) => slot,
+                Err(err) => {
+                    let _ = fdtbl_guard.remove(cur_addr_space_slot);
+                    let _ = fdtbl_guard.remove(new_filetable_slot);
+                    return Err(err);
+                }
+            };
 
             scratchpad.new_filetable_fd = new_filetable_slot;
             #[cfg(target_arch = "x86")]
@@ -1723,14 +1748,16 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
             let _alloc_guard = ForkAllocGuard::lock();
             let _sigact_guard = crate::signal::lock_sigactions();
 
-            if let Err(err) = raw_dup_into(cur_filetable_fd.as_raw_fd(), b"copy", new_filetable_slot)
+            if let Err(err) =
+                raw_dup_into(cur_filetable_fd.as_raw_fd(), b"copy", new_filetable_slot)
             {
                 let _ = fdtbl_guard.remove(new_addr_space_slot);
                 let _ = fdtbl_guard.remove(cur_addr_space_slot);
                 let _ = fdtbl_guard.remove(new_filetable_slot);
                 return Err(err);
             }
-            if let Err(err) = raw_dup_into(cur_thr_fd.as_raw_fd(), b"addrspace", cur_addr_space_slot)
+            if let Err(err) =
+                raw_dup_into(cur_thr_fd.as_raw_fd(), b"addrspace", cur_addr_space_slot)
             {
                 let _ = unsafe { syscall::syscall1(syscall::SYS_CLOSE, new_filetable_slot) };
                 let _ = fdtbl_guard.remove(new_addr_space_slot);

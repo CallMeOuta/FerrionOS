@@ -110,6 +110,7 @@ dlopen-tls-probe = {}
 dynamic-init-probe = {}
 stack-info-probe = {}
 unhandled-excp-probe = {}
+stack-guard-page-probe = {}
 ffmpeg = {}
 
 # A ferrion-run profile, one per program: ferrion-run-probe is the test helper the

@@ -29,14 +29,29 @@ use crate::sync::{Mutex, waitval::Waitval};
 pub unsafe fn init() {
     //TODO: what is the best way to get these values?
     #[cfg(target_os = "redox")]
-    let (stack_base, stack_size) = {
+    let (stack_base, stack_size, stack_guard_size, stack_mapping_base, stack_mapping_size) = {
         let base = crate::platform::get_auxv_saved(redox_rt::auxv_defs::AT_REDOX_STACK_BASE)
             .filter(|&addr| addr != 0)
             .unwrap_or(STACK_TOP - STACK_SIZE);
-        (base as *mut c_void, STACK_SIZE)
+        let guard =
+            crate::platform::get_auxv_saved(redox_rt::auxv_defs::AT_REDOX_STACK_GUARD).unwrap_or(0);
+        let mapping_base = base
+            .checked_sub(guard)
+            .expect("stack guard underflows stack base");
+        let mapping_size = STACK_SIZE
+            .checked_add(guard)
+            .expect("stack mapping size overflow");
+        (
+            base as *mut c_void,
+            STACK_SIZE,
+            guard,
+            mapping_base as *mut c_void,
+            mapping_size,
+        )
     };
     #[cfg(target_os = "linux")]
-    let (stack_base, stack_size) = (ptr::null_mut(), 0);
+    let (stack_base, stack_size, stack_guard_size, stack_mapping_base, stack_mapping_size) =
+        (ptr::null_mut(), 0, 0, ptr::null_mut(), 0);
 
     let thread = Pthread {
         waitval: Waitval::new(),
@@ -50,6 +65,9 @@ pub unsafe fn init() {
         // TODO: set these values on Linux as well
         stack_base,
         stack_size,
+        stack_guard_size,
+        stack_mapping_base,
+        stack_mapping_size,
 
         tcb_selfref: UnsafeCell::new(core::ptr::null_mut()),
 
@@ -131,6 +149,9 @@ pub struct Pthread {
 
     pub(crate) stack_base: *mut c_void,
     pub(crate) stack_size: usize,
+    pub(crate) stack_guard_size: usize,
+    pub(crate) stack_mapping_base: *mut c_void,
+    pub(crate) stack_mapping_size: usize,
 
     pub(crate) tcb_selfref: UnsafeCell<*mut Tcb>,
 
@@ -180,27 +201,60 @@ pub(crate) unsafe fn create(
     let synchronization_mutex = unsafe { Mutex::locked((current_sigmask, OsTid::default())) };
     let synchronization_mutex = &synchronization_mutex;
 
-    let stack_size = attrs.stacksize.next_multiple_of(Sys::getpagesize());
+    let page_size = Sys::getpagesize();
+    assert!(page_size > 0 && page_size.is_power_of_two());
+    let stack_size = attrs
+        .stacksize
+        .checked_next_multiple_of(page_size)
+        .ok_or(Errno(EAGAIN))?;
 
-    let stack_base = if attrs.stack != 0 {
-        attrs.stack as *mut c_void
-    } else {
-        let ret = unsafe {
-            sys_mman::mmap(
-                core::ptr::null_mut(),
-                stack_size,
-                sys_mman::PROT_READ | sys_mman::PROT_WRITE,
-                sys_mman::MAP_PRIVATE | sys_mman::MAP_ANONYMOUS,
-                -1,
-                0,
+    let (stack_base, stack_guard_size, stack_mapping_base, stack_mapping_size, stack_raii) =
+        if attrs.stack != 0 {
+            let base = attrs.stack as *mut c_void;
+            (base, 0, base, stack_size, None)
+        } else {
+            let guard_size = if attrs.guardsize == 0 {
+                0
+            } else {
+                attrs
+                    .guardsize
+                    .checked_next_multiple_of(page_size)
+                    .ok_or(Errno(EAGAIN))?
+            };
+            let mapping_size = guard_size.checked_add(stack_size).ok_or(Errno(EAGAIN))?;
+            let mapping_base = unsafe {
+                sys_mman::mmap(
+                    core::ptr::null_mut(),
+                    mapping_size,
+                    sys_mman::PROT_READ | sys_mman::PROT_WRITE,
+                    sys_mman::MAP_PRIVATE | sys_mman::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if mapping_base as isize == -1 {
+                return Err(Errno(EAGAIN));
+            }
+            let raii = MmapGuard {
+                page_start: mapping_base,
+                mmap_size: mapping_size,
+            };
+            if guard_size > 0
+                && unsafe { sys_mman::mprotect(mapping_base, guard_size, sys_mman::PROT_NONE) } != 0
+            {
+                return Err(Errno(EAGAIN));
+            }
+            let usable_base = unsafe { mapping_base.byte_add(guard_size) };
+            assert_eq!(mapping_base as usize + guard_size, usable_base as usize);
+            assert_eq!(guard_size + stack_size, mapping_size);
+            (
+                usable_base,
+                guard_size,
+                mapping_base,
+                mapping_size,
+                Some(raii),
             )
         };
-        if ret as isize == -1 {
-            // "Insufficient resources"
-            return Err(Errno(EAGAIN));
-        }
-        ret
-    };
 
     let mut flags = PthreadFlags::empty();
     match i32::from(attrs.detachstate) {
@@ -209,11 +263,6 @@ pub(crate) unsafe fn create(
 
         other => unreachable!("unknown detachstate {}", other),
     }
-
-    let stack_raii = MmapGuard {
-        page_start: stack_base,
-        mmap_size: stack_size,
-    };
 
     let current_tcb = unsafe { Tcb::current() }.expect("no TCB!");
     let new_tcb = unsafe { Tcb::new(current_tcb.tls_len) }.map_err(|_| Errno(ENOMEM))?;
@@ -225,6 +274,9 @@ pub(crate) unsafe fn create(
     new_tcb.pthread.flags = flags.bits().into();
     new_tcb.pthread.stack_base = stack_base;
     new_tcb.pthread.stack_size = stack_size;
+    new_tcb.pthread.stack_guard_size = stack_guard_size;
+    new_tcb.pthread.stack_mapping_base = stack_mapping_base;
+    new_tcb.pthread.stack_mapping_size = stack_mapping_size;
 
     new_tcb.masters_table = current_tcb.masters_table;
     new_tcb.linker_ptr = current_tcb.linker_ptr;
@@ -261,7 +313,9 @@ pub(crate) unsafe fn create(
         return Err(Errno(EAGAIN));
     };
     core::mem::forget(tcb_raii);
-    core::mem::forget(stack_raii);
+    if let Some(stack_raii) = stack_raii {
+        core::mem::forget(stack_raii);
+    }
 
     let sync_state = synchronization_mutex.lock();
     assert_eq!(sync_state.1, os_tid);
@@ -368,8 +422,8 @@ pub unsafe fn exit_current_thread(retval: Retval) -> ! {
     unsafe { header::tls::run_all_destructors() };
 
     let this = current_thread().expect("failed to obtain current thread when exiting");
-    let stack_base = this.stack_base;
-    let stack_size = this.stack_size;
+    let stack_mapping_base = this.stack_mapping_base;
+    let stack_mapping_size = this.stack_mapping_size;
 
     // dealloc_thread() or waitval.post() might unmaps the tcb so extract the thread_fd now
     #[cfg(target_os = "redox")]
@@ -390,9 +444,13 @@ pub unsafe fn exit_current_thread(retval: Retval) -> ! {
 
     #[cfg(target_os = "redox")]
     unsafe {
-        redox_rt::thread::exit_this_thread_inner(stack_base.cast(), stack_size, status_fd)
+        redox_rt::thread::exit_this_thread_inner(
+            stack_mapping_base.cast(),
+            stack_mapping_size,
+            status_fd,
+        )
     }
-    unsafe { Sys::exit_thread(stack_base.cast(), stack_size) }
+    unsafe { Sys::exit_thread(stack_mapping_base.cast(), stack_mapping_size) }
 }
 
 unsafe fn dealloc_thread(thread: &Pthread) {

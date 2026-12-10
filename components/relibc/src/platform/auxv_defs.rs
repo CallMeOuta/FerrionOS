@@ -65,3 +65,6 @@ pub const AT_REDOX_FILETABLE_FD: usize = 45;
 
 #[cfg(target_os = "redox")]
 pub const AT_REDOX_STACK_BASE: usize = 46;
+
+#[cfg(target_os = "redox")]
+pub const AT_REDOX_STACK_GUARD: usize = 47;

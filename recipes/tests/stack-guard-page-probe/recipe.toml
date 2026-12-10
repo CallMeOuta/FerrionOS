@@ -1,0 +1,16 @@
+[package]
+description = "Checks that every stack has an inaccessible guard below it"
+
+[build]
+template = "custom"
+script = """
+mkdir -p "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra \
+    "${COOKBOOK_RECIPE}/stack-guard-page-probe.c" ${LDFLAGS} -pthread \
+    -o "${COOKBOOK_STAGE}/usr/bin/stack-guard-page-probe-static"
+
+DYNAMIC_INIT
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -fPIE -pie \
+    "${COOKBOOK_RECIPE}/stack-guard-page-probe.c" ${LDFLAGS} -pthread \
+    -o "${COOKBOOK_STAGE}/usr/bin/stack-guard-page-probe-dynamic"
+"""

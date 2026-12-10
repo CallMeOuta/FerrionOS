@@ -294,6 +294,9 @@ reason = "In-OS test probe for thread-exit and CONSUME handle cleanup checks."
 [non_app.dlopen-tls-probe]
 reason = "In-OS test probe for cross-thread dlopen dynamic ELF TLS checks."
 
+[non_app.stack-guard-page-probe]
+reason = "In-OS test probe checking that every stack has an inaccessible guard below it."
+
 [non_app.tiocsctty-probe]
 reason = "In-OS test probe for forkpty and controlling-terminal checks."
 

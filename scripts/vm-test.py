@@ -1746,6 +1746,45 @@ def test_dynamic_init(vm, args):
     return True, "dynamic (ld.bfd, ld.lld, ld.lld --export-dynamic) and static preinit/init/fini arrays ran once in order and shared-object DT_PREINIT_ARRAY was ignored"
 
 
+def test_stack_guard_page(vm, args):
+    """Checks that every stack has an inaccessible guard below it and stack overflows fault on a guard page (use --config desktop)."""
+    passes = (
+        "main-guard",
+        "main-overflow",
+        "main-overflow-dfl",
+        "pthread-guard",
+        "pthread-overflow",
+        "pthread-overflow-dfl",
+        "pthread-guard-custom",
+        "pthread-unmap-grants",
+    )
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, f"no serial login prompt within {args.timeout}s"
+    vm.type("user\n")
+    time.sleep(3)
+    problems = []
+    for variant in ("dynamic", "static"):
+        binary = f"/usr/bin/stack-guard-page-probe-{variant}"
+        since = vm.mark()
+        vm.type(f"bash -c '{binary}; echo sgp-{variant}-exit-$?'\n")
+        found = vm.wait_serial(rf"(?s)\n(.*?)sgp-{variant}-exit-(\d+)\s", 240, since)
+        output = found.group(1) if found else vm.text(since)
+        status = int(found.group(2)) if found else None
+        log = vm.out / f"stack-guard-page-{variant}.txt"
+        log.write_text(f"exit {status}\n{output}\n")
+        if status is None:
+            problems.append(f"{variant} did not exit within 240s; see {log}")
+            continue
+        missing = [name for name in passes if f"stack-guard-page-probe: pass {name}" not in output]
+        has_pass = "stack-guard-page-probe: PASS" in output
+        has_fail = "stack-guard-page-probe: FAIL" in output
+        if status != 0 or missing or not has_pass or has_fail:
+            problems.append(f"{variant} failed (exit={status}, missing={missing}); see {log}")
+    if problems:
+        return False, "; ".join(problems)
+    return True, "dynamic and static main and pthread stacks have inaccessible guards, overflow faults, and zero leaked grants"
+
+
 def test_exec_handles(vm, args):
     """Checks that an exec'd or spawned program from a single-threaded or multithreaded parent, or through ferrion-run and ferrion-scoped, holds only the runtime handles exec gives it and that exec ends sibling threads before the new program runs (use --config desktop)."""
     passes = (
@@ -15659,6 +15698,7 @@ TESTS["stack-info"] = test_stack_info
 TESTS["unhandled-excp"] = test_unhandled_excp
 TESTS["dlopen-tls-threads"] = test_dlopen_tls_threads
 TESTS["dynamic-init"] = test_dynamic_init
+TESTS["stack-guard-page"] = test_stack_guard_page
 TESTS["forcekill-wakeup"] = test_forcekill_wakeup
 TESTS["sigkill-exit"] = test_sigkill_exit
 TESTS["spawn-failure"] = test_spawn_failure
