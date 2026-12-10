@@ -5197,6 +5197,13 @@ def run_display_new_vt_planes(args, out):
     return check(args, out, VM, root_shell, run_status)
 
 
+def run_display_dumb_lifetime(args, out):
+    """Checks that mapped dumb buffers remain alive until their last mapping is unmapped on virtio-gpud and vesad."""
+    from display_dumb_lifetime import run_display_dumb_lifetime as check
+
+    return check(args, out, VM, root_shell, run_status)
+
+
 def run_wm_input_flood(args, out):
     """Tests Issue 08 input queue overflow resilience under 4K pointer flood and high-water key burst."""
     from wm_input_flood import run_wm_input_flood as check
@@ -17421,6 +17428,7 @@ OWN_IMAGE["wm-display-modes"] = run_wm_display_modes
 OWN_IMAGE["wm-display-revert"] = run_wm_display_revert
 OWN_IMAGE["display-plane-release"] = run_display_plane_release
 OWN_IMAGE["display-new-vt-planes"] = run_display_new_vt_planes
+OWN_IMAGE["display-dumb-lifetime"] = run_display_dumb_lifetime
 OWN_IMAGE["wm-input-flood"] = run_wm_input_flood
 OWN_IMAGE["gpu-heads"] = run_gpu_heads
 OWN_IMAGE["desktop-gpu"] = run_desktop_gpu

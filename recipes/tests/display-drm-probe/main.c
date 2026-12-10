@@ -209,11 +209,17 @@ struct drm_mode_closefb {
     uint32_t pad;
 };
 
+struct drm_gem_close {
+    uint32_t handle;
+    uint32_t pad;
+};
+
 struct inputd_control_event {
     size_t kind;
     size_t data;
 };
 
+#define DRM_IOCTL_GEM_CLOSE DRM_IOW(0x09, struct drm_gem_close)
 #define DRM_IOCTL_SET_CLIENT_CAP DRM_IOW(0x0d, struct drm_set_client_cap)
 #define DRM_IOCTL_MODE_GETRESOURCES DRM_IOWR(0xa0, struct drm_mode_card_res)
 #define DRM_IOCTL_MODE_GETCRTC DRM_IOWR(0xa1, struct drm_mode_crtc)
@@ -1239,6 +1245,234 @@ static int run_closefb_alloc(int drm_a, const struct drm_mode_card_res *res,
     return (closefb_rc == 0 && dumb3_ok == 1) ? 0 : 1;
 }
 
+static int map_dumb_buffer(int drm_fd, uint32_t handle, uint64_t size, uint64_t *out_off, uint32_t **out_ptr)
+{
+    struct drm_mode_map_dumb map_req;
+    memset(&map_req, 0, sizeof map_req);
+    map_req.handle = handle;
+    if (ioctl(drm_fd, DRM_IOCTL_MODE_MAP_DUMB, &map_req) < 0)
+        return -errno;
+    void *p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, drm_fd, (off_t)map_req.offset);
+    if (p == MAP_FAILED)
+        return -errno;
+    if (out_off)
+        *out_off = map_req.offset;
+    *out_ptr = (uint32_t *)p;
+    return 0;
+}
+
+static int close_dumb_handle(int drm_fd, uint32_t handle, int use_gem_close)
+{
+    if (use_gem_close) {
+        struct drm_gem_close req;
+        memset(&req, 0, sizeof req);
+        req.handle = handle;
+        return ioctl(drm_fd, DRM_IOCTL_GEM_CLOSE, &req);
+    }
+    struct drm_mode_destroy_dumb req;
+    memset(&req, 0, sizeof req);
+    req.handle = handle;
+    return ioctl(drm_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &req);
+}
+
+static int run_split_munmap_small(int drm_fd, int use_gem_close)
+{
+    uint32_t h = 0;
+    uint64_t sz = 0;
+    uint64_t off = 0;
+    uint32_t *p = NULL;
+    if (create_dumb_only(drm_fd, 64U, 48U, &h, NULL, &sz) < 0 || sz != 12288ULL)
+        return 1;
+    if (map_dumb_buffer(drm_fd, h, sz, &off, &p) < 0) {
+        destroy_dumb_fb(drm_fd, h, 0);
+        return 1;
+    }
+    p[0] = 0x10101010u;
+    p[1024] = 0x20202020u;
+    p[2048] = 0x30303030u;
+    if (close_dumb_handle(drm_fd, h, use_gem_close) < 0) {
+        munmap(p, (size_t)sz);
+        return 1;
+    }
+    if (munmap((uint8_t *)p + 4096U, 4096U) != 0)
+        return 1;
+    if (p[0] != 0x10101010u || p[2048] != 0x30303030u)
+        return 1;
+    void *remap = mmap(NULL, 4096U, PROT_READ | PROT_WRITE, MAP_SHARED, drm_fd, (off_t)off);
+    int remap_ok = (remap == MAP_FAILED && errno == ENOENT);
+    if (remap != MAP_FAILED)
+        munmap(remap, 4096U);
+    if (munmap((uint8_t *)p, 4096U) != 0)
+        return 1;
+    if (p[2048] != 0x30303030u)
+        return 1;
+    if (munmap((uint8_t *)p + 8192U, 4096U) != 0)
+        return 1;
+    return remap_ok ? 0 : 1;
+}
+
+static int run_dumb_map_lifetime(int drm_fd, uint32_t req_w, uint32_t req_h)
+{
+    int split_destroy_ok = (run_split_munmap_small(drm_fd, 0) == 0);
+    int split_gem_ok = (run_split_munmap_small(drm_fd, 1) == 0);
+
+    if (req_w > 0U && req_h > 0U) {
+        uint32_t h1 = 0, h2 = 0, h3 = 0;
+        uint64_t s1 = 0, s2 = 0, off1 = 0;
+        uint32_t *p1 = NULL, *p2 = NULL;
+
+        if (create_dumb_only(drm_fd, req_w, req_h, &h1, NULL, &s1) < 0 ||
+            map_dumb_buffer(drm_fd, h1, s1, NULL, &p1) < 0) {
+            if (h1) destroy_dumb_fb(drm_fd, h1, 0);
+            return 1;
+        }
+        p1[0] = 0x11111111u;
+        p1[(size_t)(s1 / 4U) - 1U] = 0x22222222u;
+        if (create_dumb_only(drm_fd, req_w, req_h, &h2, NULL, &s2) < 0 ||
+            map_dumb_buffer(drm_fd, h2, s2, NULL, &p2) < 0) {
+            munmap(p1, (size_t)s1);
+            destroy_dumb_fb(drm_fd, h1, 0);
+            if (h2) destroy_dumb_fb(drm_fd, h2, 0);
+            return 1;
+        }
+        p2[0] = 0x33333333u;
+        munmap(p1, (size_t)s1);
+        munmap(p2, (size_t)s2);
+        destroy_dumb_fb(drm_fd, h1, 0);
+        destroy_dumb_fb(drm_fd, h2, 0);
+        int unmap_then_destroy_ok = 0;
+        if (create_dumb_only(drm_fd, req_w, req_h, &h3, NULL, NULL) == 0) {
+            unmap_then_destroy_ok = 1;
+            destroy_dumb_fb(drm_fd, h3, 0);
+        }
+
+        h1 = h2 = h3 = 0;
+        p1 = p2 = NULL;
+        if (create_dumb_only(drm_fd, req_w, req_h, &h1, NULL, &s1) < 0 ||
+            map_dumb_buffer(drm_fd, h1, s1, &off1, &p1) < 0)
+            return 1;
+        if (create_dumb_only(drm_fd, req_w, req_h, &h2, NULL, &s2) < 0 ||
+            map_dumb_buffer(drm_fd, h2, s2, NULL, &p2) < 0) {
+            munmap(p1, (size_t)s1);
+            destroy_dumb_fb(drm_fd, h1, 0);
+            return 1;
+        }
+        p1[0] = 0xaaaa0001u;
+        p2[0] = 0xbbbb0002u;
+        if (close_dumb_handle(drm_fd, h1, 0) < 0 || close_dumb_handle(drm_fd, h2, 0) < 0) {
+            munmap(p1, (size_t)s1);
+            munmap(p2, (size_t)s2);
+            return 1;
+        }
+        void *remap = mmap(NULL, 4096U, PROT_READ | PROT_WRITE, MAP_SHARED, drm_fd, (off_t)off1);
+        int remap_closed_enoent = (remap == MAP_FAILED && errno == ENOENT);
+        if (remap != MAP_FAILED)
+            munmap(remap, 4096U);
+        int double_destroy_enoent = (close_dumb_handle(drm_fd, h1, 0) < 0 && errno == ENOENT);
+
+        int third_while_mapped_enomem = (create_dumb_only(drm_fd, req_w, req_h, &h3, NULL, NULL) < 0 && errno == ENOMEM);
+        if (h3) {
+            destroy_dumb_fb(drm_fd, h3, 0);
+            h3 = 0;
+        }
+
+        size_t chunk = ((size_t)s1 / 3U) & ~(size_t)4095U;
+        size_t tail = (size_t)s1 - chunk * 2U;
+        int mid_unmap_ok = (munmap((uint8_t *)p1 + chunk, chunk) == 0);
+        int third_after_mid_enomem = (create_dumb_only(drm_fd, req_w, req_h, &h3, NULL, NULL) < 0 && errno == ENOMEM);
+        if (h3) {
+            destroy_dumb_fb(drm_fd, h3, 0);
+            h3 = 0;
+        }
+        int first_unmap_ok = (munmap((uint8_t *)p1, chunk) == 0);
+        int third_after_first_enomem = (create_dumb_only(drm_fd, req_w, req_h, &h3, NULL, NULL) < 0 && errno == ENOMEM);
+        if (h3) {
+            destroy_dumb_fb(drm_fd, h3, 0);
+            h3 = 0;
+        }
+        int last_unmap_ok = (munmap((uint8_t *)p1 + chunk * 2U, tail) == 0);
+        int third_after_last_ok = 0;
+        if (create_dumb_only(drm_fd, req_w, req_h, &h3, NULL, NULL) == 0) {
+            third_after_last_ok = 1;
+            destroy_dumb_fb(drm_fd, h3, 0);
+        }
+        munmap(p2, (size_t)s2);
+        int destroy_then_unmap_ok = 0;
+        if (create_dumb_only(drm_fd, req_w, req_h, &h3, NULL, NULL) == 0) {
+            destroy_then_unmap_ok = 1;
+            destroy_dumb_fb(drm_fd, h3, 0);
+        }
+
+        printf("DUMB_LIFETIME_VIRTIO unmap_then_destroy=%d destroy_then_unmap=%d remap_closed_enoent=%d "
+               "double_destroy_enoent=%d third_while_mapped_enomem=%d split_mid_enomem=%d "
+               "split_first_enomem=%d split_last_freed=%d split_small_destroy=%d split_small_gem=%d\n",
+               unmap_then_destroy_ok, destroy_then_unmap_ok, remap_closed_enoent,
+               double_destroy_enoent, third_while_mapped_enomem,
+               (mid_unmap_ok && third_after_mid_enomem) ? 1 : 0,
+               (first_unmap_ok && third_after_first_enomem) ? 1 : 0,
+               (last_unmap_ok && third_after_last_ok) ? 1 : 0,
+               split_destroy_ok, split_gem_ok);
+        return (unmap_then_destroy_ok && destroy_then_unmap_ok && remap_closed_enoent &&
+                double_destroy_enoent && third_while_mapped_enomem &&
+                mid_unmap_ok && third_after_mid_enomem &&
+                first_unmap_ok && third_after_first_enomem &&
+                last_unmap_ok && third_after_last_ok &&
+                split_destroy_ok && split_gem_ok) ? 0 : 1;
+    }
+
+    int input_b = open("/scheme/input/consumer", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (input_b < 0)
+        return 1;
+    int drm_b = openat(input_b, "display", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (drm_b < 0) {
+        close(input_b);
+        return 1;
+    }
+
+    uint32_t h1 = 0;
+    uint64_t s1 = 0;
+    uint32_t *p1 = NULL;
+    if (create_dumb_only(drm_fd, 64U, 64U, &h1, NULL, &s1) < 0 ||
+        map_dumb_buffer(drm_fd, h1, s1, NULL, &p1) < 0) {
+        if (h1) destroy_dumb_fb(drm_fd, h1, 0);
+        close(drm_b);
+        close(input_b);
+        return 1;
+    }
+    size_t words = (size_t)(s1 / 4U);
+    for (size_t i = 0; i < words; i++)
+        p1[i] = 0x11223344u;
+    int drc = close_dumb_handle(drm_fd, h1, 0);
+    int b_ok = 1;
+    for (int k = 0; k < 8; k++) {
+        uint32_t hb = 0;
+        uint64_t sb = 0;
+        uint32_t *pb = NULL;
+        if (create_dumb_only(drm_b, 64U, 64U, &hb, NULL, &sb) < 0 ||
+            map_dumb_buffer(drm_b, hb, sb, NULL, &pb) < 0) {
+            if (hb) destroy_dumb_fb(drm_b, hb, 0);
+            b_ok = 0;
+            break;
+        }
+        pb[0] = 0xdead0000u | (uint32_t)k;
+        pb[(size_t)(sb / 4U) - 1U] = 0x55667788u;
+        munmap(pb, (size_t)sb);
+        destroy_dumb_fb(drm_b, hb, 0);
+    }
+    size_t preserved = 0;
+    for (size_t i = 0; i < words; i++) {
+        if (p1[i] == 0x11223344u)
+            preserved++;
+    }
+    munmap(p1, (size_t)s1);
+    close(drm_b);
+    close(input_b);
+
+    printf("DUMB_LIFETIME_VESAD destroy_rc=%d other_allocs_ok=%d preserved=%zu expected=%zu split_small_destroy=%d split_small_gem=%d\n",
+           drc, b_ok, preserved, words, split_destroy_ok, split_gem_ok);
+    return (drc == 0 && b_ok && preserved == words && split_destroy_ok && split_gem_ok) ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     int check_virtual = 0;
@@ -1254,6 +1488,7 @@ int main(int argc, char **argv)
     int cursor_vt_leak = 0;
     int new_vt_planes = 0;
     int closefb_alloc = 0;
+    int dumb_map_lifetime = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--check-virtual") == 0) {
             check_virtual = 1;
@@ -1311,6 +1546,8 @@ int main(int argc, char **argv)
             new_vt_planes = 1;
         } else if (strcmp(argv[i], "--closefb-alloc") == 0) {
             closefb_alloc = 1;
+        } else if (strcmp(argv[i], "--dumb-map-lifetime") == 0) {
+            dumb_map_lifetime = 1;
         }
     }
 
@@ -1376,6 +1613,14 @@ int main(int argc, char **argv)
 
     if (closefb_alloc) {
         int rc = run_closefb_alloc(drm_fd, &res, conns, crtcs, req_w, req_h, wait_file);
+        close(drm_fd);
+        close(input_fd);
+        printf(TAG ": %s\n", rc == 0 ? "PASS" : "FAIL");
+        return rc;
+    }
+
+    if (dumb_map_lifetime) {
+        int rc = run_dumb_map_lifetime(drm_fd, req_w, req_h);
         close(drm_fd);
         close(input_fd);
         printf(TAG ": %s\n", rc == 0 ? "PASS" : "FAIL");
