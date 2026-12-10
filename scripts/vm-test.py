@@ -15648,11 +15648,150 @@ def test_new_thread_exit(vm, args):
     return False, f"exit dyn={d_st} static={s_st}, passed {len(passed)}/{len(expected)}: {detail}; see {vm.out / 'new-thread-exit.txt'}"
 
 
+BOOT_CAPABILITY_PATHS_REFUSED = (
+    "/scheme/proc/proc-creds-capability",
+    "/scheme/proc/init",
+    "/scheme/log/add_sink",
+)
+BOOT_CAPABILITY_DESKTOP_RAMFS = 1
+BOOT_CAPABILITY_TABLE = (
+    ("/scheme/proc/pty-authority", {"ptyd": 1}),
+    ("/scheme/log/log-sink-authority", {}),
+    ("/scheme/proc/init-capability", {}),
+    ("/scheme/proc/init", {}),
+    ("/scheme/proc/init-proc", {"init": 1}),
+)
+
+
+def _boot_cap_holders(procs, cap_path):
+    seen_fds = {}
+    for pname, entries in procs.items():
+        for pid, fds in entries:
+            for fd, _sid, fp in fds:
+                if fp == cap_path:
+                    seen_fds.setdefault(pname, set()).add((pid, fd))
+    return {pname: len(pairs) for pname, pairs in seen_fds.items()}
+
+
+def test_boot_capabilities(vm, args):
+    """Sealed boot capabilities are refused by name and held only by their named services in /scheme/sys/iostat, including during a live linux-run session (use --config desktop)."""
+    if not root_shell(vm, args.timeout):
+        return False, "no root shell after login"
+
+    ctrl_path = "/tmp/boot-cap-ctrl"
+    probe_cmd = (
+        f"rm -f {ctrl_path}; "
+        f"(exec 3>{ctrl_path}; sleep 45) >/dev/null 2>&1 & "
+        "CTRL_PID=$!; sleep 1; echo CTRL_PID=$CTRL_PID; "
+        "for p in /scheme/proc/proc-creds-capability /scheme/proc/init /scheme/log/add_sink; do "
+        "  err=$( (exec 4<\"$p\") 2>&1 ); rc=$?; "
+        "  echo \"OPEN $p rc=$rc err=$err\"; "
+        "done"
+    )
+    st, probe_out = fenced_run(vm, probe_cmd, 45, tag="boot-cap-open", shell="bash_shlex")
+    iostat = read_iostat(vm, tag="boot-cap-iostat")
+    m_ctrl = re.search(r"CTRL_PID=(\d+)", probe_out)
+    ctrl_pid = m_ctrl.group(1) if m_ctrl else None
+    if ctrl_pid:
+        fenced_run(vm, f"kill {ctrl_pid} 2>/dev/null || true; rm -f {ctrl_path}", 20, tag="boot-cap-clean", shell="bash")
+
+    problems = []
+    sess_iostat = None
+    sess_out = ""
+    if st != 0 or not iostat or not ctrl_pid:
+        (vm.out / "boot-capabilities.txt").write_text(
+            f"=== PROBE (st={st}) ===\n{probe_out}\n=== IOSTAT ===\n{iostat or '<none>'}\n"
+        )
+        return False, f"boot-capabilities probe failed (st={st}, ctrl_pid={ctrl_pid}, iostat={bool(iostat)}); see {vm.out / 'boot-capabilities.txt'}"
+
+    procs = iostat_processes(iostat)
+
+    ctrl_seen = False
+    for entries in procs.values():
+        for pid, fds in entries:
+            if pid == ctrl_pid and any(ctrl_path in fp or "boot-cap-ctrl" in fp for _, _, fp in fds):
+                ctrl_seen = True
+                break
+    if not ctrl_seen:
+        problems.append(f"positive control pid={ctrl_pid} ({ctrl_path}) not seen in iostat")
+
+    if "pcid-spawner" in procs:
+        problems.append(f"pcid-spawner still running ({len(procs['pcid-spawner'])})")
+
+    for path in BOOT_CAPABILITY_PATHS_REFUSED:
+        m = re.search(rf"^OPEN {re.escape(path)} rc=(\d+) err=(.*)$", probe_out, re.M)
+        if not m:
+            problems.append(f"missing open result for {path}")
+            continue
+        rc = int(m.group(1))
+        err = m.group(2).strip()
+        if rc == 0:
+            problems.append(f"{path} opened (expected ENOENT)")
+        elif "No such file or directory" not in err:
+            problems.append(f"{path} rc={rc} err={err!r} (expected ENOENT)")
+
+    has_linux_sessiond = "linux-sessiond" in procs
+    creds_expected = {
+        "logd": 1,
+        "udsd": 1,
+        "ramfs": BOOT_CAPABILITY_DESKTOP_RAMFS,
+        "redoxfs": 2 if has_linux_sessiond else 1,
+    }
+    if has_linux_sessiond:
+        creds_expected["linux-sessiond"] = 1
+    if "virtio-fsd" in procs:
+        creds_expected["virtio-fsd"] = 1
+
+    full_table = list(BOOT_CAPABILITY_TABLE) + [("/scheme/proc/proc-creds-capability", creds_expected)]
+    summary = []
+    for cap_path, expected in full_table:
+        actual = _boot_cap_holders(procs, cap_path)
+        summary.append(f"{cap_path.rsplit('/', 1)[-1]}={actual}")
+        if actual != expected:
+            problems.append(f"{cap_path} holders={actual} expected={expected}")
+
+    sess_summary = "skipped"
+    if has_linux_sessiond:
+        sess_st, sess_out = fenced_run(
+            vm,
+            "linux-run /bin/dash -c 'sleep 45' >/dev/null 2>&1 & SESS_PID=$!; sleep 3; echo SESS_PID=$SESS_PID",
+            30,
+            tag="boot-cap-sess",
+            shell="bash_shlex",
+        )
+        m_sess = re.search(r"SESS_PID=(\d+)", sess_out)
+        sess_pid = m_sess.group(1) if m_sess else None
+        sess_iostat = read_iostat(vm, tag="boot-cap-sess-iostat")
+        if sess_pid:
+            fenced_run(vm, f"kill -9 {sess_pid} 2>/dev/null || true; sleep 1", 20, tag="boot-cap-sess-kill", shell="bash")
+        if sess_st != 0 or not sess_iostat or not sess_pid:
+            problems.append(f"linux-run session scan failed (st={sess_st}, pid={sess_pid}, iostat={bool(sess_iostat)})")
+        else:
+            sess_procs = iostat_processes(sess_iostat)
+            if "linux-run" not in sess_procs:
+                problems.append("linux-run not observed in session iostat")
+            sess_expected = dict(creds_expected)
+            sess_expected["redoxfs"] = creds_expected["redoxfs"] + 1
+            sess_actual = _boot_cap_holders(sess_procs, "/scheme/proc/proc-creds-capability")
+            sess_summary = f"session_creds={sess_actual}"
+            if sess_actual != sess_expected:
+                problems.append(f"linux-run session proc-creds-capability holders={sess_actual} expected={sess_expected}")
+
+    (vm.out / "boot-capabilities.txt").write_text(
+        f"=== PROBE (st={st}) ===\n{probe_out}\n=== IOSTAT ===\n{iostat}\n"
+        f"=== SESSION ({sess_summary}) ===\n{sess_out}\n=== SESSION IOSTAT ===\n{sess_iostat or '<none>'}\n"
+    )
+    if problems:
+        return False, f"{'; '.join(problems)}; see {vm.out / 'boot-capabilities.txt'}"
+    return True, f"PASS (ctrl=ok, pcid-spawner=0, {', '.join(summary)}, {sess_summary}); see {vm.out / 'boot-capabilities.txt'}"
+
+
 TESTS = {"boot": test_boot, "shells": test_shells, "logout": test_logout, "ls-loop": test_ls_loop,
          "signal-handle": test_signal_handle, "tiocsctty": test_tiocsctty, "sigwinch": test_sigwinch,
          "exec-sig": test_exec_sig, "exec-pending-sig": test_exec_pending_sig, "pthread-sigmask": test_pthread_sigmask,
          "pthread-create-fail": test_pthread_create_fail, "rlimit-nofile": test_rlimit_nofile,
          "new-thread-exit": test_new_thread_exit, "log-sink": test_log_sink,
+         "boot-capabilities": test_boot_capabilities,
          "login-file-scope": test_login_file_scope, "screenshots": test_screenshots,
          "tpm": test_tpm, "lockdown": test_lockdown, "login-namespace": test_login_namespace,
          "dev-parity": test_dev_parity, "firefox-headless": test_firefox_headless, "rand-seed": test_rand_seed,
