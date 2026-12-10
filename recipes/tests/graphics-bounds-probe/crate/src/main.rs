@@ -1,6 +1,6 @@
 //! Asks the display driver, through a display handle, for dumb buffers and mappings outside a
 //! buffer or outside the driver's limits, then checks that the driver still answers. Run it as
-//! `user` in a login shell.
+//! root in a login shell.
 //!
 //! Each line reads `graphics-bounds-probe: pass <check>: ...` or `graphics-bounds-probe: FAIL
 //! <check>: ...`. A refused request must fail with the error named in its check, and a fresh

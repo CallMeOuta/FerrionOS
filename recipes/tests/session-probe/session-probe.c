@@ -65,6 +65,22 @@ int main(void) {
         close(input_fd);
     }
 
+    const char *display_status = "denied";
+    static const char *const display_paths[] = {
+        "/scheme/display.vesa/1",
+        "/scheme/display.virtio-gpu/1",
+        "/scheme/display.vesa/4",
+        "/scheme/display.virtio-gpu/4",
+    };
+    for (size_t i = 0; i < sizeof(display_paths) / sizeof(display_paths[0]); i++) {
+        int dfd = open(display_paths[i], O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (dfd >= 0) {
+            display_status = "open";
+            close(dfd);
+            break;
+        }
+    }
+
     const char *runtime_dir = getenv("XDG_RUNTIME_DIR");
     if (runtime_dir == NULL || runtime_dir[0] == '\0') {
         return 2;
@@ -99,6 +115,7 @@ int main(void) {
     fprintf(fp, "xdg_runtime_dir=%s\n", env_or_unset("XDG_RUNTIME_DIR"));
     fprintf(fp, "wayland_display=%s\n", env_or_unset("WAYLAND_DISPLAY"));
     fprintf(fp, "input_scheme=%s\n", input_status);
+    fprintf(fp, "display_scheme=%s\n", display_status);
     fprintf(fp, "open_fds=%s\n", leak_len == 0 ? "none" : leaked);
 
     if (fclose(fp) != 0) {

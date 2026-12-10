@@ -140,7 +140,7 @@ def run_session_login(vm, args, helpers):
         )
         record["pointer_motion_diff_pixels"] = diff_pixels
         record["pointer_motion_steps_ms"] = motion_times_ms
-        if diff_pixels == 0:
+        if not has_virtio and diff_pixels == 0:
             problems.append("QMP pointer motion changed zero pixels on screen (software cursor not drawn or did not move)")
 
     _, rt_stat = run_status(vm, f"ls -ld {runtime_dir}")
@@ -168,6 +168,17 @@ def run_session_login(vm, args, helpers):
             problems.append(f"session log {session_log} retained canary content instead of a fresh file")
         if "ferrion_wm" not in log_head:
             problems.append(f"session log {session_log} has no ferrion_wm output")
+        if has_virtio and qmp is not None and session_frame is not None:
+            _, cursor_out = run_status(vm, f"grep 'FERRION_CURSOR ' {session_log} || true")
+            cursor_positions = {
+                (int(m.group(1)), int(m.group(2)))
+                for m in re.finditer(r"FERRION_CURSOR [^\r\n]*\bx=(\d+)\s+y=(\d+)", cursor_out)
+            }
+            record["hardware_cursor_positions"] = len(cursor_positions)
+            if len(cursor_positions) < 5:
+                problems.append(
+                    f"QMP pointer motion logged only {len(cursor_positions)} distinct hardware cursor positions"
+                )
 
     probe_file = f"{runtime_dir}/spawn-probe.txt"
     run_status(vm, f"rm -f {probe_file}")
@@ -203,6 +214,7 @@ def run_session_login(vm, args, helpers):
             f"home={user_home}",
             "home_writable=yes",
             "input_scheme=denied",
+            "display_scheme=denied",
             "open_fds=none",
             f"xdg_runtime_dir={runtime_dir}",
             "wayland_display=wayland-",

@@ -17,7 +17,6 @@ schemes = [
   "ip", "icmp", "tcp", "udp", "netstatus",
   "shm", "chan", "uds_stream", "uds_dgram",
   "file",
-  "display*",
   "gpu*",
   "proc", "pty", "sudo", "audio", "orbital",
 ]
@@ -27,7 +26,6 @@ schemes = [
   "rand", "null", "zero", "log",
   "shm", "chan", "uds_stream", "uds_dgram",
   "file",
-  "display*",
   "gpu*",
   "proc", "pty", "sudo", "audio", "orbital",
 ]

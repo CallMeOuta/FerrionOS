@@ -2482,6 +2482,17 @@ static int case_same_batch_duplicate_id(void) {
     return failed;
 }
 
+static int run_display_vblank_mode(void) {
+    int c9 = case_display_vblank_poll_guard();
+    int c10 = case_display_subscribe_steals_post();
+    if (c9 == 0 && c10 == 0) {
+        printf("event-readiness-probe: PASS display-vblank c9=0 c10=0\n");
+        return 0;
+    }
+    printf("event-readiness-probe: FAIL display-vblank c9=%d c10=%d\n", c9, c10);
+    return 1;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     signal(SIGPIPE, SIG_IGN);
@@ -2495,6 +2506,9 @@ int main(int argc, char **argv) {
         printf("event-readiness-probe: PASS display-flip skipped (host)\n");
         return 0;
 #endif
+    }
+    if (argc == 2 && strcmp(argv[1], "--display-vblank") == 0) {
+        return run_display_vblank_mode();
     }
     if (argc == 2 && strcmp(argv[1], "--trigger-churn") == 0) {
         return run_trigger_churn_mode();
@@ -2513,8 +2527,8 @@ int main(int argc, char **argv) {
     int c6 = case_epoll_arm_only_still_reported();
     int c7 = case_poll_error_leaks_subscription();
     int c8 = case_pty_subscribe_steals_post();
-    int c9 = case_display_vblank_poll_guard();
-    int c10 = case_display_subscribe_steals_post();
+    int c9 = 0;
+    int c10 = 0;
     int c11 = case_tcp_subscribe_steals_post();
     int c12_hung = 0;
     int c12_missed = case_fork_shared_poll_queue(&c12_hung);

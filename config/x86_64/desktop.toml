@@ -42,7 +42,7 @@ signal-handle-probe = {}
 # Run as `user`, it checks that the namespace manager refuses fork requests whose lengths run
 # past their end and keeps working; scripts/vm-test.py nsmgr-bounds runs it.
 nsmgr-bounds-probe = {}
-# Run as `user`, it checks that the display driver refuses dumb-buffer mappings and sizes outside
+# Run as root, it checks that the display driver refuses dumb-buffer mappings and sizes outside
 # a buffer or the driver's limits and keeps working; scripts/vm-test.py graphics-bounds runs it.
 graphics-bounds-probe = {}
 gpu-probe-context = {}

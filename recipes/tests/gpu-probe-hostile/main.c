@@ -266,6 +266,35 @@ struct sync_set_deadline {
     uint64_t pad;
 };
 
+struct drm_mode_crtc_page_flip {
+    uint32_t crtc_id;
+    uint32_t fb_id;
+    uint32_t flags;
+    uint32_t reserved;
+    uint64_t user_data;
+};
+
+struct drm_mode_map_dumb {
+    uint32_t handle;
+    uint32_t pad;
+    uint64_t offset;
+};
+
+struct drm_mode_set_plane {
+    uint32_t plane_id;
+    uint32_t crtc_id;
+    uint32_t fb_id;
+    uint32_t flags;
+    int32_t crtc_x;
+    int32_t crtc_y;
+    uint32_t crtc_w;
+    uint32_t crtc_h;
+    uint32_t src_x;
+    uint32_t src_y;
+    uint32_t src_h;
+    uint32_t src_w;
+};
+
 #define DRM_IOCTL_GET_CAP DRM_IOWR(0x0c, struct drm_get_cap)
 #define DRM_IOCTL_GEM_CLOSE DRM_IOW(0x09, struct drm_gem_close)
 #define DRM_IOCTL_PRIME_HANDLE_TO_FD DRM_IOWR(0x2d, struct drm_prime_handle)
@@ -273,7 +302,10 @@ struct sync_set_deadline {
 #define DRM_IOCTL_MODE_GETRESOURCES DRM_IOWR(0xa0, struct drm_mode_card_res)
 #define DRM_IOCTL_MODE_SETCRTC DRM_IOWR(0xa2, struct drm_mode_crtc)
 #define DRM_IOCTL_MODE_CURSOR DRM_IOWR(0xa3, struct drm_mode_cursor)
+#define DRM_IOCTL_MODE_PAGE_FLIP DRM_IOWR(0xb0, struct drm_mode_crtc_page_flip)
 #define DRM_IOCTL_MODE_CREATE_DUMB DRM_IOWR(0xb2, struct drm_mode_create_dumb)
+#define DRM_IOCTL_MODE_MAP_DUMB DRM_IOWR(0xb3, struct drm_mode_map_dumb)
+#define DRM_IOCTL_MODE_SETPLANE DRM_IOWR(0xb7, struct drm_mode_set_plane)
 #define DRM_IOCTL_MODE_ADDFB2 DRM_IOWR(0xb8, struct drm_mode_fb_cmd2)
 #define DRM_IOCTL_SYNCOBJ_CREATE DRM_IOWR(0xbf, struct drm_syncobj_create)
 #define DRM_IOCTL_SYNCOBJ_DESTROY DRM_IOWR(0xc0, struct drm_syncobj_destroy)
@@ -493,6 +525,18 @@ int main(void)
         struct drm_mode_crtc crtc;
         memset(&crtc, 0, sizeof(crtc));
         expect_err("kms-setcrtc-eacces", ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &crtc), EACCES, 0);
+
+        struct drm_mode_set_plane plane;
+        memset(&plane, 0, sizeof(plane));
+        expect_err("kms-setplane-eacces", ioctl(fd, DRM_IOCTL_MODE_SETPLANE, &plane), EACCES, 0);
+
+        struct drm_mode_crtc_page_flip flip;
+        memset(&flip, 0, sizeof(flip));
+        expect_err("kms-page-flip-eacces", ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip), EACCES, 0);
+
+        struct drm_mode_map_dumb md;
+        memset(&md, 0, sizeof(md));
+        expect_err("kms-map-dumb-eacces", ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &md), EACCES, 0);
 
         struct drm_mode_cursor cur;
         memset(&cur, 0, sizeof(cur));

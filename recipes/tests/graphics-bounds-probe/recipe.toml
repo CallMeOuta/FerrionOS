@@ -1,4 +1,4 @@
-# Run as `user`, graphics-bounds-probe asks the display driver for mappings past the end of a dumb
+# Run as root, graphics-bounds-probe asks the display driver for mappings past the end of a dumb
 # buffer, for buffers beyond the driver's limits and for a buffer number no handle created, and
 # passes when each is refused while the driver keeps answering (base
 # ferrion-graphics-bounds.patch). The crate lives in crate/ beside this file.

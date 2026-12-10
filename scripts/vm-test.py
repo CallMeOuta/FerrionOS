@@ -3726,16 +3726,13 @@ def test_nsmgr_bounds(vm, args):
 
 
 def test_graphics_bounds(vm, args):
-    """Logs in as `user` on the serial console and runs graphics-bounds-probe: mappings past the end of a dumb buffer, buffers beyond the display driver's limits and an unknown buffer number are refused, a fresh display handle still creates and maps a buffer, and the display scheme is still listed afterwards."""
-    if not vm.wait_serial(r"login: ", args.timeout):
-        return False, f"no serial login prompt within {args.timeout}s"
-    vm.type("user\n")
-    time.sleep(3)
+    """Logs in as root on the serial console (unprivileged logins cannot open display schemes by name) and runs graphics-bounds-probe: mappings past the end of a dumb buffer, buffers beyond the display driver's limits and an unknown buffer number are refused, a fresh display handle still creates and maps a buffer, and the display scheme is still listed afterwards."""
+    if not root_shell(vm, args.timeout):
+        return False, "no root serial login"
     results = {}
     probe = " ".join(["graphics-bounds-probe", *args.display])
     for tag, line in (("probe", probe), ("after", 'ls /scheme | grep -q "^display[.]"')):
         since = vm.mark()
-        # The status is echoed inside bash: `user`'s login shell is not POSIX.
         vm.type(f"bash -c '{line}; echo gb-end-{tag}-$?'\n")
         found = vm.wait_serial(rf"(?s)\n(.*)gb-end-{tag}-(\d+)", 120, since)
         results[tag] = (int(found.group(2)) if found else None, found.group(1) if found else vm.text(since))
@@ -3861,17 +3858,17 @@ def test_event_readiness(vm, args):
 
 
 def test_event_readiness_flip(vm, args):
-    """Logs in as root on the serial console and runs event-readiness-probe --display-flip on virtio-gpud (gpu=venus unless --make names another): checks sequential page-flip poll readiness and two-queue epoll/poll flip completion delivery."""
+    """Logs in as root on the serial console and runs event-readiness-probe --display-flip and --display-vblank on virtio-gpud (gpu=venus unless --make names another): checks sequential page-flip poll readiness, two-queue epoll/poll flip completion delivery, and display vblank readiness."""
     if not root_shell(vm, args.timeout):
         return False, "no root serial login"
     since = vm.mark()
-    vm.type("bash -c 'event-readiness-probe --display-flip; echo erf-end-$?'\n")
+    vm.type("bash -c 'event-readiness-probe --display-flip && event-readiness-probe --display-vblank; echo erf-end-$?'\n")
     found = vm.wait_serial(r"(?s)\n(.*)erf-end-(\d+)", 240, since)
     status, output = (int(found.group(2)), found.group(1)) if found else (None, vm.text(since))
     log = vm.out / "event-readiness-flip.txt"
     log.write_text(f"exit {status}\n{output}\n")
-    line = re.search(r"event-readiness-probe: (?:PASS|FAIL).*", output)
-    detail = line.group(0).strip() if line else "no result line"
+    lines = re.findall(r"event-readiness-probe: (?:PASS|FAIL).*", output)
+    detail = "; ".join(line.strip() for line in lines) or "no result line"
     if status != 0:
         return False, f"probe exit {status}: {detail}; see {log}"
     return True, detail
@@ -5573,6 +5570,7 @@ def test_login_namespace(vm, args):
         (vm.out / f"schemes-{account}.txt").write_text(listing.group(1))
         names = set(re.findall(r"[\w.-]+", listing.group(1)))
         seen[account] = [name for name in NETWORK_SCHEMES if name in names]
+        seen[f"{account}_display"] = sorted(name for name in names if name.startswith("display"))
         since = vm.mark()
         vm.type("exit\n")
     problems = []
@@ -5580,9 +5578,12 @@ def test_login_namespace(vm, args):
         problems.append(f"netless, logged in with its password, sees {seen['netless']}")
     if seen["user"] != NETWORK_SCHEMES:
         problems.append(f"user sees only {seen['user']} of {NETWORK_SCHEMES}")
+    for account in ("netless", "user"):
+        if seen[f"{account}_display"]:
+            problems.append(f"{account} sees display schemes {seen[f'{account}_display']}")
     if problems:
         return False, "; ".join(problems) + f"; see {vm.out}"
-    return True, f"netless sees no network scheme and user sees {NETWORK_SCHEMES}; see {vm.out}"
+    return True, f"netless sees no network or display scheme and user sees {NETWORK_SCHEMES} with no display scheme; see {vm.out}"
 
 
 # The developer tasks the dev-parity test tries, in order. Each task is a list of
