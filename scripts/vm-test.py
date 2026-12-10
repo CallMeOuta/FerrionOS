@@ -5204,6 +5204,13 @@ def run_display_dumb_lifetime(args, out):
     return check(args, out, VM, root_shell, run_status)
 
 
+def run_display_fb_access(args, out):
+    """Checks that GETFB and GETFB2 return handles only to the owning DrmHandle and preserve read-only buffer access."""
+    from display_fb_access import run_display_fb_access as check
+
+    return check(args, out, VM, root_shell, run_status)
+
+
 def run_wm_input_flood(args, out):
     """Tests Issue 08 input queue overflow resilience under 4K pointer flood and high-water key burst."""
     from wm_input_flood import run_wm_input_flood as check
@@ -17484,6 +17491,7 @@ OWN_IMAGE["wm-display-revert"] = run_wm_display_revert
 OWN_IMAGE["display-plane-release"] = run_display_plane_release
 OWN_IMAGE["display-new-vt-planes"] = run_display_new_vt_planes
 OWN_IMAGE["display-dumb-lifetime"] = run_display_dumb_lifetime
+OWN_IMAGE["display-fb-access"] = run_display_fb_access
 OWN_IMAGE["wm-input-flood"] = run_wm_input_flood
 OWN_IMAGE["wm-ipc-accept-err"] = run_wm_ipc_accept_err
 OWN_IMAGE["gpu-heads"] = run_gpu_heads

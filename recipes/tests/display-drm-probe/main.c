@@ -209,6 +209,28 @@ struct drm_mode_closefb {
     uint32_t pad;
 };
 
+#define DRM_CLOEXEC O_CLOEXEC
+#define DRM_RDWR O_RDWR
+#define DRM_FORMAT_XRGB8888 0x34325258U
+
+struct drm_prime_handle {
+    uint32_t handle;
+    uint32_t flags;
+    int32_t fd;
+};
+
+struct drm_mode_fb_cmd2 {
+    uint32_t fb_id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pixel_format;
+    uint32_t flags;
+    uint32_t handles[4];
+    uint32_t pitches[4];
+    uint32_t offsets[4];
+    uint64_t modifier[4];
+};
+
 struct drm_gem_close {
     uint32_t handle;
     uint32_t pad;
@@ -221,12 +243,15 @@ struct inputd_control_event {
 
 #define DRM_IOCTL_GEM_CLOSE DRM_IOW(0x09, struct drm_gem_close)
 #define DRM_IOCTL_SET_CLIENT_CAP DRM_IOW(0x0d, struct drm_set_client_cap)
+#define DRM_IOCTL_PRIME_HANDLE_TO_FD DRM_IOWR(0x2d, struct drm_prime_handle)
+#define DRM_IOCTL_PRIME_FD_TO_HANDLE DRM_IOWR(0x2e, struct drm_prime_handle)
 #define DRM_IOCTL_MODE_GETRESOURCES DRM_IOWR(0xa0, struct drm_mode_card_res)
 #define DRM_IOCTL_MODE_GETCRTC DRM_IOWR(0xa1, struct drm_mode_crtc)
 #define DRM_IOCTL_MODE_SETCRTC DRM_IOWR(0xa2, struct drm_mode_crtc)
 #define DRM_IOCTL_MODE_CURSOR DRM_IOW(0xa3, struct drm_mode_cursor)
 #define DRM_IOCTL_MODE_GETENCODER DRM_IOWR(0xa6, struct drm_mode_get_encoder)
 #define DRM_IOCTL_MODE_GETCONNECTOR DRM_IOWR(0xa7, struct drm_mode_get_connector)
+#define DRM_IOCTL_MODE_GETFB DRM_IOWR(0xad, struct drm_mode_fb_cmd)
 #define DRM_IOCTL_MODE_ADDFB DRM_IOWR(0xae, struct drm_mode_fb_cmd)
 #define DRM_IOCTL_MODE_RMFB DRM_IOWR(0xaf, unsigned int)
 #define DRM_IOCTL_MODE_PAGE_FLIP DRM_IOWR(0xb0, struct drm_mode_crtc_page_flip)
@@ -236,6 +261,8 @@ struct inputd_control_event {
 #define DRM_IOCTL_MODE_GETPLANERESOURCES DRM_IOWR(0xb5, struct drm_mode_get_plane_res)
 #define DRM_IOCTL_MODE_GETPLANE DRM_IOWR(0xb6, struct drm_mode_get_plane)
 #define DRM_IOCTL_MODE_SETPLANE DRM_IOWR(0xb7, struct drm_mode_set_plane)
+#define DRM_IOCTL_MODE_ADDFB2 DRM_IOWR(0xb8, struct drm_mode_fb_cmd2)
+#define DRM_IOCTL_MODE_GETFB2 DRM_IOWR(0xce, struct drm_mode_fb_cmd2)
 #define DRM_IOCTL_MODE_CLOSEFB DRM_IOWR(0xd0, struct drm_mode_closefb)
 
 extern ssize_t redox_fpath(int fd, void *buf, size_t count);
@@ -1473,6 +1500,272 @@ static int run_dumb_map_lifetime(int drm_fd, uint32_t req_w, uint32_t req_h)
     return (drc == 0 && b_ok && preserved == words && split_destroy_ok && split_gem_ok) ? 0 : 1;
 }
 
+static int check_ro_dumb_access(
+    int fd,
+    uint32_t handle,
+    uint64_t size,
+    volatile uint32_t *owner_ptr,
+    uint32_t marker
+)
+{
+    struct drm_mode_map_dumb map;
+    memset(&map, 0, sizeof map);
+    map.handle = handle;
+    if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &map) < 0)
+        return 0;
+
+    void *ro = mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, fd, (off_t)map.offset);
+    if (ro == MAP_FAILED)
+        return 0;
+    uint32_t ro_px = *(volatile uint32_t *)ro;
+    munmap(ro, (size_t)size);
+    if (ro_px != marker)
+        return 0;
+
+    errno = 0;
+    void *rw = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)map.offset);
+    int rw_denied = (rw == MAP_FAILED && errno == EACCES);
+    if (rw != MAP_FAILED)
+        munmap(rw, (size_t)size);
+
+    struct drm_prime_handle reexp;
+    memset(&reexp, 0, sizeof reexp);
+    reexp.handle = handle;
+    reexp.flags = DRM_CLOEXEC | DRM_RDWR;
+    reexp.fd = -1;
+    errno = 0;
+    int reexp_denied = (ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &reexp) < 0 && errno == EACCES);
+    if (reexp.fd >= 0)
+        close(reexp.fd);
+
+    return (rw_denied && reexp_denied && owner_ptr[0] == marker) ? 1 : 0;
+}
+
+static int check_rw_dumb_access(
+    int fd,
+    uint32_t handle,
+    uint64_t size,
+    volatile uint32_t *owner_ptr,
+    uint32_t initial,
+    uint32_t updated
+)
+{
+    struct drm_mode_map_dumb map;
+    memset(&map, 0, sizeof map);
+    map.handle = handle;
+    if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &map) < 0)
+        return 0;
+
+    void *rw = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)map.offset);
+    if (rw == MAP_FAILED)
+        return 0;
+    volatile uint32_t *p = (volatile uint32_t *)rw;
+    int read_ok = (p[0] == initial);
+    p[0] = updated;
+    int write_ok = (owner_ptr[0] == updated);
+    munmap(rw, (size_t)size);
+    return (read_ok && write_ok) ? 1 : 0;
+}
+
+static int run_fb_handle_access(int drm_fd)
+{
+    char fpath_buf[256];
+    ssize_t plen = redox_fpath(drm_fd, fpath_buf, sizeof fpath_buf - 1U);
+    if (plen <= 0 || (size_t)plen >= sizeof fpath_buf)
+        return 1;
+    fpath_buf[plen] = '\0';
+
+    int input_other = open("/scheme/input/consumer", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (input_other < 0)
+        return 1;
+    int drm_other = openat(input_other, "display", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (drm_other < 0) {
+        close(input_other);
+        return 1;
+    }
+    int drm_same = open(fpath_buf, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (drm_same < 0) {
+        close(drm_other);
+        close(input_other);
+        return 1;
+    }
+
+    uint32_t h_owner = 0, pitch = 0;
+    uint64_t size = 0;
+    uint32_t *owner_ptr = NULL;
+    if (create_dumb_only(drm_fd, 64U, 64U, &h_owner, &pitch, &size) < 0 ||
+        map_dumb_buffer(drm_fd, h_owner, size, NULL, &owner_ptr) < 0) {
+        close(drm_same);
+        close(drm_other);
+        close(input_other);
+        return 1;
+    }
+
+    const uint32_t marker = 0x11223344U;
+    size_t words = (size_t)(size / 4U);
+    for (size_t i = 0; i < words; i++)
+        owner_ptr[i] = marker;
+
+    struct drm_mode_fb_cmd fb1;
+    memset(&fb1, 0, sizeof fb1);
+    fb1.width = 64U;
+    fb1.height = 64U;
+    fb1.pitch = pitch;
+    fb1.bpp = 32U;
+    fb1.depth = 24U;
+    fb1.handle = h_owner;
+    if (ioctl(drm_fd, DRM_IOCTL_MODE_ADDFB, &fb1) < 0) {
+        munmap(owner_ptr, (size_t)size);
+        destroy_dumb_fb(drm_fd, h_owner, 0);
+        close(drm_same);
+        close(drm_other);
+        close(input_other);
+        return 1;
+    }
+
+    struct drm_mode_fb_cmd2 fb2;
+    memset(&fb2, 0, sizeof fb2);
+    fb2.width = 64U;
+    fb2.height = 64U;
+    fb2.pixel_format = DRM_FORMAT_XRGB8888;
+    fb2.handles[0] = h_owner;
+    fb2.pitches[0] = pitch;
+    if (ioctl(drm_fd, DRM_IOCTL_MODE_ADDFB2, &fb2) < 0) {
+        munmap(owner_ptr, (size_t)size);
+        destroy_dumb_fb(drm_fd, h_owner, fb1.fb_id);
+        close(drm_same);
+        close(drm_other);
+        close(input_other);
+        return 1;
+    }
+
+    int owner_getfb_ok = 0;
+    struct drm_mode_fb_cmd g1;
+    memset(&g1, 0, sizeof g1);
+    g1.fb_id = fb1.fb_id;
+    if (ioctl(drm_fd, DRM_IOCTL_MODE_GETFB, &g1) == 0 && g1.handle != 0U) {
+        owner_getfb_ok = check_rw_dumb_access(drm_fd, g1.handle, size, owner_ptr, marker, 0x55667788U);
+        close_dumb_handle(drm_fd, g1.handle, 0);
+    }
+
+    owner_ptr[0] = marker;
+    int owner_getfb2_ok = 0;
+    struct drm_mode_fb_cmd2 g2;
+    memset(&g2, 0, sizeof g2);
+    g2.fb_id = fb2.fb_id;
+    if (ioctl(drm_fd, DRM_IOCTL_MODE_GETFB2, &g2) == 0 && g2.handles[0] != 0U) {
+        owner_getfb2_ok = check_rw_dumb_access(drm_fd, g2.handles[0], size, owner_ptr, marker, 0x99aabbccU);
+        close_dumb_handle(drm_fd, g2.handles[0], 0);
+    }
+
+    struct drm_mode_fb_cmd o1;
+    memset(&o1, 0, sizeof o1);
+    o1.fb_id = fb1.fb_id;
+    errno = 0;
+    int other_vt_getfb_enoent = (ioctl(drm_other, DRM_IOCTL_MODE_GETFB, &o1) < 0 && errno == ENOENT);
+
+    struct drm_mode_fb_cmd2 o2;
+    memset(&o2, 0, sizeof o2);
+    o2.fb_id = fb2.fb_id;
+    errno = 0;
+    int other_vt_getfb2_enoent = (ioctl(drm_other, DRM_IOCTL_MODE_GETFB2, &o2) < 0 && errno == ENOENT);
+
+    struct drm_mode_fb_cmd s1;
+    memset(&s1, 0, sizeof s1);
+    s1.fb_id = fb1.fb_id;
+    errno = 0;
+    int same_vt_getfb_enoent = (ioctl(drm_same, DRM_IOCTL_MODE_GETFB, &s1) < 0 && errno == ENOENT);
+
+    struct drm_mode_fb_cmd2 s2;
+    memset(&s2, 0, sizeof s2);
+    s2.fb_id = fb2.fb_id;
+    errno = 0;
+    int same_vt_getfb2_enoent = (ioctl(drm_same, DRM_IOCTL_MODE_GETFB2, &s2) < 0 && errno == ENOENT);
+
+    owner_ptr[0] = marker;
+    int ro_direct_ok = 0;
+    int ro_getfb_ok = 0;
+    int ro_getfb2_ok = 0;
+
+    struct drm_prime_handle exp;
+    memset(&exp, 0, sizeof exp);
+    exp.handle = h_owner;
+    exp.flags = DRM_CLOEXEC;
+    exp.fd = -1;
+    if (ioctl(drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &exp) == 0 && exp.fd >= 0) {
+        struct drm_prime_handle imp;
+        memset(&imp, 0, sizeof imp);
+        imp.fd = exp.fd;
+        imp.flags = 0;
+        if (ioctl(drm_other, DRM_IOCTL_PRIME_FD_TO_HANDLE, &imp) == 0 && imp.handle != 0U) {
+            ro_direct_ok = check_ro_dumb_access(drm_other, imp.handle, size, owner_ptr, marker);
+
+            struct drm_mode_fb_cmd ifb1;
+            memset(&ifb1, 0, sizeof ifb1);
+            ifb1.width = 64U;
+            ifb1.height = 64U;
+            ifb1.pitch = pitch;
+            ifb1.bpp = 32U;
+            ifb1.depth = 24U;
+            ifb1.handle = imp.handle;
+            if (ioctl(drm_other, DRM_IOCTL_MODE_ADDFB, &ifb1) == 0) {
+                struct drm_mode_fb_cmd ig1;
+                memset(&ig1, 0, sizeof ig1);
+                ig1.fb_id = ifb1.fb_id;
+                if (ioctl(drm_other, DRM_IOCTL_MODE_GETFB, &ig1) == 0 && ig1.handle != 0U) {
+                    ro_getfb_ok = check_ro_dumb_access(drm_other, ig1.handle, size, owner_ptr, marker);
+                    close_dumb_handle(drm_other, ig1.handle, 0);
+                }
+                unsigned int rmid = ifb1.fb_id;
+                ioctl(drm_other, DRM_IOCTL_MODE_RMFB, &rmid);
+            }
+
+            struct drm_mode_fb_cmd2 ifb2;
+            memset(&ifb2, 0, sizeof ifb2);
+            ifb2.width = 64U;
+            ifb2.height = 64U;
+            ifb2.pixel_format = DRM_FORMAT_XRGB8888;
+            ifb2.handles[0] = imp.handle;
+            ifb2.pitches[0] = pitch;
+            if (ioctl(drm_other, DRM_IOCTL_MODE_ADDFB2, &ifb2) == 0) {
+                struct drm_mode_fb_cmd2 ig2;
+                memset(&ig2, 0, sizeof ig2);
+                ig2.fb_id = ifb2.fb_id;
+                if (ioctl(drm_other, DRM_IOCTL_MODE_GETFB2, &ig2) == 0 && ig2.handles[0] != 0U) {
+                    ro_getfb2_ok = check_ro_dumb_access(drm_other, ig2.handles[0], size, owner_ptr, marker);
+                    close_dumb_handle(drm_other, ig2.handles[0], 0);
+                }
+                unsigned int rmid = ifb2.fb_id;
+                ioctl(drm_other, DRM_IOCTL_MODE_RMFB, &rmid);
+            }
+
+            close_dumb_handle(drm_other, imp.handle, 0);
+        }
+        close(exp.fd);
+    }
+
+    unsigned int rm2 = fb2.fb_id;
+    ioctl(drm_fd, DRM_IOCTL_MODE_RMFB, &rm2);
+    munmap(owner_ptr, (size_t)size);
+    destroy_dumb_fb(drm_fd, h_owner, fb1.fb_id);
+    close(drm_same);
+    close(drm_other);
+    close(input_other);
+
+    printf("FB_HANDLE_ACCESS owner_getfb=%d owner_getfb2=%d other_vt_getfb_enoent=%d "
+           "other_vt_getfb2_enoent=%d same_vt_getfb_enoent=%d same_vt_getfb2_enoent=%d "
+           "ro_direct=%d ro_getfb=%d ro_getfb2=%d\n",
+           owner_getfb_ok, owner_getfb2_ok,
+           other_vt_getfb_enoent, other_vt_getfb2_enoent,
+           same_vt_getfb_enoent, same_vt_getfb2_enoent,
+           ro_direct_ok, ro_getfb_ok, ro_getfb2_ok);
+
+    return (owner_getfb_ok && owner_getfb2_ok &&
+            other_vt_getfb_enoent && other_vt_getfb2_enoent &&
+            same_vt_getfb_enoent && same_vt_getfb2_enoent &&
+            ro_direct_ok && ro_getfb_ok && ro_getfb2_ok) ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     int check_virtual = 0;
@@ -1489,6 +1782,7 @@ int main(int argc, char **argv)
     int new_vt_planes = 0;
     int closefb_alloc = 0;
     int dumb_map_lifetime = 0;
+    int fb_handle_access = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--check-virtual") == 0) {
             check_virtual = 1;
@@ -1548,6 +1842,8 @@ int main(int argc, char **argv)
             closefb_alloc = 1;
         } else if (strcmp(argv[i], "--dumb-map-lifetime") == 0) {
             dumb_map_lifetime = 1;
+        } else if (strcmp(argv[i], "--fb-handle-access") == 0) {
+            fb_handle_access = 1;
         }
     }
 
@@ -1621,6 +1917,14 @@ int main(int argc, char **argv)
 
     if (dumb_map_lifetime) {
         int rc = run_dumb_map_lifetime(drm_fd, req_w, req_h);
+        close(drm_fd);
+        close(input_fd);
+        printf(TAG ": %s\n", rc == 0 ? "PASS" : "FAIL");
+        return rc;
+    }
+
+    if (fb_handle_access) {
+        int rc = run_fb_handle_access(drm_fd);
         close(drm_fd);
         close(input_fd);
         printf(TAG ": %s\n", rc == 0 ? "PASS" : "FAIL");
