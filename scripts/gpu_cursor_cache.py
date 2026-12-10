@@ -27,6 +27,7 @@ STATIONARY_FRAMES = 20
 PHASE_FRAMES = 10
 POST_ACTION_FRAMES = 3
 MOTION_STEPS = 12
+MAX_WM_CTX_SUBMITS_PER_FRAME = 6.5
 
 READBACK_RE = re.compile(
     r"FERRION_CURSOR_READBACK\s+output=(\S+)\s+count=(\d+)\s+width=(\d+)\s+height=(\d+)\s+hotspot=(-?\d+),(-?\d+)"
@@ -424,6 +425,11 @@ def run_cursor_cache(args, out, vm_cls, root_shell, run_status):
             problems.append(
                 f"stationary_default: expected 1 GPU context, got {stat_trace['ctx_submits_by_ctx']}"
             )
+        elif stat_trace["wm_ctx_submits_per_frame"] > MAX_WM_CTX_SUBMITS_PER_FRAME:
+            problems.append(
+                f"stationary_default: wm_ctx submits/frame {stat_trace['wm_ctx_submits_per_frame']} "
+                f"> {MAX_WM_CTX_SUBMITS_PER_FRAME} ({stat_trace['wm_ctx']}, {stat_trace['trace_frames']} trace f)"
+            )
 
         trace_before_motion = len(vm.trace())
         l1 = wm_line_count(vm, run_status, args.timeout)
@@ -448,6 +454,11 @@ def run_cursor_cache(args, out, vm_cls, root_shell, run_status):
         elif motion_trace["wm_ctx"] is None:
             problems.append(
                 f"motion_only_default: expected 1 GPU context, got {motion_trace['ctx_submits_by_ctx']}"
+            )
+        elif motion_trace["wm_ctx_submits_per_frame"] > MAX_WM_CTX_SUBMITS_PER_FRAME:
+            problems.append(
+                f"motion_only_default: wm_ctx submits/frame {motion_trace['wm_ctx_submits_per_frame']} "
+                f"> {MAX_WM_CTX_SUBMITS_PER_FRAME} ({motion_trace['wm_ctx']}, {motion_trace['trace_frames']} trace f)"
             )
 
         l2 = wm_line_count(vm, run_status, args.timeout)

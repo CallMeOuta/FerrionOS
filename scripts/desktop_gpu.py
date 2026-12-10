@@ -31,6 +31,60 @@ VENUS_TRACE_EVENTS = (
 )
 EXPECTED_WIDTH = 1280
 EXPECTED_HEIGHT = 800
+MAX_WM_CTX_SUBMITS_PER_FRAME = 6.5
+CTX_SUBMIT_RE = re.compile(r"\bvirtio_gpu_cmd_ctx_submit\b.*\bctx\s+(0x[0-9a-fA-F]+)")
+SCANOUT_BLOB_RE = re.compile(r"\bvirtio_gpu_cmd_set_scanout_blob\b")
+
+
+def summarize_ctx_submits_per_frame(lines, pre_ctx_ids=None):
+    blob_idxs = [i for i, line in enumerate(lines) if SCANOUT_BLOB_RE.search(line)]
+    if len(blob_idxs) < 2:
+        return {
+            "trace_frames": 0,
+            "ctx_submits": 0,
+            "ctx_submits_per_frame": None,
+            "ctx_submits_by_ctx": {},
+            "wm_ctx": None,
+            "wm_ctx_submits": 0,
+            "wm_ctx_submits_per_frame": None,
+            "client_ctx_submits_per_frame": {},
+        }
+    segment = lines[blob_idxs[0] : blob_idxs[-1]]
+    trace_frames = len(blob_idxs) - 1
+    by_ctx = {}
+    total = 0
+    for line in segment:
+        m = CTX_SUBMIT_RE.search(line)
+        if not m:
+            continue
+        ctx_id = m.group(1)
+        by_ctx[ctx_id] = by_ctx.get(ctx_id, 0) + 1
+        total += 1
+    if pre_ctx_ids is not None:
+        active_pre = [c for c in pre_ctx_ids if c in by_ctx]
+        wm_ctx_id = active_pre[0] if len(active_pre) == 1 else None
+    elif len(by_ctx) == 1:
+        wm_ctx_id = next(iter(by_ctx))
+    else:
+        wm_ctx_id = None
+    wm_submits = by_ctx[wm_ctx_id] if wm_ctx_id is not None else None
+    client_per_frame = {
+        ctx_id: round(count / trace_frames, 2)
+        for ctx_id, count in sorted(by_ctx.items())
+        if ctx_id != wm_ctx_id
+    }
+    return {
+        "trace_frames": trace_frames,
+        "ctx_submits": total,
+        "ctx_submits_per_frame": round(total / trace_frames, 2),
+        "ctx_submits_by_ctx": by_ctx,
+        "wm_ctx": wm_ctx_id,
+        "wm_ctx_submits": wm_submits,
+        "wm_ctx_submits_per_frame": round(wm_submits / trace_frames, 2)
+        if wm_submits is not None
+        else None,
+        "client_ctx_submits_per_frame": client_per_frame,
+    }
 
 
 def summary(samples):
@@ -464,6 +518,7 @@ def run_venus_dual_boot(args, out, vm_cls, root_shell, run_status):
     gpu_frames = {}
     default_submits_before_restart = 0
     default_blobs_before_restart = 0
+    default_trace_len_before_restart = 0
     try:
         directory, vm, qmp_sock, qmp_stream, qmp_send = open_vm_and_shell(
             args, out, "venus", VENUS_TRACE_EVENTS, vm_cls, root_shell
@@ -471,6 +526,7 @@ def run_venus_dual_boot(args, out, vm_cls, root_shell, run_status):
         default_rec, default_frames = run_phase(
             vm, qmp_send, run_status, args, out / "venus-default", "venus-default", "venus", True
         )
+        default_trace_len_before_restart = len(vm.trace())
         default_submits_before_restart = len(vm.trace("virtio_gpu_cmd_ctx_submit"))
         default_blobs_before_restart = len(vm.trace("virtio_gpu_cmd_set_scanout_blob"))
         default_rec["trace"] = {
@@ -545,6 +601,7 @@ def run_venus_dual_boot(args, out, vm_cls, root_shell, run_status):
             qmp_sock.close()
         if vm is not None:
             vm.close()
+            all_trace = vm.trace()
             submits = vm.trace("virtio_gpu_cmd_ctx_submit")
             fences = vm.trace("virtio_gpu_fence_resp")
             blobs = vm.trace("virtio_gpu_cmd_set_scanout_blob")
@@ -554,12 +611,16 @@ def run_venus_dual_boot(args, out, vm_cls, root_shell, run_status):
             (out / "qemu-trace-scanout-blobs.txt").write_text(
                 "\n".join(blobs) + ("\n" if blobs else "")
             )
+            submit_stats = summarize_ctx_submits_per_frame(
+                all_trace[default_trace_len_before_restart:]
+            )
             gpu_rec["trace"] = {
                 "ctx_submit_count": len(submits) - default_submits_before_restart,
                 "total_ctx_submit_count": len(submits),
                 "fence_resp_count": len(fences),
                 "set_scanout_blob_count": len(blobs) - default_blobs_before_restart,
                 "total_set_scanout_blob_count": len(blobs),
+                **submit_stats,
             }
         if directory is not None:
             directory.cleanup()
@@ -706,6 +767,17 @@ def run_desktop_gpu(args, out, vm_cls, root_shell, run_status):
             f"venus-gpu-restart: QEMU trace has {blob_count} virtio_gpu_cmd_set_scanout_blob events "
             f"(expected >= {MIN_FLIP_FRAMES})"
         )
+    vgpu_trace = venus_gpu_rec.get("trace") or {}
+    wm_spf = vgpu_trace.get("wm_ctx_submits_per_frame")
+    if wm_spf is None:
+        problems.append(
+            f"venus-gpu-restart: expected single wm_ctx in trace, got {vgpu_trace.get('ctx_submits_by_ctx')}"
+        )
+    elif wm_spf > MAX_WM_CTX_SUBMITS_PER_FRAME:
+        problems.append(
+            f"venus-gpu-restart: wm_ctx submits/frame {wm_spf} > {MAX_WM_CTX_SUBMITS_PER_FRAME} "
+            f"(ctx={vgpu_trace.get('wm_ctx')}, trace_frames={vgpu_trace.get('trace_frames')})"
+        )
     vgpu_copy_summary = vgpu_wm.get("copy_us") or {}
     vgpu_copy_max = vgpu_copy_summary.get("max")
     if vgpu_copy_max is None or vgpu_copy_max != 0:
@@ -773,7 +845,7 @@ def run_desktop_gpu(args, out, vm_cls, root_shell, run_status):
         f"vga=llvmpipe({vga_mode}:{vga_dirty}) "
         f"venus-default=llvmpipe({vdef_mode}:{vdef_flips},vt={vdef_wm.get('ready_vt')}) "
         f"venus-gpu-restart=zink-venus({vgpu_mode}:{flip_count},vt={vgpu_wm.get('ready_vt')},"
-        f"submits={submit_count},blobs={blob_count},copy_max={vgpu_copy_max}) "
+        f"submits={submit_count},blobs={blob_count},wm={wm_spf}/f,copy_max={vgpu_copy_max}) "
         f"max_diff_cpu={max_diff_cpu} max_diff_vdef={max_diff_vdef}; "
         f"see {out / 'desktop-gpu.json'}",
     )

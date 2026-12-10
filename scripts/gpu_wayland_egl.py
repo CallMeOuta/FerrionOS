@@ -8,6 +8,7 @@ from desktop_gpu import (
     open_vm_and_shell,
     parse_wm_log,
     read_wm_pid,
+    summarize_ctx_submits_per_frame,
     wait_for_session,
 )
 from gpu_vkcube import (
@@ -211,6 +212,7 @@ def run_wayland_egl_gpu(args, out, vm_cls, root_shell, run_status):
         if not record["problems"] or (stopped and wait_for_session(vm, run_status, 5, out)):
             _, pre_wm_log = run_status(vm, "cat /tmp/ferrion-wm.log 2>/dev/null || true", 20)
             buf_cursor = len(parse_surface_buffers(pre_wm_log))
+            pre_trace_len = len(vm.trace())
             pre_submits = vm.trace("virtio_gpu_cmd_ctx_submit")
             pre_submit_count = len(pre_submits)
             pre_ctx_ids = extract_ctx_ids(pre_submits)
@@ -218,9 +220,11 @@ def run_wayland_egl_gpu(args, out, vm_cls, root_shell, run_status):
             gpu_case, buf_cursor, wm_log_after_gpu = run_case(
                 vm, run_status, guest_run, out, "gpu-default-probe", "", GPU_FRAMES, buf_cursor
             )
+            post_trace = vm.trace()[pre_trace_len:]
             post_submits = vm.trace("virtio_gpu_cmd_ctx_submit")
             post_ctx_ids = extract_ctx_ids(post_submits)
             new_ctx_ids = sorted(set(post_ctx_ids) - set(pre_ctx_ids))
+            submit_stats = summarize_ctx_submits_per_frame(post_trace, pre_ctx_ids=pre_ctx_ids)
 
             sw_env_case, buf_cursor, _ = run_case(
                 vm,
@@ -262,6 +266,7 @@ def run_wayland_egl_gpu(args, out, vm_cls, root_shell, run_status):
                 "submits_before_probe": pre_submit_count,
                 "submits_after_probe": len(post_submits),
                 "new_ctx_ids": new_ctx_ids,
+                **submit_stats,
             }
             record["checks"]["gpu_default"] = gpu_case
             record["checks"]["gpu_always_sw"] = sw_env_case
@@ -359,7 +364,8 @@ def run_wayland_egl_gpu(args, out, vm_cls, root_shell, run_status):
         f"gpu={gpu_c['renderer_kind']} get_display_ok={gpu_c['get_display_ok']} "
         f"device_software={gpu_c['device_software']} same_device={wm_g['same_device_as_probe']} "
         f"dmabuf={gpu_c['total_dmabuf_commits']} shm={gpu_c['total_shm_commits']} "
-        f"imports={wm_g['client_dmabuf_imports']} copy_us_max={wm_g['copy_us_max']}; "
+        f"imports={wm_g['client_dmabuf_imports']} wm={wm_g.get('wm_ctx_submits_per_frame')}/f "
+        f"client={wm_g.get('client_ctx_submits_per_frame')} copy_us_max={wm_g['copy_us_max']}; "
         f"default={sw_c['renderer_kind']} shm={sw_c['total_shm_commits']} dmabuf={sw_c['total_dmabuf_commits']}; "
         f"overrides=llvmpipe/shm",
     )

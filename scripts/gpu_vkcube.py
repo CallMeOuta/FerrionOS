@@ -10,10 +10,12 @@ from desktop_gpu import (
     parse_json_array,
     parse_wm_log,
     read_wm_pid,
+    summarize_ctx_submits_per_frame,
     wait_for_session,
 )
 
 FRAME_COUNT = 600
+MAX_WM_CTX_SUBMITS_PER_FRAME = 4.0
 STOP_POLL_LIMIT = 150
 WINDOW_POLL_LIMIT = 150
 EXIT_POLL_LIMIT = 600
@@ -143,6 +145,7 @@ def run_vkcube(args, out, vm_cls, root_shell, run_status):
     vm = None
     qmp_sock = None
     qmp_stream = None
+    pre_trace_len = 0
     pre_submit_count = 0
     pre_blob_count = 0
     pre_scanout_count = 0
@@ -255,6 +258,7 @@ def run_vkcube(args, out, vm_cls, root_shell, run_status):
             bg_frame = vm.screenshot()
             bg_frame.save_png(out / "bg-before.png")
             record["vnc"]["bg_source"] = vm.last_capture_source
+            pre_trace_len = len(vm.trace())
             pre_submits = vm.trace("virtio_gpu_cmd_ctx_submit")
             pre_submit_count = len(pre_submits)
             pre_ctx_ids = extract_ctx_ids(pre_submits)
@@ -485,6 +489,7 @@ def run_vkcube(args, out, vm_cls, root_shell, run_status):
                 pass
         if vm is not None:
             vm.close()
+            all_trace = vm.trace()
             submits = vm.trace("virtio_gpu_cmd_ctx_submit")
             fences = vm.trace("virtio_gpu_fence_resp")
             scanouts = vm.trace("virtio_gpu_cmd_set_scanout_blob")
@@ -497,6 +502,9 @@ def run_vkcube(args, out, vm_cls, root_shell, run_status):
             submit_delta = len(submits) - pre_submit_count
             blob_delta = len(blobs) - pre_blob_count
             scanout_delta = len(scanouts) - pre_scanout_count
+            submit_stats = summarize_ctx_submits_per_frame(
+                all_trace[pre_trace_len:], pre_ctx_ids=pre_ctx_ids
+            )
             record["trace"] = {
                 "ctx_submit_delta": submit_delta,
                 "ctx_submit_total": len(submits),
@@ -509,6 +517,7 @@ def run_vkcube(args, out, vm_cls, root_shell, run_status):
                 "pre_ctx_ids": pre_ctx_ids,
                 "all_ctx_ids": all_ctx_ids,
                 "new_ctx_ids": new_ctx_ids,
+                **submit_stats,
             }
             if not record["problems"]:
                 if submit_delta <= 0:
@@ -522,6 +531,17 @@ def run_vkcube(args, out, vm_cls, root_shell, run_status):
                 if scanout_delta <= 0:
                     record["problems"].append(
                         f"expected set_scanout_blob delta > 0 during vkcube, got {scanout_delta}"
+                    )
+                wm_spf = submit_stats.get("wm_ctx_submits_per_frame")
+                if wm_spf is None:
+                    record["problems"].append(
+                        f"expected single wm_ctx in vkcube trace (pre={pre_ctx_ids}, by_ctx={submit_stats.get('ctx_submits_by_ctx')})"
+                    )
+                elif wm_spf > MAX_WM_CTX_SUBMITS_PER_FRAME:
+                    record["problems"].append(
+                        f"vkcube wm_ctx submits/frame {wm_spf} > {MAX_WM_CTX_SUBMITS_PER_FRAME} "
+                        f"(wm={submit_stats.get('wm_ctx')}, client={submit_stats.get('client_ctx_submits_per_frame')}, "
+                        f"trace_frames={submit_stats.get('trace_frames')})"
                     )
         if directory is not None:
             directory.cleanup()
@@ -538,5 +558,7 @@ def run_vkcube(args, out, vm_cls, root_shell, run_status):
         True,
         f"vkcube --c {FRAME_COUNT} ms/frame={ms} fps={fps} dmabuf={bufs.get('dmabuf_commits')} "
         f"shm={bufs.get('shm_commits')} imports={bufs.get('client_dmabuf_imports')} "
+        f"wm={record['trace'].get('wm_ctx_submits_per_frame')}/f "
+        f"client={record['trace'].get('client_ctx_submits_per_frame')} "
         f"new_ctx={record['trace'].get('new_ctx_ids')} copy_us=0; see {summary_path}",
     )
