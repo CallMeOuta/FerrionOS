@@ -1,0 +1,20 @@
+{
+  "format": 1,
+  "operations": [
+    {
+      "id": "audio.volume",
+      "kind": "setting",
+      "description": "Master audio volume with unsupported schema keyword.",
+      "schema": {"type": "integer", "minimum": 0, "maximum": 100, "multipleOf": 5},
+      "default": 50,
+      "owner": "ferrion-audiod",
+      "effect": "live",
+      "affects": {"ids": [], "services": ["ferrion-audiod"]},
+      "area": "audio",
+      "risk": "ordinary",
+      "checks": [{"id": "audio.status", "status": "planned"}],
+      "backing": "runtime-only",
+      "cli_verbs": []
+    }
+  ]
+}

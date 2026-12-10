@@ -7,10 +7,9 @@ use crate::{Result, fail, io_failure};
 pub enum Action {
     Status,
     Apps,
-    Volume {
-        target: Option<(bool, String)>,
-        percent: Option<u8>,
-    },
+    Volume(Option<u8>),
+    VolumeApp(String, Option<u8>),
+    VolumeSession(String, Option<u8>),
 }
 
 pub fn parse(words: &[&str]) -> Result<Action> {
@@ -45,7 +44,11 @@ pub fn parse(words: &[&str]) -> Result<Action> {
                     );
                 }
             }
-            Ok(Action::Volume { target, percent })
+            Ok(match target {
+                None => Action::Volume(percent),
+                Some((true, id)) => Action::VolumeApp(id, percent),
+                Some((false, id)) => Action::VolumeSession(id, percent),
+            })
         }
         _ => Err(fail(
             2,
@@ -58,7 +61,7 @@ pub fn name(action: &Action) -> &'static str {
     match action {
         Action::Status => "audio status",
         Action::Apps => "audio apps",
-        Action::Volume { .. } => "audio volume",
+        Action::Volume(_) | Action::VolumeApp(_, _) | Action::VolumeSession(_, _) => "audio volume",
     }
 }
 
@@ -72,38 +75,39 @@ pub fn execute(action: &Action, yes: bool) -> Result<Value> {
             .map_err(io_failure)?;
             serde_json::from_str(&text).map_err(|_| fail(5, "Audio service returned invalid JSON."))
         }
-        Action::Volume { target, percent } => {
+        Action::Volume(percent) => {
             if let Some(percent) = percent {
                 crate::confirm(yes, &format!("Set audio volume to {percent}%"))?;
+                client::set_volume(*percent).map_err(io_failure)?;
             }
-            match target {
-                None => {
-                    if let Some(percent) = percent {
-                        client::set_volume(*percent).map_err(io_failure)?;
-                    }
-                    Ok(json!({"volume": client::volume().map_err(io_failure)?}))
-                }
-                Some((app, id)) => {
-                    let target = if *app {
-                        GainTarget::App(id)
-                    } else {
-                        GainTarget::Session(id)
-                    };
-                    if let Some(percent) = percent {
-                        target
-                            .set_gain_db(client::percent_to_db(*percent).map_err(io_failure)?)
-                            .map_err(io_failure)?;
-                    }
-                    let db = target.gain_db().map_err(io_failure)?;
-                    Ok(
-                        json!({"target": if *app { "app" } else { "session" }, "identity": id,
-                        "gain_db": if db.is_finite() { Some(db) } else { None },
-                        "percent": if db.is_finite() { 100.0 * 10.0_f32.powf(db / 20.0) } else { 0.0 }}),
-                    )
-                }
-            }
+            Ok(json!({"volume": client::volume().map_err(io_failure)?}))
         }
+        Action::VolumeApp(id, percent) => execute_targeted(true, id, *percent, yes),
+        Action::VolumeSession(id, percent) => execute_targeted(false, id, *percent, yes),
     }
+}
+
+fn execute_targeted(app: bool, id: &str, percent: Option<u8>, yes: bool) -> Result<Value> {
+    if let Some(percent) = percent {
+        crate::confirm(yes, &format!("Set audio volume to {percent}%"))?;
+    }
+    let target = if app {
+        GainTarget::App(id)
+    } else {
+        GainTarget::Session(id)
+    };
+    if let Some(percent) = percent {
+        target
+            .set_gain_db(client::percent_to_db(percent).map_err(io_failure)?)
+            .map_err(io_failure)?;
+    }
+    let db = target.gain_db().map_err(io_failure)?;
+    Ok(json!({
+        "target": if app { "app" } else { "session" },
+        "identity": id,
+        "gain_db": if db.is_finite() { Some(db) } else { None },
+        "percent": if db.is_finite() { 100.0 * 10.0_f32.powf(db / 20.0) } else { 0.0 }
+    }))
 }
 
 pub fn print(action: &Action, data: &Value) {
@@ -139,9 +143,7 @@ pub fn print(action: &Action, data: &Value) {
             );
             println!("Limiter frames: {}", data["limiter_frames"]);
         }
-        Action::Volume {
-            target: Some(_), ..
-        } => {
+        Action::VolumeApp(_, _) | Action::VolumeSession(_, _) => {
             println!(
                 "{} {}: {}",
                 data["target"].as_str().unwrap_or(""),
@@ -149,7 +151,7 @@ pub fn print(action: &Action, data: &Value) {
                 gain(&data["gain_db"])
             );
         }
-        Action::Volume { target: None, .. } => {
+        Action::Volume(_) => {
             println!("Volume: {}%", data["volume"]);
         }
     }

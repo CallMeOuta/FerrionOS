@@ -1,0 +1,91 @@
+format = 1
+
+[[case]]
+name = "table-bad-format"
+mode = "table"
+path = "table-bad-format.json"
+expect = "bad-format"
+
+[[case]]
+name = "table-unknown-field"
+mode = "table"
+path = "table-unknown-field.json"
+expect = "invalid-json"
+
+[[case]]
+name = "table-duplicate-id"
+mode = "table"
+path = "table-duplicate-id.json"
+expect = "duplicate-id"
+
+[[case]]
+name = "table-forbidden-ops-id"
+mode = "table"
+path = "table-forbidden-ops-id.json"
+expect = "forbidden-op-id"
+
+[[case]]
+name = "table-risk-downgrade"
+mode = "table"
+path = "table-risk-downgrade.json"
+expect = "risk-mismatch"
+
+[[case]]
+name = "table-unknown-check"
+mode = "table"
+path = "table-unknown-check.json"
+expect = "unknown-check"
+
+[[case]]
+name = "table-invalid-backing"
+mode = "table"
+path = "table-invalid-backing.json"
+expect = "invalid-json"
+
+[[case]]
+name = "table-invalid-default"
+mode = "table"
+path = "table-invalid-default.json"
+expect = "invalid-default"
+
+[[case]]
+name = "table-unsupported-schema-keyword"
+mode = "table"
+path = "table-unsupported-schema-keyword.json"
+expect = "unsupported-schema-keyword"
+
+[[case]]
+name = "parity-unlisted-action"
+mode = "parity"
+cli_src = "parity-unlisted-action"
+expect = "unlisted-action"
+
+[[case]]
+name = "parity-unmapped-mutating-verb"
+mode = "parity"
+cli_src = "parity-unmapped-mutating-verb"
+expect = "unmapped-mutating-verb"
+
+[[case]]
+name = "parity-unlisted-read-only"
+mode = "parity"
+cli_src = "parity-unlisted-read-only"
+expect = "unlisted-read-only-verb"
+
+[[case]]
+name = "parity-stale-read-only"
+mode = "parity"
+unregistered = "parity-stale-read-only.toml"
+expect = "stale-read-only-verb"
+
+[[case]]
+name = "parity-stale-unregistered"
+mode = "parity"
+unregistered = "parity-stale-unregistered.toml"
+expect = "stale-unregistered-verb"
+
+[[case]]
+name = "parity-duplicate-registered"
+mode = "parity"
+unregistered = "parity-duplicate-registered.toml"
+expect = "duplicate-registered-verb"

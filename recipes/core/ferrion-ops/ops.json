@@ -1,0 +1,113 @@
+{
+  "format": 1,
+  "operations": [
+    {
+      "id": "audio.volume",
+      "kind": "setting",
+      "description": "Master audio output volume percentage (0..=100, cubic response).",
+      "schema": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100
+      },
+      "default": 50,
+      "owner": "ferrion-audiod",
+      "effect": "live",
+      "affects": {
+        "ids": [],
+        "services": [
+          "ferrion-audiod"
+        ]
+      },
+      "area": "audio",
+      "risk": "ordinary",
+      "checks": [
+        {
+          "id": "audio.status",
+          "status": "planned"
+        }
+      ],
+      "backing": "runtime-only",
+      "cli_verbs": [
+        "audio volume"
+      ]
+    },
+    {
+      "id": "display.scale",
+      "kind": "setting",
+      "description": "Display scale factor per output identity (auto or 0.1..=10.0); person-checked via compositor keep window.",
+      "key": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "description": "Output connector name or EDID identity."
+      },
+      "schema": {
+        "oneOf": [
+          {
+            "const": "auto"
+          },
+          {
+            "type": "number",
+            "minimum": 0.1,
+            "maximum": 10.0
+          }
+        ]
+      },
+      "default": "auto",
+      "owner": "ferrion-wm",
+      "effect": "live",
+      "affects": {
+        "ids": [],
+        "services": [
+          "ferrion-wm"
+        ]
+      },
+      "area": "display",
+      "risk": "ordinary",
+      "checks": [
+        {
+          "id": "display.frame-presented",
+          "status": "planned"
+        },
+        {
+          "id": "display.person-keep",
+          "status": "planned"
+        }
+      ],
+      "backing": "files-only",
+      "cli_verbs": []
+    },
+    {
+      "id": "network.mode",
+      "kind": "setting",
+      "description": "Primary interface link mode (dhcp or off; static addressing is not yet an operation), reloaded live via /scheme/netctl/ctl reload.",
+      "schema": {
+        "type": "string",
+        "enum": [
+          "dhcp",
+          "off"
+        ]
+      },
+      "default": "dhcp",
+      "owner": "ferrion-netd",
+      "effect": "live",
+      "affects": {
+        "ids": [],
+        "services": [
+          "ferrion-netd"
+        ]
+      },
+      "area": "network",
+      "risk": "ordinary",
+      "checks": [
+        {
+          "id": "network.default-route",
+          "status": "planned"
+        }
+      ],
+      "backing": "files-only",
+      "cli_verbs": []
+    }
+  ]
+}

@@ -14,5 +14,6 @@ path = "src/main.rs"
 libc = "0.2"
 serde_json = "1"
 ferrion-audio = { path = "../../ferrion-audio/crate" }
+ferrion-ops = { path = "../../ferrion-ops/crate" }
 
 [workspace]

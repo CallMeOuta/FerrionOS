@@ -8250,6 +8250,120 @@ def ferrion_cli_checks(vm, args, port, seen):
 UPDATE_BOOT_FILES = "/usr/lib/boot/kernel /usr/lib/boot/initfs"
 
 
+def test_ops_table(vm, args):
+    """Ordinary user verifies /usr/share/ferrion/ops.json is 0644 root-owned and refuses writes (EACCES), ferrion ops list --json returns audio.volume, display.scale and network.mode with every required field, ferrion ops explain --json returns each schema and default, unknown ids and ops set exit 2, and ferrion help lists ops (x86_64 desktop)."""
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, f"no serial login prompt within {args.timeout}s"
+    if not enter_shell(vm, "user", r"(?:user:[^\r\n]*\$|bash-[0-9.]+\$|>) ", args.timeout):
+        return False, f"no user shell prompt within {args.timeout}s"
+    since = vm.mark()
+    vm.type("bash --norc --noprofile --noediting\n")
+    if not vm.wait_serial(r"bash-[0-9.]+\$ ", 30, since):
+        return False, "bash prompt did not appear after user login"
+
+    run_seq = 0
+    timed_out = False
+
+    def run(line, timeout=60):
+        nonlocal run_seq, timed_out
+        if timed_out:
+            return None, ""
+        run_seq += 1
+        tag = f"FOPS-END-{run_seq}"
+        since = vm.mark()
+        vm.type(f"{line}; echo {tag}-$((40+2))=$?\n")
+        found = vm.wait_serial(rf"(?s)\n(.*?){tag}-42=(\d+)\s", timeout, since)
+        if found:
+            return int(found.group(2)), found.group(1)
+        timed_out = True
+        return None, vm.text(since)
+
+    def check_json(command, expected_command, expect=0):
+        code, text = run(f"ferrion --json {command}", 60)
+        safe = command.replace(" ", "_").replace(".", "_")
+        (vm.out / f"ops_{safe}.txt").write_text(text)
+        records = [line.strip() for line in text.splitlines() if line.lstrip().startswith("{")]
+        if code != expect or len(records) != 1:
+            raise ValueError(f"{command}: exit {code}, expected {expect} and one JSON record; see {vm.out}")
+        record = json.loads(records[0])
+        if (record.get("schema_version") != 1 or record.get("ok") is not (expect == 0)
+                or record.get("exit_code") != code):
+            raise ValueError(f"{command}: invalid JSON envelope")
+        if expected_command is not None and record.get("command") != expected_command:
+            raise ValueError(f"{command}: wrong command {record.get('command')!r}, expected {expected_command!r}")
+        return record
+
+    try:
+        listed = check_json("ops list", "ops list", expect=0)["data"]
+        if listed.get("format") != 1 or listed.get("source") != "/usr/share/ferrion/ops.json":
+            raise ValueError(f"ops list: bad metadata {listed!r}")
+        ops = listed.get("operations")
+        if not isinstance(ops, list):
+            raise ValueError("ops list: missing operations array")
+        required_fields = {
+            "id", "kind", "description", "schema", "default", "owner",
+            "effect", "affects", "area", "risk", "checks", "backing", "cli_verbs",
+        }
+        by_id = {}
+        for op in ops:
+            if not isinstance(op, dict) or not required_fields.issubset(op.keys()):
+                raise ValueError(f"ops list: entry missing fields: {op!r}")
+            by_id[op["id"]] = op
+        if sorted(by_id.keys()) != ["audio.volume", "display.scale", "network.mode"]:
+            raise ValueError(f"ops list: unexpected ids {sorted(by_id.keys())}")
+
+        expected_meta = {
+            "audio.volume": ("setting", "ferrion-audiod", "live", "audio", "ordinary", "runtime-only", 50),
+            "display.scale": ("setting", "ferrion-wm", "live", "display", "ordinary", "files-only", "auto"),
+            "network.mode": ("setting", "ferrion-netd", "live", "network", "ordinary", "files-only", "dhcp"),
+        }
+        for op_id, (kind, owner, effect, area, risk, backing, default_val) in expected_meta.items():
+            op = by_id[op_id]
+            if (op["kind"], op["owner"], op["effect"], op["area"], op["risk"], op["backing"], op["default"]) != (
+                kind, owner, effect, area, risk, backing, default_val
+            ):
+                raise ValueError(f"ops list: metadata mismatch for {op_id}: {op!r}")
+            if not op["checks"] or any(c.get("status") != "planned" for c in op["checks"]):
+                raise ValueError(f"ops list: invalid planned checks for {op_id}: {op['checks']!r}")
+            explained = check_json(f"ops explain {op_id}", "ops explain", expect=0)["data"]
+            if explained.get("operation") != op:
+                raise ValueError(f"ops explain {op_id}: response does not match ops list entry")
+
+        if by_id["audio.volume"]["schema"] != {"type": "integer", "minimum": 0, "maximum": 100}:
+            raise ValueError(f"audio.volume: unexpected schema {by_id['audio.volume']['schema']!r}")
+        if by_id["network.mode"]["schema"] != {"type": "string", "enum": ["dhcp", "off"]}:
+            raise ValueError(f"network.mode: unexpected schema {by_id['network.mode']['schema']!r}")
+        scale_key = by_id["display.scale"].get("key")
+        if not isinstance(scale_key, dict) or scale_key.get("type") != "string" or scale_key.get("minLength") != 1 or scale_key.get("maxLength") != 128:
+            raise ValueError(f"display.scale: unexpected key schema {scale_key!r}")
+        scale_schema = by_id["display.scale"]["schema"]
+        expected_scale_schema = {"oneOf": [{"const": "auto"}, {"type": "number", "minimum": 0.1, "maximum": 10.0}]}
+        if scale_schema != expected_scale_schema:
+            raise ValueError(f"display.scale: unexpected schema {scale_schema!r}")
+
+        check_json("ops explain nonexistent.op", "ops explain", expect=2)
+        check_json("ops set audio.volume 10", "invalid", expect=2)
+
+        code, stat_out = run("stat -c '%a %u' /usr/share/ferrion/ops.json", 30)
+        (vm.out / "ops_stat.txt").write_text(stat_out)
+        if code != 0 or "644 0" not in stat_out:
+            raise ValueError(f"/usr/share/ferrion/ops.json mode/owner check failed (exit {code}): {stat_out!r}")
+
+        code, write_out = run("(exec 3>>/usr/share/ferrion/ops.json) 2>&1", 30)
+        (vm.out / "ops_write_eacces.txt").write_text(write_out)
+        if code == 0 or "permission denied" not in write_out.lower():
+            raise ValueError(f"user write to /usr/share/ferrion/ops.json was not refused with EACCES (exit {code}): {write_out!r}")
+
+        code, help_out = run("ferrion help", 30)
+        (vm.out / "ops_help.txt").write_text(help_out)
+        if code != 0 or "ferrion ops list" not in help_out or "ferrion ops explain" not in help_out:
+            raise ValueError(f"ferrion help missing ops verbs (exit {code})")
+
+        return True, "ops list/explain verified for 3 settings, EACCES on user write, unknown id and ops set refused (exit 2)"
+    except ValueError as err:
+        return False, str(err)
+
+
 def test_update_today(vm, args):
     """As root with a working network, ferrion update exits 6 saying the image has no package source and pkg update fails without fetching; the kernel's and initfs's hashes are unchanged, the guest opens no TCP connection and sends no DNS query meanwhile, and the next start reaches the login (x86_64 desktop)."""
     capture = vm.out / "update.pcap"
@@ -15684,6 +15798,7 @@ TESTS = {"boot": test_boot, "shells": test_shells, "logout": test_logout, "ls-lo
          "app-declared": test_app_declared}
 TESTS["hw-live"] = test_hw_live
 TESTS["ferrion-cli"] = test_ferrion_cli
+TESTS["ops-table"] = test_ops_table
 TESTS["update-today"] = test_update_today
 TESTS["update-index"] = test_update_index
 TESTS["driver-namespaces"] = test_driver_namespaces

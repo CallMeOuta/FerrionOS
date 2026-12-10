@@ -1,5 +1,6 @@
 mod audio;
 mod network;
+mod ops;
 
 use std::ffi::CStr;
 use std::fs;
@@ -25,6 +26,8 @@ const HELP: &str = "FerrionOS system commands
   ferrion network status           Read network interface and lease status
   ferrion network up [IFACE]       Bring a network interface up (root)
   ferrion network down [IFACE]     Release lease and bring interface down (root)
+  ferrion ops list                 List typed system operations
+  ferrion ops explain <id>         Show schema and metadata for one operation
   ferrion help                     Show this help
 
 Options (any command): --json, --yes
@@ -83,12 +86,114 @@ fn io_failure(error: io::Error) -> Failure {
 enum Action {
     Help,
     Status,
+    Ops(ops::Action),
     Audio(audio::Action),
     Network(network::Action),
     ShellList,
     ShellSet(String),
     Package(String, Vec<String>),
 }
+
+#[allow(dead_code)]
+struct VerbSpec {
+    name: &'static str,
+    action_arm: &'static str,
+    mutates: bool,
+}
+
+#[allow(dead_code)]
+const VERBS: &[VerbSpec] = &[
+    VerbSpec {
+        name: "help",
+        action_arm: "Action::Help",
+        mutates: false,
+    },
+    VerbSpec {
+        name: "status",
+        action_arm: "Action::Status",
+        mutates: false,
+    },
+    VerbSpec {
+        name: "ops list",
+        action_arm: "Action::Ops(ops::Action::List)",
+        mutates: false,
+    },
+    VerbSpec {
+        name: "ops explain",
+        action_arm: "Action::Ops(ops::Action::Explain)",
+        mutates: false,
+    },
+    VerbSpec {
+        name: "audio status",
+        action_arm: "Action::Audio(audio::Action::Status)",
+        mutates: false,
+    },
+    VerbSpec {
+        name: "audio apps",
+        action_arm: "Action::Audio(audio::Action::Apps)",
+        mutates: false,
+    },
+    VerbSpec {
+        name: "audio volume",
+        action_arm: "Action::Audio(audio::Action::Volume)",
+        mutates: true,
+    },
+    VerbSpec {
+        name: "audio volume --app",
+        action_arm: "Action::Audio(audio::Action::VolumeApp)",
+        mutates: true,
+    },
+    VerbSpec {
+        name: "audio volume --session",
+        action_arm: "Action::Audio(audio::Action::VolumeSession)",
+        mutates: true,
+    },
+    VerbSpec {
+        name: "network status",
+        action_arm: "Action::Network(network::Action::Status)",
+        mutates: false,
+    },
+    VerbSpec {
+        name: "network up",
+        action_arm: "Action::Network(network::Action::Up)",
+        mutates: true,
+    },
+    VerbSpec {
+        name: "network down",
+        action_arm: "Action::Network(network::Action::Down)",
+        mutates: true,
+    },
+    VerbSpec {
+        name: "shell list",
+        action_arm: "Action::ShellList",
+        mutates: false,
+    },
+    VerbSpec {
+        name: "shell set",
+        action_arm: "Action::ShellSet",
+        mutates: true,
+    },
+    VerbSpec {
+        name: "search",
+        action_arm: "Action::Package(search)",
+        mutates: false,
+    },
+    VerbSpec {
+        name: "install",
+        action_arm: "Action::Package(install)",
+        mutates: true,
+    },
+    VerbSpec {
+        name: "remove",
+        action_arm: "Action::Package(remove)",
+        mutates: true,
+    },
+    VerbSpec {
+        name: "update",
+        action_arm: "Action::Package(update)",
+        mutates: true,
+    },
+];
 
 #[derive(Debug)]
 struct Options {
@@ -108,6 +213,7 @@ fn parse(args: &[String]) -> Result<Options> {
     let action = match words.as_slice() {
         [] | ["help"] | ["--help"] => Action::Help,
         ["status"] => Action::Status,
+        ["ops", rest @ ..] => Action::Ops(ops::parse(rest)?),
         ["audio", rest @ ..] => Action::Audio(audio::parse(rest)?),
         ["network", rest @ ..] => Action::Network(network::parse(rest)?),
         ["shell", "list"] => Action::ShellList,
@@ -446,6 +552,7 @@ fn execute(options: &Options) -> Result<Value> {
     match &options.action {
         Action::Help => Ok(json!({"help": HELP})),
         Action::Status => system_status(),
+        Action::Ops(action) => ops::execute(action),
         Action::Audio(action) => audio::execute(action, options.yes),
         Action::Network(action) => network::execute(action, options.yes),
         Action::ShellList | Action::ShellSet(_) => shell_command(&options.action, options.yes),
@@ -457,6 +564,7 @@ fn command_name(action: &Action) -> &str {
     match action {
         Action::Help => "help",
         Action::Status => "status",
+        Action::Ops(action) => ops::name(action),
         Action::Audio(action) => audio::name(action),
         Action::Network(action) => network::name(action),
         Action::ShellList => "shell list",
@@ -501,6 +609,7 @@ fn print_text(action: Option<&Action>, value: &Value) {
                 println!("{help}");
             }
         }
+        Action::Ops(ops_action) => ops::print(ops_action, data),
         Action::Audio(audio_action) => audio::print(audio_action, data),
         Action::Network(net_action) => network::print(net_action, data),
         Action::Package(..) => {

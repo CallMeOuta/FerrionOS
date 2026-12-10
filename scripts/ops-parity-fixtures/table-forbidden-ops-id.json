@@ -1,0 +1,20 @@
+{
+  "format": 1,
+  "operations": [
+    {
+      "id": "ops.table",
+      "kind": "setting",
+      "description": "Forbidden attempt to mutate the operation table.",
+      "schema": {"type": "string"},
+      "default": "x",
+      "owner": "ferrion-ops",
+      "effect": "live",
+      "affects": {"ids": [], "services": []},
+      "area": "ops",
+      "risk": "ordinary",
+      "checks": [{"id": "audio.status", "status": "planned"}],
+      "backing": "files-only",
+      "cli_verbs": []
+    }
+  ]
+}

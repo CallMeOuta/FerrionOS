@@ -1,0 +1,60 @@
+format = 1
+
+[read_only.help]
+reason = "Prints CLI usage text without modifying system state."
+
+[read_only.status]
+reason = "Reads local system and security status observations."
+
+[read_only."ops list"]
+reason = "Reads the operation table from /usr/share/ferrion/ops.json."
+
+[read_only."ops explain"]
+reason = "Reads one operation entry and schema from /usr/share/ferrion/ops.json."
+
+[read_only."audio status"]
+reason = "Reads current audio mixer format and stream status."
+
+[read_only."audio apps"]
+reason = "Lists active audio applications and gain levels."
+
+[read_only."network status"]
+reason = "Reads network interface and lease state from netstatus."
+
+[read_only."shell list"]
+reason = "Lists offered login shells from /etc/shells."
+
+[read_only.search]
+reason = "Queries configured package indices without installing or removing packages."
+
+[unregistered."audio volume --app"]
+reason = "Per-app gain lives in ferrion-audiod memory; tracked for settings-service expansion after AS1."
+target_slice = "AS1"
+
+[unregistered."audio volume --session"]
+reason = "Per-session gain lives in ferrion-audiod memory; tracked for settings-service expansion after AS1."
+target_slice = "AS1"
+
+[unregistered."network up"]
+reason = "Transient link-state control via /scheme/netctl/ctl rather than a persisted setting; tracked for service operations."
+target_slice = "AS6"
+
+[unregistered."network down"]
+reason = "Transient link-state control via /scheme/netctl/ctl rather than a persisted setting; tracked for service operations."
+target_slice = "AS6"
+
+[unregistered."shell set"]
+reason = "Account login shell mutation via usermod; tracked under the accounts area."
+target_slice = "AS10"
+
+[unregistered.install]
+reason = "Package installation through pkg; moves to the update service operation surface."
+target_slice = "AS6"
+
+[unregistered.remove]
+reason = "Package removal through pkg; moves to the update service operation surface."
+target_slice = "AS6"
+
+[unregistered.update]
+reason = "Package update through pkg; moves to the update service operation surface."
+target_slice = "AS6"

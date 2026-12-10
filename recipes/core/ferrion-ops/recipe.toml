@@ -1,0 +1,8 @@
+[package]
+description = "FerrionOS operation table"
+
+[build]
+template = "custom"
+script = """
+install -D -m 0644 "${COOKBOOK_RECIPE}/ops.json" "${COOKBOOK_STAGE}/usr/share/ferrion/ops.json"
+"""

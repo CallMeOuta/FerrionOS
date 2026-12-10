@@ -1,0 +1,20 @@
+{
+  "format": 1,
+  "operations": [
+    {
+      "id": "accounts.add",
+      "kind": "account",
+      "description": "Attempt to downgrade a risky area to ordinary.",
+      "schema": {"type": "string", "minLength": 1},
+      "default": "user",
+      "owner": "userutils",
+      "effect": "live",
+      "affects": {"ids": [], "services": []},
+      "area": "accounts",
+      "risk": "ordinary",
+      "checks": [{"id": "audio.status", "status": "planned"}],
+      "backing": "files-only",
+      "cli_verbs": []
+    }
+  ]
+}

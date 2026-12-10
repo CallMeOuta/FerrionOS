@@ -1,6 +1,6 @@
 [package]
 description = "FerrionOS everyday system commands"
-dependencies = ["pkgutils", "userutils", "tpmd"]
+dependencies = ["pkgutils", "userutils", "tpmd", "ferrion-ops"]
 
 [build]
 template = "custom"
