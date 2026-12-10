@@ -14,7 +14,9 @@ MAX_FILES = 128
 MAX_BYTES = 2 * 1024 * 1024
 MAX_LOCKFILES = 512
 MAX_FETCHED_LOCKFILES = 512
-MAX_FETCHED_DIRS = 65536
+MAX_RECIPE_DIRS = 2048
+MAX_FETCHED_SOURCE_DEPTH = 2
+MAX_ENTRIES_PER_DIR = 4096
 MAX_PACKAGES_PER_LOCK = 16384
 
 FETCHED_ALLOWLIST: dict[str, tuple[str, str]] = {
@@ -123,71 +125,109 @@ def scan_in_tree_lockfiles(base: Path, roots: list[Path]) -> tuple[list[str], in
     return failures, seen
 
 
+def collect_fixed_depth_lockfiles(
+    source_dir: Path, max_depth: int
+) -> tuple[list[Path], list[str]]:
+    locks: list[Path] = []
+    failures: list[str] = []
+    frontier: list[tuple[Path, int]] = [(source_dir, 0)]
+    while frontier:
+        current, depth = frontier.pop()
+        lock_file = current / "Cargo.lock"
+        if lock_file.is_file() and not lock_file.is_symlink():
+            locks.append(lock_file)
+        if depth >= max_depth:
+            continue
+        entry_count = 0
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    entry_count += 1
+                    if entry_count > MAX_ENTRIES_PER_DIR:
+                        failures.append(
+                            f"{current}: directory exceeds {MAX_ENTRIES_PER_DIR} entries"
+                        )
+                        return locks, failures
+                    if entry.name in (".git", "target", "build", "node_modules"):
+                        continue
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        frontier.append((Path(entry.path), depth + 1))
+        except OSError as exc:
+            failures.append(f"{current}: scan failed: {exc}")
+            return locks, failures
+    locks.sort()
+    return locks, failures
+
+
 def scan_fetched_source_lockfiles(
     base: Path,
 ) -> tuple[list[str], int, list[str], list[str]]:
     failures = []
     seen = 0
-    visited_dirs = 0
+    recipe_dirs_seen = 0
     recipes_root = base / "recipes"
     fetched_recipes: set[str] = set()
 
     if recipes_root.is_dir():
         for dirpath, dirnames, filenames in os.walk(recipes_root):
-            visited_dirs += 1
-            if visited_dirs > MAX_FETCHED_DIRS:
-                failures.append(f"fetched source scan exceeded limit of {MAX_FETCHED_DIRS} dirs")
-                break
-            dirnames[:] = [
+            dirnames[:] = sorted(
                 d for d in dirnames
-                if d not in (".git", "target", "build", "node_modules")
-            ]
-            current = Path(dirpath)
-            rel_dir = current.relative_to(base)
-            parts = rel_dir.parts
-            if "source" not in parts:
+                if d not in (".git", "target", "source", "build", "node_modules")
+            )
+            if "recipe.toml" not in filenames:
                 continue
-            src_idx = parts.index("source")
-            source_dir = base.joinpath(*parts[: src_idx + 1])
-            if source_dir.is_symlink():
-                dirnames[:] = []
-                continue
-            recipe_rel = Path(*parts[:src_idx]).as_posix()
-            fetched_recipes.add(recipe_rel)
-            if "Cargo.lock" not in filenames:
-                continue
-            seen += 1
-            if seen > MAX_FETCHED_LOCKFILES:
+            recipe_dirs_seen += 1
+            if recipe_dirs_seen > MAX_RECIPE_DIRS:
                 failures.append(
-                    f"fetched lockfile scan exceeded limit of {MAX_FETCHED_LOCKFILES}"
+                    f"recipe scan exceeded limit of {MAX_RECIPE_DIRS} recipes"
                 )
                 break
-            lock_path = current / "Cargo.lock"
-            rel = lock_path.relative_to(base)
-            packages, err = parse_lockfile_packages(lock_path, rel)
-            if err:
-                failures.append(err)
+            recipe_dir = Path(dirpath)
+            source_dir = recipe_dir / "source"
+            if not source_dir.is_dir() or source_dir.is_symlink():
                 continue
-            for pkg in packages:
-                if pkg.get("name") != "redox-scheme":
-                    continue
-                source = pkg.get("source")
-                if not source:
-                    continue
-                version = str(pkg.get("version", ""))
-                source_str = str(source)
-                allowed = FETCHED_ALLOWLIST.get(recipe_rel)
-                if allowed is None:
+            recipe_rel = recipe_dir.relative_to(base).as_posix()
+            fetched_recipes.add(recipe_rel)
+            lock_paths, depth_failures = collect_fixed_depth_lockfiles(
+                source_dir, MAX_FETCHED_SOURCE_DEPTH
+            )
+            failures.extend(depth_failures)
+            for lock_path in lock_paths:
+                seen += 1
+                if seen > MAX_FETCHED_LOCKFILES:
                     failures.append(
-                        f"{rel}: unlisted fetched recipe locks redox-scheme {version} ({source_str})"
+                        f"fetched lockfile scan exceeded limit of {MAX_FETCHED_LOCKFILES}"
                     )
+                    break
+                rel = lock_path.relative_to(base)
+                packages, err = parse_lockfile_packages(lock_path, rel)
+                if err:
+                    failures.append(err)
                     continue
-                allowed_prefix, _reason = allowed
-                if not source_str.startswith(allowed_prefix):
-                    failures.append(
-                        f"{rel}: fetched recipe locks unexpected redox-scheme {version} "
-                        f"({source_str}); expected prefix {allowed_prefix}"
-                    )
+                for pkg in packages:
+                    if pkg.get("name") != "redox-scheme":
+                        continue
+                    source = pkg.get("source")
+                    if not source:
+                        continue
+                    version = str(pkg.get("version", ""))
+                    source_str = str(source)
+                    allowed = FETCHED_ALLOWLIST.get(recipe_rel)
+                    if allowed is None:
+                        failures.append(
+                            f"{rel}: unlisted fetched recipe locks redox-scheme {version} ({source_str})"
+                        )
+                        continue
+                    allowed_prefix, _reason = allowed
+                    if not source_str.startswith(allowed_prefix):
+                        failures.append(
+                            f"{rel}: fetched recipe locks unexpected redox-scheme {version} "
+                            f"({source_str}); expected prefix {allowed_prefix}"
+                        )
+            if seen > MAX_FETCHED_LOCKFILES:
+                break
 
     checked_allowlist = []
     not_checked_allowlist = []
