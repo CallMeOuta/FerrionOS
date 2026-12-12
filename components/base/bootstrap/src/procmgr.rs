@@ -1828,12 +1828,14 @@ impl<'a> ProcScheme<'a> {
                         let mode = match verb {
                             ProcCall::Kill => KillMode::Idempotent,
                             ProcCall::Sigq => KillMode::Queued({
-                                let mut buf = [0_u8; size_of::<RtSigInfo>()];
                                 if payload.len() != size_of::<RtSigInfo>() {
                                     return Response::ready_err(EINVAL, op);
                                 }
-                                buf.copy_from_slice(payload);
-                                *plain::from_bytes(&buf).unwrap()
+                                let mut info: RtSigInfo = unsafe { core::mem::zeroed() };
+                                if plain::copy_from_bytes(&mut info, payload).is_err() {
+                                    return Response::ready_err(EINVAL, op);
+                                }
+                                info
                             }),
                             _ => unreachable!(),
                         };
@@ -2897,10 +2899,16 @@ impl<'a> ProcScheme<'a> {
         raw_buf: &[u8],
     ) -> Result<()> {
         let [new_ruid, new_euid, new_suid, new_rgid, new_egid, new_sgid] = {
-            let raw_ids: [u32; 6] = plain::slice_from_bytes::<u32>(raw_buf)
-                .unwrap()
-                .try_into()
-                .map_err(|_| Error::new(EINVAL))?;
+            if raw_buf.len() != size_of::<[u32; 6]>() {
+                return Err(Error::new(EINVAL));
+            }
+            let mut raw_ids = [0_u32; 6];
+            for (dst, chunk) in raw_ids
+                .iter_mut()
+                .zip(raw_buf.chunks_exact(size_of::<u32>()))
+            {
+                *dst = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
             raw_ids.map(|i| if i == u32::MAX { None } else { Some(i) })
         };
         let mut proc = self
@@ -3900,7 +3908,11 @@ impl<'a> ProcScheme<'a> {
             .ok_or(Error::new(ESRCH))?
             .borrow_mut();
 
-        proc.name = ArrayString::from_str(&new_name[..new_name.len().min(NAME_CAPAC)]).unwrap();
+        let mut end = new_name.len().min(NAME_CAPAC);
+        while !new_name.is_char_boundary(end) {
+            end -= 1;
+        }
+        proc.name = ArrayString::from_str(&new_name[..end]).map_err(|_| Error::new(EINVAL))?;
         if let Err(err) = proc.sync_kernel_attrs(&self.auth) {
             log::warn!("Failed to set kernel attrs when renaming proc: {err}");
         }
