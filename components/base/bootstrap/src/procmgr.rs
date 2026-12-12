@@ -277,7 +277,17 @@ pub fn run(write_fd: FdGuard, socket: Socket, auth: FdGuard, event: FdGuard) -> 
             let mut proc = proc_rc.borrow_mut();
             log::trace!("THREAD EVENT FROM {}, {}", event.data, thread.pid.0);
             let mut sts_buf = CtxtStsBuf::default();
-            let read_bytes = thread.status_hndl.read(&mut sts_buf).unwrap();
+            let read_bytes = match thread.status_hndl.read(&mut sts_buf) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    log::error!(
+                        "failed to read status for thread {} (PID {}): {err}",
+                        event.data,
+                        pid.0
+                    );
+                    continue;
+                }
+            };
 
             let is_unhandled_excp = sts_buf.status == ContextStatus::UnhandledExcp as usize;
             let status = if sts_buf.status == ContextStatus::Dead as usize {
@@ -1133,9 +1143,14 @@ impl<'a> ProcScheme<'a> {
             new_ctxt_fd.dup(alloc::format!("auth-{}-status", self.auth.as_raw_fd()).as_bytes())?;
 
         let thread_ident = new_ctxt_fd.as_raw_fd();
-        self.queue
+        if let Err(err) = self
+            .queue
             .subscribe(thread_ident, thread_ident, EventFlags::EVENT_READ)
-            .expect("TODO");
+        {
+            log::warn!("Failed to subscribe to thread event when forking: {err}");
+            let _ = status_fd.write(&(ContextVerb::ForceKill as usize).to_ne_bytes());
+            return Err(err);
+        }
 
         let thread = Rc::new(RefCell::new(Thread {
             fd: new_ctxt_fd,
@@ -1249,9 +1264,11 @@ impl<'a> ProcScheme<'a> {
         }
 
         let ident = ctxt_fd.as_raw_fd();
-        self.queue
-            .subscribe(ident, ident, EventFlags::EVENT_READ)
-            .expect("TODO");
+        if let Err(err) = self.queue.subscribe(ident, ident, EventFlags::EVENT_READ) {
+            log::warn!("Failed to subscribe to thread event when creating thread: {err}");
+            let _ = status_hndl.write(&(ContextVerb::ForceKill as usize).to_ne_bytes());
+            return Err(err);
+        }
 
         let thread = Rc::new(RefCell::new(Thread {
             fd: ctxt_fd,
@@ -1546,9 +1563,10 @@ impl<'a> ProcScheme<'a> {
             ens: 1,
             rns: 1,
         };
-        *buf.get_mut(..size_of::<ProcMeta>())
-            .and_then(|b| plain::from_mut_bytes(b).ok())
-            .ok_or(Error::new(EBADF))? = metadata;
+        let dst = buf
+            .get_mut(..size_of::<ProcMeta>())
+            .ok_or(Error::new(EBADF))?;
+        dst.copy_from_slice(unsafe { plain::as_bytes(&metadata) });
         Ok(size_of::<ProcMeta>())
     }
     fn on_read(&mut self, id: usize, offset: u64, buf: &mut [u8]) -> Result<usize> {
@@ -1796,11 +1814,12 @@ impl<'a> ProcScheme<'a> {
                         if CallFlags::from_bits_retain(metadata[2] as usize)
                             .contains(CallFlags::WRITE) =>
                     {
-                        let Ok(rlim) = plain::from_bytes(payload) else {
+                        let mut rlim = Rlimit::const_default();
+                        if plain::copy_from_bytes(&mut rlim, payload).is_err() {
                             return Response::ready_err(EINVAL, op);
-                        };
+                        }
                         Ready(Response::new(
-                            self.on_setrlimit(fd_pid, metadata[1] as usize, rlim)
+                            self.on_setrlimit(fd_pid, metadata[1] as usize, &rlim)
                                 .map(|()| 0),
                             op,
                         ))
@@ -1809,14 +1828,15 @@ impl<'a> ProcScheme<'a> {
                         if CallFlags::from_bits_retain(metadata[2] as usize)
                             .contains(CallFlags::READ) =>
                     {
-                        let Ok(rlim) = plain::from_mut_bytes(payload) else {
+                        let Some(dst) = payload.get_mut(..size_of::<Rlimit>()) else {
                             return Response::ready_err(EINVAL, op);
                         };
-                        Ready(Response::new(
-                            self.on_getrlimit(fd_pid, metadata[1] as usize, rlim)
-                                .map(|()| 0),
-                            op,
-                        ))
+                        let mut rlim = Rlimit::const_default();
+                        let res = self.on_getrlimit(fd_pid, metadata[1] as usize, &mut rlim);
+                        if res.is_ok() {
+                            dst.copy_from_slice(unsafe { plain::as_bytes(&rlim) });
+                        }
+                        Ready(Response::new(res.map(|()| 0), op))
                     }
                     // Rlimit verb with CallFlags not containing READ or WRITE is invalid.
                     ProcCall::Rlimit => Response::ready_err(EINVAL, op),
@@ -3503,9 +3523,6 @@ impl<'a> ProcScheme<'a> {
             return Err(Error::new(EINVAL));
         }
 
-        let sig_group = (sig - 1) / 32;
-        let sig_idx = (sig - 1) % 32;
-
         let target_pid = match target {
             KillTarget::Proc(pid) => pid,
             KillTarget::Thread(ref thread) => thread.borrow().pid,
@@ -3569,6 +3586,9 @@ impl<'a> ProcScheme<'a> {
             let Some(nz_signal) = NonZeroU8::new(signal) else {
                 return SendResult::Succeeded;
             };
+
+            let sig_group = (usize::from(nz_signal.get()) - 1) / 32;
+            let sig_idx = (usize::from(nz_signal.get()) - 1) % 32;
 
             // Similarly, don't send anything for already exiting or exited processes. It would be
             // bad if e.g. SIGCONT could cause these to become PossiblyRunnable again.
@@ -3919,9 +3939,13 @@ impl<'a> ProcScheme<'a> {
         while !new_name.is_char_boundary(end) {
             end -= 1;
         }
+        let old_name = proc.name;
         proc.name = ArrayString::from_str(&new_name[..end]).map_err(|_| Error::new(EINVAL))?;
         if let Err(err) = proc.sync_kernel_attrs(&self.auth) {
             log::warn!("Failed to set kernel attrs when renaming proc: {err}");
+            proc.name = old_name;
+            let _ = proc.sync_kernel_attrs(&self.auth);
+            return Err(err);
         }
         Ok(())
     }
@@ -4179,10 +4203,14 @@ impl<'a> ProcScheme<'a> {
             return Err(Error::new(EACCES));
         }
 
+        let old_prio = target.prio;
         target.prio = new_prio;
 
         if let Err(err) = target.sync_kernel_attrs(&self.auth) {
             log::warn!("Failed to sync proc attrs in setprocprio: {err}");
+            target.prio = old_prio;
+            let _ = target.sync_kernel_attrs(&self.auth);
+            return Err(err);
         }
         Ok(())
     }
