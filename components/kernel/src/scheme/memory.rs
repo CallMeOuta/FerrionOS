@@ -9,7 +9,7 @@ use crate::{
         file::InternalFlags,
         memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, UnmapVec},
     },
-    memory::{free_frames, used_frames, Frame, VirtualAddress, PAGE_SIZE},
+    memory::{free_frames, used_frames, Frame, Page, VirtualAddress, PAGE_SIZE},
     sync::CleanLockToken,
     syscall::{
         data::{Map, StatVfs},
@@ -322,12 +322,13 @@ impl KernelScheme for MemoryScheme {
                 let phys = {
                     let mut token = token.token();
                     let addr = AddrSpace::current()?;
-                    let addr = addr.acquire_read(token.downgrade());
+                    let mut addr = addr.acquire_write(token.downgrade());
                     let (phys, _) = addr
                         .table
                         .utable
                         .translate(virt)
                         .ok_or(Error::new(ENOENT))?;
+                    addr.grants.expose_dma(Page::containing_address(virt))?;
                     phys
                 };
                 payload.write_usize(phys.data())?;

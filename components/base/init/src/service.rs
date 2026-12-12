@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Read;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -46,6 +46,8 @@ pub struct Service {
     pub log_sink_authority: bool,
     #[serde(default)]
     pub proc_creds_capability: bool,
+    #[serde(default)]
+    pub dma_quarantine_capability: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -70,6 +72,11 @@ impl Service {
                 ));
             }
         }
+        if self.dma_quarantine_capability
+            && (self.cmd != "hwd" || !self.hardware || !matches!(self.type_, ServiceType::Notify))
+        {
+            return Err("dma_quarantine_capability requires the hardware manager".to_owned());
+        }
         if self.log_sink_provider && !matches!(self.type_, ServiceType::Scheme(_)) {
             return Err("log_sink_provider is only valid for scheme services".to_owned());
         }
@@ -82,6 +89,7 @@ impl Service {
         pty_authority_fd: &mut Option<RawFd>,
         log_sink_authority_fd: &mut Option<RawFd>,
         proc_creds_cap_fd: Option<RawFd>,
+        dma_quarantine_cap: Option<OwnedFd>,
     ) {
         let mut command = Command::new(&self.cmd);
         command.args(self.args.iter().map(|arg| subst_env(arg)));
@@ -124,6 +132,10 @@ impl Service {
                 unsafe { pass_fd(&mut command, "PROC_CREDS_CAP_FD", fd) };
             }
         }
+        command.env_remove("DMA_QUARANTINE_CAP_FD");
+        if let Some(cap) = &dma_quarantine_cap {
+            unsafe { pass_fd(&mut command, "DMA_QUARANTINE_CAP_FD", cap.as_raw_fd()) };
+        }
 
         if let Some(priority) = self.priority {
             unsafe {
@@ -150,6 +162,7 @@ impl Service {
                 return;
             }
         };
+        drop(dma_quarantine_cap);
         drop(write_pipe);
         if let Some(fd) = handed_pty_authority {
             unsafe { libc::close(fd) };

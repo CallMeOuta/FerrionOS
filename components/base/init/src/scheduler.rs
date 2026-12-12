@@ -102,11 +102,25 @@ fn run(unit: &mut Unit, config: &mut InitConfig) {
                     service.cmd,
                 );
             }
+            let quarantine = if service.dma_quarantine_capability {
+                if unit.id.0 != "40_hwd.service" {
+                    eprintln!("init: invalid DMA quarantine recipient {}", unit.id.0);
+                    return;
+                }
+                let Some(cap) = config.dma_quarantine_cap_fd.take() else {
+                    eprintln!("init: DMA quarantine capability is unavailable");
+                    return;
+                };
+                Some(cap)
+            } else {
+                None
+            };
             service.spawn(
                 &config.envs,
                 &mut config.pty_authority_fd,
                 &mut config.log_sink_authority_fd,
                 config.proc_creds_cap_fd,
+                quarantine,
             );
         }
         UnitKind::Target {} => {

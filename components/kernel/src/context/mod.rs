@@ -49,6 +49,7 @@ mod arch;
 
 /// Context struct
 pub mod context;
+pub(crate) mod dma;
 
 /// Context switch function
 pub mod switch;

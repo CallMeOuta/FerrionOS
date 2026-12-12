@@ -140,16 +140,48 @@ fn find_device() -> Result<Address, Failure> {
 }
 
 fn channel(address: Address) -> Result<Fd, Failure> {
-    if let Some(fd) = std::env::var("PCID_CLIENT_CHANNEL")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-    {
-        return Ok(Fd::new(fd));
+    if let Some(value) = std::env::var_os("PCID_CLIENT_CHANNEL") {
+        let Some(raw) = value.to_str().and_then(|text| text.parse::<usize>().ok()) else {
+            return fail("invalid PCID_CLIENT_CHANNEL");
+        };
+        let channel = Fd::new(raw);
+        channel.fcntl(syscall::F_SETFD, flag::O_CLOEXEC as usize)?;
+        return Ok(channel);
     }
-    Ok(open(
+    let channel = open(
         &format!("/scheme/pci/{}/channel", address.channel_name()),
         flag::O_RDWR,
-    )?)
+    )?;
+    enable_device(&channel)?;
+    Ok(channel)
+}
+
+fn enable_device(channel: &Fd) -> Result<(), Failure> {
+    const ENABLE_DEVICE: [u8; 4] = 0u32.to_le_bytes();
+    const ENABLED_DEVICE: [u8; 4] = 0u32.to_le_bytes();
+    const LENGTH: [u8; 8] = (ENABLED_DEVICE.len() as u64).to_le_bytes();
+    const FRAME_LEN: usize = LENGTH.len() + ENABLED_DEVICE.len();
+
+    if channel.write(&ENABLE_DEVICE)? != ENABLE_DEVICE.len() {
+        return fail("short pcid EnableDevice request");
+    }
+    let mut frame = [0; FRAME_LEN];
+    let mut filled = 0;
+    for _ in 0..FRAME_LEN {
+        let count = channel.read(&mut frame[filled..])?;
+        if count == 0 {
+            return fail("incomplete pcid EnableDevice reply");
+        }
+        filled += count;
+        if filled == FRAME_LEN {
+            break;
+        }
+    }
+    let (length, response) = frame.split_at(LENGTH.len());
+    if length != LENGTH || response != ENABLED_DEVICE {
+        return fail("unexpected pcid EnableDevice reply");
+    }
+    Ok(())
 }
 
 struct Registers(*mut u32);

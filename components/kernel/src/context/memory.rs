@@ -17,7 +17,10 @@ use smallvec::SmallVec;
 use syscall::{error::*, flag::MapFlags, GrantFlags, MunmapFlags, NumaMemoryPolicy};
 
 use crate::{
-    context::file::LockedFileDescription,
+    context::{
+        dma::{PendingCloseAcks, QuarantinedFrames},
+        file::{InternalFlags, LockedFileDescription},
+    },
     cpu_set::LogicalCpuSet,
     memory::{
         deallocate_contiguous, deallocate_frame, get_page_info, init_frame, the_zeroed_frame,
@@ -40,7 +43,7 @@ fn defer_user_table_free(table_phys: rmm::PhysicalAddress, flusher: &mut impl Ge
         info.promote_unreferenced_to_one(),
         "page-table frame must be allocated and unreferenced"
     );
-    flusher.queue(table_frame, None, TlbShootdownActions::FREE);
+    flusher.free_table(table_frame);
 }
 
 fn prot_accessible(flags: MapFlags) -> bool {
@@ -97,7 +100,15 @@ impl UnmapResult {
         self.file_desc.is_some() || self.external_unpin.is_some()
     }
 
-    pub fn unmap(mut self, token: &mut CleanLockToken) -> Result<()> {
+    pub fn unmap(self, token: &mut CleanLockToken) -> Result<()> {
+        self.unmap_inner(None, token)
+    }
+
+    fn unmap_inner(
+        mut self,
+        mut dropping: Option<&mut PendingCloseAcks>,
+        token: &mut CleanLockToken,
+    ) -> Result<()> {
         if let Some(ExternalUnpin {
             address_space,
             src_span,
@@ -129,16 +140,31 @@ impl UnmapResult {
         // TODO: This is not ideal, the lock must be held until try_close(), however that would break borrowing rules.
         // Proper unmap operation would be a recursive operation, since closing a file can trigger another unmap().
         // We should refactor Result of munmap() to handle unmap and closing files recursively.
-        let (scheme_res, number) = {
+        let (scheme_res, number, dma_channel) = {
             let desc = description.write(token.token());
-            (desc.scheme_ref.upgrade(), desc.number)
+            (
+                desc.scheme_ref.upgrade(),
+                desc.number,
+                desc.internal_flags.contains(InternalFlags::DMA_QUARANTINE),
+            )
         };
 
-        let funmap_result = scheme_res
-            .and_then(|scheme| scheme.kfunmap(number, base_offset, self.size, self.flags, token));
+        if dma_channel
+            && Arc::strong_count(&description) > 1
+            && let Ok(KernelSchemes::User(user)) = &scheme_res
+        {
+            user.track_dma_close(number, false, dropping.as_deref_mut(), token);
+        }
+        let funmap_result = if dma_channel && dropping.is_some() {
+            Ok(())
+        } else {
+            scheme_res.and_then(|scheme| {
+                scheme.kfunmap(number, base_offset, self.size, self.flags, token)
+            })
+        };
 
         if let Some(fd) = Arc::into_inner(description) {
-            fd.into_inner().try_close(token)?;
+            fd.into_inner().try_close_with_pending(dropping, token)?;
         }
         funmap_result?;
 
@@ -215,6 +241,7 @@ impl AddrSpaceWrapper {
 pub struct AddrSpace {
     pub table: Table,
     pub grants: UserGrants,
+    pub(crate) pending_close_acks: PendingCloseAcks,
     /// Lowest offset for mmap invocations where the user has not already specified the offset
     /// (using MAP_FIXED/MAP_FIXED_NOREPLACE). Cf. Linux's `/proc/sys/vm/mmap_min_addr`, but with
     /// the exception that we have a memory safe kernel which doesn't have to protect itself
@@ -276,6 +303,7 @@ impl AddrSpaceWrapper {
                     &mut NopFlusher,
                     CopyMappingsMode::Owned {
                         cow_file_ref: cow_file_ref.clone(),
+                        eager: grant_info.dma_exposed,
                     },
                 )?,
                 // TODO: Merge Allocated and AllocatedShared, and make CopyMappingsMode a field?
@@ -681,6 +709,7 @@ impl AddrSpace {
 
         Ok(Self {
             grants: UserGrants::new(),
+            pending_close_acks: PendingCloseAcks::default(),
             table: Table { utable },
             mmap_min: MMAP_MIN_DEFAULT,
         })
@@ -866,12 +895,43 @@ impl AddrSpace {
         this.inner_drop(token);
         unsafe {
             core::ptr::drop_in_place(&mut this.grants);
+            core::ptr::drop_in_place(&mut this.pending_close_acks);
             core::ptr::drop_in_place(&mut this.table);
         }
     }
 
     fn inner_drop(&mut self, token: &mut CleanLockToken) {
-        for mut grant in core::mem::take(&mut self.grants).into_iter() {
+        let mut grants = core::mem::take(&mut self.grants);
+        if grants.dma_exposed_grant_count != 0 {
+            for (base, info) in grants.inner.extract_if(.., |_, info| !info.dma_exposed) {
+                let mut grant = Grant { base, info };
+                grant.info.unpin();
+                let res = grant.unmap(&mut self.table.utable, &mut NopFlusher);
+                let _ = res.unmap_inner(Some(&mut self.pending_close_acks), token);
+            }
+            assert_eq!(grants.inner.len(), grants.dma_exposed_grant_count);
+            let mut needs_quarantine = self.pending_close_acks.is_pending();
+            if !needs_quarantine {
+                for file in grants.inner.values().filter_map(GrantInfo::file_ref) {
+                    let desc = file.description.read(token.token());
+                    if desc.internal_flags.contains(InternalFlags::DMA_QUARANTINE) {
+                        needs_quarantine = true;
+                        break;
+                    }
+                }
+            }
+            if needs_quarantine {
+                let mut frames = QuarantinedFrames::default();
+                for mut grant in grants.into_iter() {
+                    grant.info.unpin();
+                    let res = grant.unmap(&mut self.table.utable, &mut frames);
+                    let _ = res.unmap_inner(Some(&mut self.pending_close_acks), token);
+                }
+                self.pending_close_acks.hold(frames, token);
+                return;
+            }
+        }
+        for mut grant in grants.into_iter() {
             // Unpinning the grant is allowed, because pinning only occurs in UserScheme calls to
             // prevent unmapping the mapped range twice (which would corrupt only the scheme
             // provider), but it won't be able to double free any range after this address space
@@ -884,7 +944,7 @@ impl AddrSpace {
             // the underlying pages (and send some funmaps).
             let res = { grant.unmap(&mut self.table.utable, &mut NopFlusher) };
 
-            let _ = res.unmap(token);
+            let _ = res.unmap_inner(Some(&mut self.pending_close_acks), token);
         }
     }
 }
@@ -916,6 +976,7 @@ impl Deref for AddrSpaceSwitchReadGuard {
 
 #[derive(Debug)]
 pub struct UserGrants {
+    dma_exposed_grant_count: usize,
     // Using a BTreeMap for its range method.
     inner: BTreeMap<Page, GrantInfo>,
     // Holes ordered by memory address for merging adjacent holes
@@ -1034,6 +1095,7 @@ impl UserGrants {
 
         Self {
             inner: BTreeMap::new(),
+            dma_exposed_grant_count: 0,
             holes_by_addr,
             holes_by_size,
         }
@@ -1068,6 +1130,22 @@ impl UserGrants {
             .next_back()
             .filter(|(base, info)| (**base..base.next_by(info.page_count)).contains(&page))
             .map(|(base, info)| (*base, info))
+    }
+
+    pub(crate) fn expose_dma(&mut self, page: Page) -> Result<()> {
+        let (&base, info) = self
+            .inner
+            .range_mut(..=page)
+            .next_back()
+            .ok_or(Error::new(ENOENT))?;
+        if page >= base.next_by(info.page_count) {
+            return Err(Error::new(ENOENT));
+        }
+        if !info.dma_exposed {
+            info.dma_exposed = true;
+            self.dma_exposed_grant_count += 1;
+        }
+        Ok(())
     }
 
     /// Returns an iterator over all grants that occupy some part of the
@@ -1246,6 +1324,9 @@ impl UserGrants {
             core::mem::forget(self.inner.remove(&after_base));
         }
 
+        if grant.info.dma_exposed {
+            self.dma_exposed_grant_count += 1;
+        }
         self.inner.insert(grant.base, grant.info);
     }
 
@@ -1256,6 +1337,10 @@ impl UserGrants {
 
         if (base..base.next_by(info.page_count())).contains(&page) {
             let (base, info) = cursor.remove_prev().unwrap();
+            if info.dma_exposed {
+                assert!(self.dma_exposed_grant_count > 0);
+                self.dma_exposed_grant_count -= 1;
+            }
             self.unreserve(base, info.page_count());
             Some(Grant { base, info })
         } else {
@@ -1279,6 +1364,7 @@ impl UserGrants {
 #[derive(Debug)]
 pub struct GrantInfo {
     page_count: usize,
+    dma_exposed: bool,
     flags: PageFlags<RmmA>,
     // TODO: Rename to unmapped?
     mapped: bool,
@@ -1351,6 +1437,7 @@ impl Grant {
             base,
             info: GrantInfo {
                 page_count: 1,
+                dma_exposed: false,
                 flags,
                 mapped: true,
                 provider: Provider::Allocated {
@@ -1398,6 +1485,7 @@ impl Grant {
             base: page,
             info: GrantInfo {
                 page_count: 1,
+                dma_exposed: false,
                 flags,
                 mapped: true,
                 provider: Provider::AllocatedShared {
@@ -1441,6 +1529,7 @@ impl Grant {
             base: span.base,
             info: GrantInfo {
                 page_count: span.count,
+                dma_exposed: false,
                 flags,
                 mapped: true,
                 provider: Provider::PhysBorrowed { base: phys },
@@ -1504,6 +1593,7 @@ impl Grant {
             base: span.base,
             info: GrantInfo {
                 page_count: span.count,
+                dma_exposed: true,
                 flags,
                 mapped: true,
                 provider: Provider::Allocated {
@@ -1549,6 +1639,7 @@ impl Grant {
             base: span.base,
             info: GrantInfo {
                 page_count: span.count,
+                dma_exposed: false,
                 flags,
                 mapped: true,
                 provider: if shared {
@@ -1580,6 +1671,7 @@ impl Grant {
             base: dst_base,
             info: GrantInfo {
                 page_count: src_info.page_count,
+                dma_exposed: false,
                 flags: src_info.flags,
                 mapped: true,
                 provider: Provider::External {
@@ -1753,6 +1845,7 @@ impl Grant {
             base: span.base,
             info: GrantInfo {
                 page_count: span.count,
+                dma_exposed: false,
                 mapped: true,
                 flags: new_flags,
                 provider: Provider::FmapBorrowed {
@@ -1946,6 +2039,7 @@ impl Grant {
             base: dst_base,
             info: GrantInfo {
                 page_count,
+                dma_exposed: false,
                 flags,
                 mapped: true,
                 provider: Provider::External {
@@ -1968,6 +2062,45 @@ impl Grant {
         mode: CopyMappingsMode,
     ) -> Result<Grant, Enomem> {
         match mode {
+            CopyMappingsMode::Owned { eager: true, .. } => {
+                let result = unsafe {
+                    src_mapper.try_remap_range_with_full(
+                        src_base.start_address(),
+                        src_base.next_by(page_count).start_address(),
+                        |phys, flags| Some((phys, flags)),
+                        |virt, phys, _| {
+                            let frame = RaiiFrame::allocate()?;
+                            copy_frame_to_frame_directly(frame.get(), Frame::containing(phys));
+                            let index = Page::containing_address(virt).offset_from(src_base);
+                            let dst = dst_base.next_by(index).start_address();
+                            dst_mapper
+                                .map_phys(dst, frame.get().base(), flags, 0)
+                                .ok_or(Enomem)?
+                                .ignore();
+                            dst_flusher.queue(frame.take(), None, TlbShootdownActions::NEW_MAPPING);
+                            Ok(core::ops::ControlFlow::Continue(()))
+                        },
+                    )
+                };
+                if let Err(err) = result {
+                    unsafe {
+                        dst_mapper.unmap_range(
+                            dst_base.start_address(),
+                            dst_base.next_by(page_count).start_address(),
+                            |_, phys, level, _| {
+                                assert_eq!(level, 0);
+                                dst_flusher.queue(
+                                    Frame::containing(phys),
+                                    None,
+                                    TlbShootdownActions::FREE,
+                                );
+                            },
+                            None::<fn(rmm::PhysicalAddress)>,
+                        );
+                    }
+                    return Err(err);
+                }
+            }
             CopyMappingsMode::Owned { .. } => {
                 let start = src_base.start_address();
                 let end = src_base.next_by(page_count).start_address();
@@ -2164,10 +2297,11 @@ impl Grant {
             base: dst_base,
             info: GrantInfo {
                 page_count,
+                dma_exposed: false,
                 flags,
                 mapped: true,
                 provider: match mode {
-                    CopyMappingsMode::Owned { cow_file_ref } => Provider::Allocated {
+                    CopyMappingsMode::Owned { cow_file_ref, .. } => Provider::Allocated {
                         cow_file_ref,
                         phys_contiguous: false,
                     },
@@ -2456,6 +2590,7 @@ impl Grant {
         let before_grant = before_span.map(|span| Grant {
             base: span.base,
             info: GrantInfo {
+                dma_exposed: self.info.dma_exposed,
                 flags: self.info.flags,
                 mapped: self.info.mapped,
                 page_count: span.count,
@@ -2513,6 +2648,7 @@ impl Grant {
         let after_grant = after_span.map(|span| Grant {
             base: span.base,
             info: GrantInfo {
+                dma_exposed: self.info.dma_exposed,
                 flags: self.info.flags,
                 mapped: self.info.mapped,
                 page_count: span.count,
@@ -2640,6 +2776,9 @@ impl GrantInfo {
     }
 
     pub fn can_be_merged_if_adjacent(&self, with: &Self) -> bool {
+        if self.dma_exposed || with.dma_exposed {
+            return false;
+        }
         if self.mapped != with.mapped || self.flags.data() != with.flags.data() {
             return false;
         }
@@ -3383,13 +3522,20 @@ pub fn handle_notify_files(notify_files: UnmapVec, token: &mut CleanLockToken) {
 }
 
 pub enum CopyMappingsMode {
-    Owned { cow_file_ref: Option<GrantFileRef> },
+    Owned {
+        cow_file_ref: Option<GrantFileRef>,
+        eager: bool,
+    },
     Borrowed,
 }
 
 // TODO: Check if polymorphism is worth it in terms of code size performance penalty vs optimized
 // away checks.
 pub trait GenericFlusher {
+    fn free_table(&mut self, frame: Frame) {
+        self.queue(frame, None, TlbShootdownActions::FREE);
+    }
+
     // TODO: Don't require a frame unless FREE, require Page otherwise
     fn queue(
         &mut self,
@@ -3411,30 +3557,24 @@ impl GenericFlusher for NopFlusher {
         }
     }
 }
-fn handle_free_action(base: Frame, phys_contiguous_count: Option<NonZeroUsize>) {
+pub(super) fn handle_free_action(base: Frame, phys_contiguous_count: Option<NonZeroUsize>) {
     if let Some(count) = phys_contiguous_count {
         let count = count.get();
-        let mut all_unreferenced = true;
+        let mut run_start = None;
 
         for i in 0..count {
             let new_rc = get_page_info(base.next_by(i))
                 .expect("phys_contiguous frames all need PageInfos")
                 .remove_ref();
-            if new_rc.is_some() {
-                all_unreferenced = false;
+            if new_rc.is_none() {
+                run_start.get_or_insert(i);
+            } else if let Some(start) = run_start.take() {
+                unsafe { deallocate_contiguous(base.next_by(start), i - start) };
             }
         }
 
-        if all_unreferenced {
-            unsafe { deallocate_contiguous(base, count) };
-        } else {
-            for i in 0..count {
-                let frame = base.next_by(i);
-                let info = get_page_info(frame).expect("phys_contiguous frames all need PageInfos");
-                if info.refcount().is_none() {
-                    unsafe { deallocate_frame(frame) };
-                }
-            }
+        if let Some(start) = run_start {
+            unsafe { deallocate_contiguous(base.next_by(start), count - start) };
         }
     } else {
         let Some(info) = get_page_info(base) else {

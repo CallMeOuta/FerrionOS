@@ -6,13 +6,10 @@
 //! The kernel validates paths and file descriptors before they are passed to schemes,
 //! also stripping the scheme identifier of paths if necessary.
 
-use alloc::{
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::{sync::Arc, vec::Vec};
 use core::{
     str,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use hashbrown::hash_map::{self, DefaultHashBuilder, HashMap};
 use spin::Once;
@@ -25,9 +22,9 @@ use syscall::{
 use crate::{
     context::{
         self,
+        dma::QuarantineTable,
         file::{FileDescription, InternalFlags, KernelSchemeRef, LockedFileDescription},
         memory::AddrSpaceWrapper,
-        ContextLock,
     },
     sync::{CleanLockToken, LockToken, RwLock, L0, L1},
     syscall::usercopy::{UserSliceRo, UserSliceRw, UserSliceWo},
@@ -162,8 +159,12 @@ impl<T> HandleMap<T> {
 
 enum Handle {
     SchemeCreationCapability,
+    DmaQuarantineSchemeCreationCapability { used: bool },
     Scheme(KernelSchemes),
 }
+
+static QUARANTINE_CAP_MINTED: AtomicBool = AtomicBool::new(false);
+const SCHEME_SOCKET_CALL_CLOSE_ACK: u64 = 1;
 
 // TODO: Depending on whether we actually want to expose scheme IDs to userspace, a faster way
 // could be to just take the static scheme ID or pointer of Weak<UserInner> and use that directly.
@@ -239,28 +240,28 @@ impl SchemeList {
     }
 
     /// Create a new scheme.
-    fn insert(&self, context: Weak<ContextLock>, token: &mut CleanLockToken) -> Result<SchemeId> {
+    fn insert(
+        &self,
+        make_handle: impl FnOnce(SchemeId) -> Handle,
+        token: &mut CleanLockToken,
+    ) -> Result<SchemeId> {
         let mut handles = handles().write(token.token());
-        let id = loop {
+        for _ in 0..SCHEME_MAX_SCHEMES {
             let mut id = SCHEME_LIST_NEXT_ID.fetch_add(1, Ordering::Relaxed);
 
             if id >= SCHEME_MAX_SCHEMES {
-                id = 1;
-                SCHEME_LIST_NEXT_ID.store(id, Ordering::Relaxed);
+                id = MAX_GLOBAL_SCHEMES;
+                SCHEME_LIST_NEXT_ID.store(id + 1, Ordering::Relaxed);
             }
 
             let id = SchemeId(id);
 
             if !handles.contains_key(&id) {
-                break id;
+                assert!(handles.insert(id, make_handle(id)).is_none());
+                return Ok(id);
             }
-        };
-
-        let root_id = SchemeId(SCHEME_LIST_ID.load(Ordering::Relaxed));
-        let inner = Arc::new(UserInner::new(root_id, id, context));
-        let new_scheme = Handle::Scheme(KernelSchemes::User(UserScheme::new(inner)));
-        assert!(handles.insert(id, new_scheme).is_none());
-        Ok(id)
+        }
+        Err(Error::new(ENFILE))
     }
 
     /// Remove a scheme
@@ -297,20 +298,18 @@ impl KernelScheme for SchemeList {
             .get(&scheme_id)
             .ok_or(Error::new(EBADF))?
         {
-            Handle::Scheme(KernelSchemes::User(UserScheme { inner })) => {
-                Some(Arc::downgrade(inner))
-            }
-            Handle::SchemeCreationCapability => None,
+            Handle::Scheme(KernelSchemes::User(UserScheme { inner })) => Some(Arc::clone(inner)),
+            Handle::SchemeCreationCapability
+            | Handle::DmaQuarantineSchemeCreationCapability { .. } => None,
             _ => return Err(Error::new(EBADF)),
         };
         if let Some(inner) = inner_opt {
             let params = unsafe { user_buf.read_exact::<NewFdParams>()? };
-            let internal_flags =
-                InternalFlags::from_extra0(params.internal_flags).ok_or(Error::new(EINVAL))?;
+            let internal_flags = inner.internal_flags(params.internal_flags)?;
 
             return Ok(OpenResult::External(FileDescription::try_new_locked(
                 params.offset,
-                KernelSchemeRef::User(inner),
+                KernelSchemeRef::User(Arc::downgrade(&inner)),
                 params.number,
                 params.flags as u32,
                 internal_flags,
@@ -318,20 +317,53 @@ impl KernelScheme for SchemeList {
             )?));
         }
 
-        const EXPECTED: &[u8] = b"create-scheme";
-        let mut buf = [0u8; EXPECTED.len()];
-
-        if user_buf.copy_common_bytes_to_slice(&mut buf)? < EXPECTED.len() || buf != *EXPECTED {
-            return Err(Error::new(EINVAL));
-        }
-
         if caller.uid != 0 {
             return Err(Error::new(EACCES));
         };
 
+        const MINT: &[u8] = b"create-quarantine-cap";
+        const CREATE: &[u8] = b"create-scheme";
+        let mut buf = [0u8; MINT.len()];
+        if user_buf.len() > buf.len() {
+            return Err(Error::new(EINVAL));
+        }
+        let len = user_buf.copy_common_bytes_to_slice(&mut buf)?;
+        let command = &buf[..len];
+        let allow_dma_quarantine = {
+            let mut handles = handles().write(token.token());
+            match handles.get_mut(&scheme_id).ok_or(Error::new(EBADF))? {
+                Handle::SchemeCreationCapability if command == MINT => {
+                    if QUARANTINE_CAP_MINTED.swap(true, Ordering::AcqRel) {
+                        return Err(Error::new(EEXIST));
+                    }
+                    drop(handles);
+                    let cap = self.insert(
+                        |_| Handle::DmaQuarantineSchemeCreationCapability { used: false },
+                        token,
+                    )?;
+                    return Ok(OpenResult::SchemeLocal(cap.get(), InternalFlags::empty()));
+                }
+                Handle::SchemeCreationCapability if command == CREATE => false,
+                Handle::DmaQuarantineSchemeCreationCapability { used } if command == CREATE => {
+                    if core::mem::replace(used, true) {
+                        return Err(Error::new(EEXIST));
+                    }
+                    true
+                }
+                _ => return Err(Error::new(EINVAL)),
+            }
+        };
         let context = Arc::downgrade(&context::current());
-
-        let scheme_id = self.insert(context, token)?;
+        let quarantine = allow_dma_quarantine
+            .then(QuarantineTable::try_new)
+            .transpose()?;
+        let scheme_id = self.insert(
+            |id| {
+                let inner = Arc::new(UserInner::new(self.id(), id, context, quarantine));
+                Handle::Scheme(KernelSchemes::User(UserScheme::new(inner)))
+            },
+            token,
+        )?;
         Ok(OpenResult::SchemeLocal(
             scheme_id.get(),
             InternalFlags::empty(),
@@ -339,8 +371,14 @@ impl KernelScheme for SchemeList {
     }
 
     // TODO: remove?
-    fn kfpath(&self, _id: usize, buf: UserSliceWo, _token: &mut CleanLockToken) -> Result<usize> {
-        buf.copy_common_bytes_from_slice("/scheme".as_bytes())
+    fn kfpath(&self, id: usize, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<usize> {
+        let path = match handles().read(token.token()).get(&SchemeId(id)) {
+            Some(Handle::DmaQuarantineSchemeCreationCapability { .. }) => {
+                "/scheme/dma-quarantine-scheme-cap"
+            }
+            _ => "/scheme",
+        };
+        buf.copy_common_bytes_from_slice(path.as_bytes())
     }
 
     fn fevent(
@@ -403,6 +441,13 @@ impl KernelScheme for SchemeList {
     ) -> Result<usize> {
         let [id]: [usize; 1] = fds.try_into().map_err(|_| Error::new(EINVAL))?;
         let inner = self.get_user_inner(id, token).ok_or(Error::new(EBADF))?;
+
+        if let [SCHEME_SOCKET_CALL_CLOSE_ACK, number] = metadata {
+            let table = inner.quarantined_closes.as_ref().ok_or(Error::new(EPERM))?;
+            let number = usize::try_from(*number).map_err(|_| Error::new(EINVAL))?;
+            table.acknowledge(number, token)?;
+            return Ok(0);
+        }
 
         // TODO: "verb"?
         if metadata.first().copied() != Some(0) {

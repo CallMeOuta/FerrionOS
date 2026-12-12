@@ -41,12 +41,16 @@ pub fn resource(token: &mut CleanLockToken) -> Result<Vec<u8>> {
         descriptions_dropped_unclosed: {descriptions_dropped_unclosed}\n\
         descriptions_dropped_scheme_gone: {descriptions_dropped_scheme_gone}\n\
         file_table_leases_dropped_unreleased: {file_table_leases_dropped_unreleased}\n\
+        quarantined_dma_frames: {}\n\
+        dma_quarantine_overflow_frames: {}\n\
         idling_cpu_count: {idling_cpu}\n\
         pipe_subcribers: {pipe_subs}\n\
         timeout_subscribers: {timeout_subs}\n",
         get_cpu_stats(),
         get_irq_stats(),
         get_contexts_count(),
+        crate::context::dma::quarantined_frames(),
+        crate::context::dma::overflow_frames(),
     );
 
     Ok(res.into_bytes())

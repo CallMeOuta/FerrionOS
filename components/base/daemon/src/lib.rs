@@ -64,20 +64,46 @@ impl Daemon {
         self.write_pipe.write_all(&[0]).unwrap();
     }
 
+    fn spawn_with_notify(cmd: &mut Command) -> io::Result<io::PipeReader> {
+        let (read_pipe, write_pipe) = io::pipe()?;
+        unsafe { pass_fd(cmd, "INIT_NOTIFY", write_pipe.as_raw_fd()) };
+        cmd.spawn()?;
+        Ok(read_pipe)
+    }
+
+    pub fn spawn_checked(mut cmd: Command, timeout_ms: i32) -> io::Result<()> {
+        assert!(timeout_ms > 0);
+        let mut read_pipe = Self::spawn_with_notify(&mut cmd)?;
+        drop(cmd);
+        let mut notify = libc::pollfd {
+            fd: read_pipe.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        match unsafe { libc::poll(&mut notify, 1, timeout_ms) } {
+            -1 => return Err(io::Error::last_os_error()),
+            0 => return Err(io::ErrorKind::TimedOut.into()),
+            _ => {}
+        }
+        let mut status = [0];
+        match read_pipe.read(&mut status)? {
+            1 if status == [0] => Ok(()),
+            0 => Err(io::ErrorKind::UnexpectedEof.into()),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
     /// Executes `Command` as a child process.
     // FIXME remove once the service spawning of hwd and pcid-spawner is moved to init
     #[deprecated]
     pub fn spawn(mut cmd: Command) {
-        let (mut read_pipe, write_pipe) = io::pipe().unwrap();
-
-        unsafe { pass_fd(&mut cmd, "INIT_NOTIFY", write_pipe.as_raw_fd()) };
-
-        if let Err(err) = cmd.spawn() {
-            eprintln!("daemon: failed to execute {cmd:?}: {err}");
-            return;
-        }
-
-        drop(write_pipe);
+        let mut read_pipe = match Self::spawn_with_notify(&mut cmd) {
+            Ok(pipe) => pipe,
+            Err(err) => {
+                eprintln!("daemon: failed to execute {cmd:?}: {err}");
+                return;
+            }
+        };
         let mut data = [0];
         match read_pipe.read_exact(&mut data) {
             Ok(()) => {}

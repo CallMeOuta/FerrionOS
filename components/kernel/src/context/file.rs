@@ -4,6 +4,7 @@ use crate::{
     context::{
         self,
         context::{FdTbl, LockedFdTbl},
+        dma::PendingCloseAcks,
         ContextLock,
     },
     event,
@@ -199,6 +200,7 @@ bitflags! {
     pub struct InternalFlags: u32 {
         const POSITIONED = 1 << 0;
         const NOTIFY_ON_NEXT_DETACH = 1 << 1;
+        const DMA_QUARANTINE = 1 << 2;
     }
 }
 impl FileDescription {
@@ -304,19 +306,19 @@ impl FileDescription {
     }
 }
 impl InternalFlags {
-    pub fn from_extra0(fl: u8) -> Option<Self> {
-        Some(
-            NewFdFlags::from_bits(fl)?
-                .iter()
-                .map(|fd| {
-                    if fd == NewFdFlags::POSITIONED {
-                        Self::POSITIONED
-                    } else {
-                        Self::empty()
-                    }
-                })
-                .collect(),
-        )
+    pub fn from_extra0(fl: u8, allow_dma_quarantine: bool) -> Option<Self> {
+        static IGNORED_QUARANTINE_LOGGED: AtomicBool = AtomicBool::new(false);
+        let flags = NewFdFlags::from_bits(fl)?;
+        let mut result = Self::empty();
+        result.set(Self::POSITIONED, flags.contains(NewFdFlags::POSITIONED));
+        if flags.contains(NewFdFlags::DMA_QUARANTINE) {
+            if allow_dma_quarantine {
+                result.insert(Self::DMA_QUARANTINE);
+            } else if !IGNORED_QUARANTINE_LOGGED.swap(true, Ordering::Relaxed) {
+                warn!("Ignoring DMA quarantine request from an unauthorized scheme");
+            }
+        }
+        Some(result)
     }
 }
 
@@ -364,7 +366,15 @@ pub fn release_user_detach_slot(desc: &Arc<LockedFileDescription>, token: &mut L
 impl FileDescription {
     /// Try closing a file, although at this point the description will be destroyed anyway, if
     /// doing so fails.
-    pub fn try_close(mut self, token: &mut CleanLockToken) -> Result<()> {
+    pub fn try_close(self, token: &mut CleanLockToken) -> Result<()> {
+        self.try_close_with_pending(None, token)
+    }
+
+    pub(crate) fn try_close_with_pending(
+        mut self,
+        dropping: Option<&mut PendingCloseAcks>,
+        token: &mut CleanLockToken,
+    ) -> Result<()> {
         let close_slot = core::mem::replace(&mut self.close_slot, UserTodoSlot::empty());
         let scheme = match self.scheme_ref.upgrade() {
             Ok(scheme) => scheme,
@@ -380,6 +390,9 @@ impl FileDescription {
                 if !user.is_daemon_alive() {
                     self._live.state = CloseState::SchemeGone;
                     return Ok(());
+                }
+                if self.internal_flags.contains(InternalFlags::DMA_QUARANTINE) {
+                    user.track_dma_close(self.number, true, dropping, token);
                 }
                 self._live.state = CloseState::Closed;
                 user.close_with_slot(self.number, close_slot, token)
@@ -410,6 +423,12 @@ impl FileDescriptor {
                 KernelSchemeRef::User(ref weak) => UserTodoSlot::from_committed(Weak::clone(weak)),
                 _ => UserTodoSlot::empty(),
             };
+            if internal_flags.contains(InternalFlags::DMA_QUARANTINE)
+                && Arc::strong_count(&self.description) > 1
+                && let Ok(KernelSchemes::User(user)) = scheme_ref.upgrade()
+            {
+                user.track_dma_close(number, false, None, token);
+            }
             if let Ok(scheme) = scheme_ref.upgrade()
                 && internal_flags.contains(InternalFlags::NOTIFY_ON_NEXT_DETACH)
             {

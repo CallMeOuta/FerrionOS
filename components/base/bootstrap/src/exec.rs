@@ -194,6 +194,10 @@ pub fn main() -> ! {
     let proc_creds_raw = proc_creds_fd.as_raw_fd();
     let init_cap_raw = init_cap_fd.as_raw_fd();
 
+    let dma_quarantine_cap = scheme_creation_cap
+        .dup_into_upper(b"create-quarantine-cap")
+        .expect("failed to create DMA quarantine capability");
+    let dma_quarantine_raw = dma_quarantine_cap.as_raw_fd();
     let scheme_creation_cap_dup = scheme_creation_cap
         .dup(b"")
         .expect("failed to dup scheme creation cap");
@@ -211,6 +215,8 @@ pub fn main() -> ! {
             drop(FdGuard::new(pty_auth_raw));
             drop(FdGuard::new(proc_creds_raw));
             drop(FdGuard::new(init_cap_raw));
+            redox_rt::sys::close(dma_quarantine_raw)
+                .expect("failed to close DMA quarantine capability in initnsmgr");
             let mut schemes = HashMap::default();
             for (scheme, fd) in kernel_schemes.0.into_iter() {
                 schemes.insert(scheme.as_str().to_string(), Arc::new(fd));
@@ -279,6 +285,18 @@ pub fn main() -> ! {
     let _ = proc_creds_fd.take();
     let proc_creds_env = alloc::format!("INIT_PROC_CREDS_CAP={proc_creds_init_fd}");
     envs.push(proc_creds_env.as_bytes());
+
+    let dma_quarantine_init_fd = redox_rt::sys::fdcntl(
+        dma_quarantine_cap.as_raw_fd(),
+        Some(5),
+        syscall::FileTableVerb::Move,
+        0,
+    )
+    .expect("failed to move DMA quarantine capability for init");
+    assert_eq!(dma_quarantine_init_fd, 5);
+    let _ = dma_quarantine_cap.take();
+    let dma_quarantine_env = alloc::format!("INIT_DMA_QUARANTINE_CAP={dma_quarantine_init_fd}");
+    envs.push(dma_quarantine_env.as_bytes());
 
     let exe_path = "/scheme/initfs/bin/init";
     let exe_reference = "bin/init";

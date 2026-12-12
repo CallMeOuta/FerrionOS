@@ -49,19 +49,18 @@ fn exit_context(
     context_lock: Arc<RwLock<crate::sync::L4, context::Context>>,
 ) {
     assert!(context::is_current(&context_lock));
-    let (old_addrspace, old_files, exit_pid, exit_debug_id) = {
+    let (old_files, exit_pid, exit_debug_id) = {
         let mut context = context_lock.write(token.token());
         let exit_pid = context.pid;
         let exit_debug_id = context.debug_id;
         context.files_closed = true;
         let (context, token) = context.token_split();
         let old_files = mem::replace(&mut context.files, Arc::new(LockedFdTbl::ownerless()));
-        let old_addrspace = context.set_addr_space(None, token);
+        context.exiting_addr_space = context.set_addr_space(None, token);
         drop(mem::replace(&mut context.syscall_head, SyscallFrame::Dummy));
         drop(mem::replace(&mut context.syscall_tail, SyscallFrame::Dummy));
-        (old_addrspace, old_files, exit_pid, exit_debug_id)
+        (old_files, exit_pid, exit_debug_id)
     };
-    let addrspace_opt = old_addrspace.and_then(Arc::into_inner);
     let was_oom_victim = crate::memory::is_oom_victim_pid(exit_pid);
     assert!(
         old_files.owners() >= 1,
@@ -71,7 +70,8 @@ fn exit_context(
 
     // Files must be closed while context is valid so that messages can be passed
     close_files.force_close_all(token);
-    if let Some(addrspace) = addrspace_opt {
+    let old_addrspace = context_lock.write(token.token()).exiting_addr_space.take();
+    if let Some(addrspace) = old_addrspace.and_then(Arc::into_inner) {
         addrspace.into_drop(token);
     }
     // TODO: Should status == Status::HardBlocked be handled differently?

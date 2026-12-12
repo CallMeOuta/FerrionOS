@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::os::fd::RawFd;
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::{env, fs, io};
 
@@ -58,6 +58,7 @@ struct InitConfig {
     pty_authority_fd: Option<RawFd>,
     log_sink_authority_fd: Option<RawFd>,
     proc_creds_cap_fd: Option<RawFd>,
+    dma_quarantine_cap_fd: Option<OwnedFd>,
 }
 
 impl InitConfig {
@@ -70,6 +71,8 @@ impl InitConfig {
         };
         let pty_authority_fd = take_init_cap_fd("INIT_PTY_AUTHORITY");
         let proc_creds_cap_fd = take_init_cap_fd("INIT_PROC_CREDS_CAP");
+        let dma_quarantine_cap_fd = take_init_cap_fd("INIT_DMA_QUARANTINE_CAP")
+            .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
 
         Self {
             log_debug,
@@ -79,6 +82,7 @@ impl InitConfig {
             pty_authority_fd,
             log_sink_authority_fd: None,
             proc_creds_cap_fd,
+            dma_quarantine_cap_fd,
         }
     }
 }
@@ -182,6 +186,7 @@ fn main() {
     scheduler
         .schedule_start_and_report_errors(&mut unit_store, UnitId("90_initfs.target".to_owned()));
     scheduler.step(&mut unit_store, &mut init_config);
+    drop(init_config.dma_quarantine_cap_fd.take());
 
     match libredox::call::getns().and_then(|ns| {
         libredox::call::call_wo(

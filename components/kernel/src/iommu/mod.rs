@@ -4,7 +4,7 @@ use core::fmt::{self, Write};
 use spin::Mutex;
 
 use crate::{
-    memory::{deallocate_contiguous, deallocate_frame, get_page_info, Frame, PAGE_SIZE},
+    memory::{deallocate_contiguous, get_page_info, Frame, PAGE_SIZE},
     syscall::error::{Error, Result, EBADF, EBUSY, EINVAL, EIO, ENFILE, ENOENT, ENOMEM, ENOSPC},
 };
 
@@ -446,23 +446,17 @@ pub fn close(slot: usize) {
 }
 
 pub(crate) fn unpin(base: Frame, count: usize) {
-    let mut all_free = true;
+    let mut run_start = None;
     for page in 0..count {
         let info = get_page_info(base.next_by(page)).expect("a pinned frame has a PageInfo");
-        if info.remove_ref().is_some() {
-            all_free = false;
+        if info.remove_ref().is_none() {
+            run_start.get_or_insert(page);
+        } else if let Some(start) = run_start.take() {
+            unsafe { deallocate_contiguous(base.next_by(start), page - start) };
         }
     }
-    if all_free {
-        unsafe { deallocate_contiguous(base, count) };
-        return;
-    }
-    for page in 0..count {
-        let frame = base.next_by(page);
-        let info = get_page_info(frame).expect("a pinned frame has a PageInfo");
-        if info.refcount().is_none() {
-            unsafe { deallocate_frame(frame) };
-        }
+    if let Some(start) = run_start {
+        unsafe { deallocate_contiguous(base.next_by(start), count - start) };
     }
 }
 

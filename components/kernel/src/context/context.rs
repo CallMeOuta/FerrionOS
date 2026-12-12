@@ -174,6 +174,7 @@ pub struct Context {
     /// not yet had its address space changed. Note that these are only for user mappings; kernel
     /// mappings are universal and independent on address spaces or contexts.
     pub addr_space: Option<Arc<AddrSpaceWrapper>>,
+    pub(crate) exiting_addr_space: Option<Arc<AddrSpaceWrapper>>,
     /// The name of the context
     pub name: ArrayString<CONTEXT_NAME_CAPAC>,
     /// The open files in the scheme
@@ -265,6 +266,7 @@ impl Context {
             kfx: AlignedBox::<[u8], { arch::KFX_ALIGN }>::try_zeroed_slice(crate::arch::kfx_size())?,
             kstack,
             addr_space: None,
+            exiting_addr_space: None,
             name: ArrayString::new(),
             files: Arc::new(LockedFdTbl::new(FdTbl::new())),
             files_closed: false,

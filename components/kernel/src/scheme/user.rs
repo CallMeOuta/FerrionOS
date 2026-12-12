@@ -18,6 +18,7 @@ use crate::{
     context::{
         self,
         context::{bulk_insert_fds, HardBlockedReason},
+        dma::{PendingCloseAcks, QuarantineTable},
         file::{FileDescriptor, InternalFlags, LockedFileDescription},
         memory::{
             handle_notify_files, AddrSpace, AddrSpaceWrapper, BorrowedFmapSource, Grant,
@@ -209,6 +210,7 @@ pub struct UserInner {
 
     // TODO: custom packed radix tree data structure
     states: Mutex<L1, StateSlab>,
+    pub(crate) quarantined_closes: Option<QuarantineTable>,
 }
 
 enum State {
@@ -335,7 +337,12 @@ impl ParsedCqe {
 const DEF_ALLOW_DIRECT_SWITCH: bool = true;
 
 impl UserInner {
-    pub fn new(root_id: SchemeId, scheme_id: SchemeId, context: Weak<ContextLock>) -> UserInner {
+    pub fn new(
+        root_id: SchemeId,
+        scheme_id: SchemeId,
+        context: Weak<ContextLock>,
+        quarantined_closes: Option<QuarantineTable>,
+    ) -> UserInner {
         UserInner {
             root_id,
             scheme_id,
@@ -343,7 +350,13 @@ impl UserInner {
             todo: WaitQueue::new(),
             reserved_todo_slots: AtomicUsize::new(0),
             states: Mutex::new(StateSlab::new()),
+            quarantined_closes,
         }
+    }
+
+    pub(crate) fn internal_flags(&self, flags: u8) -> Result<InternalFlags> {
+        InternalFlags::from_extra0(flags, self.quarantined_closes.is_some())
+            .ok_or(Error::new(EINVAL))
     }
 
     pub fn reserve_todo_slots(
@@ -1824,6 +1837,31 @@ impl UserScheme {
         self.inner.context.upgrade().is_some()
     }
 
+    pub(crate) fn track_dma_close(
+        &self,
+        number: usize,
+        closing: bool,
+        dropping: Option<&mut PendingCloseAcks>,
+        token: &mut CleanLockToken,
+    ) {
+        let table = self.inner.quarantined_closes.as_ref().expect("DMA scheme");
+        let pending = table.register(number, closing, token);
+        if let Some(acks) = dropping {
+            acks.track(pending);
+        } else {
+            let current = context::current();
+            let mut guard = current.read(token.token());
+            let (context, token) = guard.token_split();
+            if let Some(space) = context
+                .addr_space
+                .as_ref()
+                .or(context.exiting_addr_space.as_ref())
+            {
+                space.acquire_write(token).pending_close_acks.track(pending);
+            }
+        }
+    }
+
     pub fn close_with_slot(
         &self,
         id: usize,
@@ -1920,10 +1958,7 @@ impl KernelScheme for UserScheme {
         match result? {
             Response::Regular(res, fl, _) => Ok({
                 let fd = res?;
-                OpenResult::SchemeLocal(
-                    fd,
-                    InternalFlags::from_extra0(fl).ok_or(Error::new(EINVAL))?,
-                )
+                OpenResult::SchemeLocal(fd, self.inner.internal_flags(fl)?)
             }),
             Response::Fd(desc) => Ok(OpenResult::External(desc)),
             Response::MultipleFds(_) => Err(Error::new(EIO)),
@@ -2118,10 +2153,7 @@ impl KernelScheme for UserScheme {
         match result? {
             Response::Regular(res, fl, _) => Ok({
                 let fd = res?;
-                OpenResult::SchemeLocal(
-                    fd,
-                    InternalFlags::from_extra0(fl).ok_or(Error::new(EINVAL))?,
-                )
+                OpenResult::SchemeLocal(fd, self.inner.internal_flags(fl)?)
             }),
             Response::Fd(desc) => Ok(OpenResult::External(desc)),
             Response::MultipleFds(_) => Err(Error::new(EIO)),
