@@ -865,6 +865,7 @@ class VM:
     def close(self):
         if threading.current_thread() is not threading.main_thread():
             self._stack.close()
+            self._note_kernel_faults()
             return
         saved = {sig: signal.signal(sig, signal.SIG_IGN) for sig in HANDLED_SIGNALS}
         try:
@@ -872,6 +873,16 @@ class VM:
         finally:
             for sig, handler in saved.items():
                 signal.signal(sig, handler)
+        self._note_kernel_faults()
+
+    def _note_kernel_faults(self):
+        """Records this run's kernel faults once, after the serial reader has stopped."""
+        if not hasattr(self, "lock") or getattr(self, "_kernel_faults_noted", False):
+            return
+        self._kernel_faults_noted = True
+        count = count_kernel_faults(self.text(0))
+        if count:
+            KERNEL_FAULTS.append(f"{count} in {self.out / 'serial.log'}")
 
 
 def firmware_status_lines(frame):
@@ -1963,6 +1974,18 @@ def test_exec_handles(vm, args):
     if problems:
         return False, "; ".join(problems) + f"; see {vm.out}"
     return True, "exec'd and spawned programs (1 and 9 threads, direct exec, ferrion-run, ferrion-scope, system-wide iostat) held only auxv runtime handles"
+
+
+KERNEL_FAULT_RE = re.compile(r"(?m)^CS:[ \t]+0000000000000008[ \t]*\r?$|KERNEL PANIC: |Double fault[ \t]*\r?$")
+KERNEL_FAULTS = []
+
+
+def count_kernel_faults(text):
+    """Counts kernel faults in serial text: x86_64 exception dumps whose saved code segment is the kernel's
+    (CS 0x8), meaning the exception was taken in kernel mode, which the kernel may survive while the test's own
+    output looks ordinary; kernel panics; and double faults. A panic line can follow a shell prompt on the
+    same line, so only the code segment line is anchored."""
+    return len(KERNEL_FAULT_RE.findall(text))
 
 
 def count_null_rip_exceptions(text):
@@ -18697,6 +18720,7 @@ def main():
             trace_lines = 0
             make = ()
             run_args = args
+            KERNEL_FAULTS.clear()
             if name in ("gpu-context", "gpu-submit"):
                 if not any(assignment.startswith("gpu=") for assignment in args.make):
                     make = ("gpu=venus",)
@@ -18780,6 +18804,9 @@ def main():
                     captures = sorted(vm.capture_sources)
                     last_capture = vm.last_capture_source
                     trace_lines = len(vm.trace())
+            if KERNEL_FAULTS and verdict != "INTERRUPTED":
+                verdict = "FAIL"
+                note = f"kernel fault on serial ({'; '.join(KERNEL_FAULTS)}); {note}"
             host["load_average"] = [round(load, 2) for load in os.getloadavg()]
             host["qemu_priority"] = vm.priority if vm is not None else None
             failures += verdict == "FAIL"
