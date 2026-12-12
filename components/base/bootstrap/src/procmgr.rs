@@ -1148,7 +1148,12 @@ impl<'a> ProcScheme<'a> {
             .subscribe(thread_ident, thread_ident, EventFlags::EVENT_READ)
         {
             log::warn!("Failed to subscribe to thread event when forking: {err}");
-            let _ = status_fd.write(&(ContextVerb::ForceKill as usize).to_ne_bytes());
+            if let Err(kill_err) = status_fd.write(&(ContextVerb::ForceKill as usize).to_ne_bytes())
+            {
+                log::error!(
+                    "Failed to force-kill unstarted child after subscribe error: {kill_err}"
+                );
+            }
             return Err(err);
         }
 
@@ -1194,10 +1199,15 @@ impl<'a> ProcScheme<'a> {
         if let Err(err) = sync_res {
             log::warn!("Failed to set kernel attrs when forking: {err}");
             let _ = self.queue.unsubscribe(thread_ident, thread_ident);
-            let _ = new_process.borrow().threads[0]
+            if let Err(kill_err) = new_process.borrow().threads[0]
                 .borrow()
                 .status_hndl
-                .write(&(ContextVerb::ForceKill as usize).to_ne_bytes());
+                .write(&(ContextVerb::ForceKill as usize).to_ne_bytes())
+            {
+                log::error!(
+                    "Failed to force-kill unstarted child after attr sync error: {kill_err}"
+                );
+            }
             return Err(err);
         }
 
@@ -1259,14 +1269,26 @@ impl<'a> ProcScheme<'a> {
         })();
         if let Err(err) = sync_res {
             log::warn!("Failed to set kernel attrs when creating thread: {err}");
-            let _ = status_hndl.write(&(ContextVerb::ForceKill as usize).to_ne_bytes());
+            if let Err(kill_err) =
+                status_hndl.write(&(ContextVerb::ForceKill as usize).to_ne_bytes())
+            {
+                log::error!(
+                    "Failed to force-kill unstarted thread after attr sync error: {kill_err}"
+                );
+            }
             return Err(err);
         }
 
         let ident = ctxt_fd.as_raw_fd();
         if let Err(err) = self.queue.subscribe(ident, ident, EventFlags::EVENT_READ) {
             log::warn!("Failed to subscribe to thread event when creating thread: {err}");
-            let _ = status_hndl.write(&(ContextVerb::ForceKill as usize).to_ne_bytes());
+            if let Err(kill_err) =
+                status_hndl.write(&(ContextVerb::ForceKill as usize).to_ne_bytes())
+            {
+                log::error!(
+                    "Failed to force-kill unstarted thread after subscribe error: {kill_err}"
+                );
+            }
             return Err(err);
         }
 
@@ -1841,7 +1863,7 @@ impl<'a> ProcScheme<'a> {
                     // Rlimit verb with CallFlags not containing READ or WRITE is invalid.
                     ProcCall::Rlimit => Response::ready_err(EINVAL, op),
                     ProcCall::SetResugid => Ready(Response::new(
-                        self.on_setresugid(fd_pid, ProcessId(caller.pid), payload)
+                        self.on_setresugid(fd_pid, ProcessId(caller.pid), payload, awoken)
                             .map(|()| 0),
                         op,
                     )),
@@ -2924,6 +2946,7 @@ impl<'a> ProcScheme<'a> {
         pid: ProcessId,
         caller_pid: ProcessId,
         raw_buf: &[u8],
+        awoken: &mut VecDeque<VirtualId>,
     ) -> Result<()> {
         let [new_ruid, new_euid, new_suid, new_rgid, new_egid, new_sgid] = {
             if raw_buf.len() != size_of::<[u32; 6]>() {
@@ -2997,7 +3020,28 @@ impl<'a> ProcScheme<'a> {
             (
                 proc.ruid, proc.euid, proc.suid, proc.rgid, proc.egid, proc.sgid,
             ) = old;
-            let _ = proc.sync_kernel_attrs(&self.auth);
+            if let Err(resync_err) = proc.sync_kernel_attrs(&self.auth) {
+                log::error!(
+                    "Failed to re-sync proc attrs after setresugid failure for PID {}: {resync_err}",
+                    pid.0
+                );
+                drop(proc);
+                if let Err(kill_err) = self.on_send_sig(
+                    caller_pid,
+                    KillTarget::Proc(pid),
+                    SIGKILL as u8,
+                    &mut false,
+                    KillMode::Idempotent,
+                    false,
+                    false,
+                    awoken,
+                ) {
+                    log::error!(
+                        "Failed to stop PID {} after setresugid re-sync failure: {kill_err}",
+                        pid.0
+                    );
+                }
+            }
             return Err(err);
         }
         Ok(())
