@@ -9824,8 +9824,8 @@ def test_one_password(args, out):
             if not vm.wait_serial(prompt, 30, since):
                 (vm.out / transcript_name).write_text(vm.text(since))
                 return None, f"{cmd} did not ask {prompt!r}; see {vm.out / transcript_name}"
-            vm.type(answer + "\n")
             since = vm.mark()
+            vm.type(answer + "\n")
         vm.wait_serial(done_re, timeout, since)
         time.sleep(1)
         vm.type(f"echo {marker}-$?\n")
