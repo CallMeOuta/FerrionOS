@@ -6,7 +6,7 @@ extern crate uuid;
 
 use std::env;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 #[cfg(target_os = "redox")]
 use std::os::fd::AsRawFd;
 use std::os::unix::io::{FromRawFd, RawFd};
@@ -225,32 +225,41 @@ fn filesystem_in_memory(size: u64) -> Option<(String, FileSystem<DiskCache<Box<d
     Some((format!("memory:{size}"), filesystem))
 }
 
+enum OpenError {
+    Unavailable,
+    UnlockFailed,
+}
+
 fn filesystem_by_path(
     path: &str,
     block_opt: Option<u64>,
-    log_errors: bool,
+    uuid: Option<&Uuid>,
     boot_password: Option<&[u8]>,
-) -> Option<(String, FileSystem<DiskCache<Box<dyn Disk>>>)> {
+) -> Result<(String, FileSystem<DiskCache<Box<dyn Disk>>>), OpenError> {
     log::debug!("opening {}", path);
+    let mut failure = OpenError::Unavailable;
     let attempts = if boot_password.is_some() { 0 } else { 10 };
     for attempt in 0..=attempts {
         let typed;
         let password_opt = if attempt > 0 {
-            eprint!("redoxfs: password: ");
-
-            let password = io::stdin()
-                .read_passwd(&mut io::stderr())
-                .unwrap()
-                .unwrap_or_default();
-
-            eprintln!();
-
-            if password.is_empty() {
-                eprintln!("redoxfs: empty password, giving up");
-
-                // Password is empty, exit loop
+            if !io::stdin().is_terminal() {
+                eprintln!("redoxfs: cannot read password without a terminal");
                 break;
             }
+            eprint!("redoxfs: password: ");
+            let password = io::stdin().read_passwd(&mut io::stderr());
+            eprintln!();
+            let password = match password {
+                Ok(Some(password)) if !password.is_empty() => password,
+                Ok(_) => {
+                    eprintln!("redoxfs: empty password, giving up");
+                    break;
+                }
+                Err(err) => {
+                    eprintln!("redoxfs: cannot read password: {err}");
+                    break;
+                }
+            };
 
             typed = Passphrase(password.into_bytes());
             Some(typed.0.as_slice())
@@ -265,7 +274,13 @@ fn filesystem_by_path(
                 match libredox::call::dup(df.file.as_raw_fd() as usize, b"uring") {
                     Ok(ring_fd) => {
                         let ring_fd = libredox::Fd::new(ring_fd);
-                        Box::new(DiskRing::from_fd(ring_fd, df, disk_size).unwrap())
+                        match DiskRing::from_fd(ring_fd, df, disk_size) {
+                            Ok(ring) => Box::new(ring),
+                            Err(err) => {
+                                log::error!("failed to set up disk ring for {path}: {err}");
+                                break;
+                            }
+                        }
                     }
 
                     Err(err) => {
@@ -277,9 +292,7 @@ fn filesystem_by_path(
                 }
             }
             Err(err) => {
-                if log_errors {
-                    log::error!("failed to open image {}: {}", path, err);
-                }
+                log::error!("failed to open image {}: {}", path, err);
                 break;
             }
         };
@@ -287,15 +300,24 @@ fn filesystem_by_path(
         let disk: Box<dyn Disk> = match DiskFile::open(path) {
             Ok(disk) => Box::new(disk),
             Err(err) => {
-                if log_errors {
-                    log::error!("failed to open image {}: {}", path, err);
-                }
+                log::error!("failed to open image {}: {}", path, err);
                 break;
             }
         };
 
         let disk = DiskCache::new(disk);
-        match redoxfs::FileSystem::open(disk, password_opt, block_opt, true) {
+        let mut locked = false;
+        let opened = FileSystem::open_matching(disk, password_opt, block_opt, true, |header| {
+            if uuid.is_some_and(|wanted| wanted.as_bytes() != &header.uuid()) {
+                return false;
+            }
+            locked = header.encrypted();
+            if locked {
+                failure = OpenError::UnlockFailed;
+            }
+            true
+        });
+        match opened {
             Ok(filesystem) => {
                 log::debug!(
                     "opened filesystem on {} with uuid {}",
@@ -303,24 +325,23 @@ fn filesystem_by_path(
                     Uuid::from_bytes(filesystem.header.uuid()).hyphenated()
                 );
 
-                return Some((path.to_string(), filesystem));
+                return Ok((path.to_string(), filesystem));
             }
             Err(err) => match err.errno {
-                syscall::ENOKEY => {
+                syscall::ENOKEY if locked => {
                     if password_opt.is_some() {
                         eprintln!("redoxfs: incorrect password ({}/{})", attempt, attempts);
                     }
                 }
+                syscall::ENOENT if uuid.is_some() => break,
                 _ => {
-                    if log_errors {
-                        log::error!("failed to open filesystem {}: {}", path, err);
-                    }
+                    log::error!("failed to open filesystem {}: {}", path, err);
                     break;
                 }
             },
         }
     }
-    None
+    Err(failure)
 }
 
 #[cfg(not(target_os = "redox"))]
@@ -360,27 +381,15 @@ fn filesystem_by_uuid(
                                                 entry.path().into_os_string().into_string()
                                             {
                                                 log::debug!("found path {}", path);
-                                                if let Some((path, filesystem)) = filesystem_by_path(
+                                                match filesystem_by_path(
                                                     &path,
                                                     block_opt,
-                                                    true,
+                                                    Some(uuid),
                                                     boot_password,
                                                 ) {
-                                                    if &filesystem.header.uuid() == uuid.as_bytes()
-                                                    {
-                                                        log::debug!(
-                                                            "filesystem on {} matches uuid {}",
-                                                            path,
-                                                            uuid.hyphenated()
-                                                        );
-                                                        return Some((path, filesystem));
-                                                    } else {
-                                                        log::debug!(
-                                                            "filesystem on {} does not match uuid {}",
-                                                            path,
-                                                            uuid.hyphenated()
-                                                        );
-                                                    }
+                                                    Ok(found) => return Some(found),
+                                                    Err(OpenError::UnlockFailed) => return None,
+                                                    Err(OpenError::Unavailable) => continue,
                                                 }
                                             }
                                         }
@@ -423,7 +432,7 @@ fn daemon(
     };
     let boot_password_opt = boot_password.as_ref().map(|password| password.0.as_slice());
     let filesystem_opt = match *disk_id {
-        DiskId::Path(ref path) => filesystem_by_path(path, block_opt, true, boot_password_opt),
+        DiskId::Path(ref path) => filesystem_by_path(path, block_opt, None, boot_password_opt).ok(),
         DiskId::Uuid(ref uuid) => filesystem_by_uuid(uuid, block_opt, boot_password_opt),
         DiskId::ReadOnly(ref path) => filesystem_read_only(path),
         DiskId::Memory(size) => filesystem_in_memory(size),
@@ -586,7 +595,10 @@ fn main() {
                 drop(write);
 
                 let mut res = [0];
-                read.read_exact(&mut res).unwrap();
+                if let Err(err) = read.read_exact(&mut res) {
+                    eprintln!("redoxfs: cannot read mount status: {err}");
+                    process::exit(1);
+                }
 
                 process::exit(res[0] as i32);
             } else {

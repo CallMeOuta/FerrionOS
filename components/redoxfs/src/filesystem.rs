@@ -92,10 +92,20 @@ impl<D: Disk> FileSystem<D> {
 
     /// Open a file system on a disk
     pub fn open(
+        disk: D,
+        password_opt: Option<&[u8]>,
+        block_opt: Option<u64>,
+        cleanup: bool,
+    ) -> Result<Self> {
+        Self::open_matching(disk, password_opt, block_opt, cleanup, |_| true)
+    }
+
+    pub fn open_matching(
         mut disk: D,
         password_opt: Option<&[u8]>,
         block_opt: Option<u64>,
         cleanup: bool,
+        matches: impl FnOnce(&Header) -> bool,
     ) -> Result<Self> {
         for ring_block in block_opt.map_or(0..65536, |x| x..x + 1) {
             let mut header = Header::default();
@@ -120,6 +130,10 @@ impl<D: Disk> FileSystem<D> {
                 if other_header.generation() > header.generation() {
                     header = other_header;
                 }
+            }
+
+            if !matches(&header) {
+                return Err(Error::new(ENOENT));
             }
 
             let cipher_opt = match password_opt {

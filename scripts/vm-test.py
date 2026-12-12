@@ -9353,11 +9353,13 @@ def run_status(vm, line, timeout=120):
 MKFS_REUSE_MARK = b"FERRION-MKFS-REUSE"
 MKFS_REUSE_MOUNT_POLLS = 20
 MKFS_REUSE_POLL_S = 0.5
+MKFS_REUSE_NO_TERMINAL = "cannot read password without a terminal"
 
 
 class MountState(enum.Enum):
     MOUNTED = "mounted"
     REFUSED = "refused"
+    EXITED = "exited"
     TIMED_OUT = "timed-out"
     NO_ANSWER = "no-answer"
 
@@ -9369,43 +9371,50 @@ class Mount:
     state: MountState
     entries: int | None
     live: bool = False
+    detail: str = ""
 
 
 def mkfs_reuse_mount(vm, disk, name, flags="", active=None):
     """Mounts the volume on `disk` at /scheme/<name>; returns a Mount with its own PID file and state."""
     assert active is None or not active.live, f"previous mount {active.name} is still live"
     pid_file = f"/tmp/mr-{name}.pid"
+    status_file = f"/tmp/mr-{name}.status"
     start_reply = run_status(
         vm,
-        f"bash -c 'rm -f {pid_file}; redoxfs -d {flags} {disk} {name} </dev/null >/tmp/{name}.log 2>&1 & "
-        f"echo $! > {pid_file}'",
+        f"bash -c 'rm -f {pid_file} {status_file}; ( redoxfs -d {flags} {disk} {name} </dev/null >/tmp/{name}.log 2>&1 & "
+        f"echo $! > {pid_file}; wait $!; echo $? > {status_file} ) </dev/null >/dev/null 2>&1 & "
+        f"for i in $(seq 50); do [ -s {pid_file} ] && break; sleep 0.1; done'",
     )
     if isinstance(start_reply, NoAnswer):
         return Mount(name, pid_file, MountState.NO_ANSWER, None, live=True)
+    running = False
     for _ in range(MKFS_REUSE_MOUNT_POLLS):
         probe_reply = run_status(
             vm,
             f"bash -c 'if ls /scheme/{name} >/dev/null 2>&1; then echo mr-state-$((40+2))"
-            f" $(ls -A /scheme/{name} | wc -l); elif grep -qi password: /tmp/{name}.log 2>/dev/null;"
-            f" then echo mr-state-$((40+4)); elif kill -0 $(cat {pid_file} 2>/dev/null) 2>/dev/null;"
-            f" then echo mr-state-$((40+3)); else echo mr-state-$((40+1)); fi'",
+            f" $(ls -A /scheme/{name} | wc -l); elif [ -s {status_file} ]; then echo mr-state-$((40+1))"
+            f" $(cat {status_file}) $(grep -c \"{MKFS_REUSE_NO_TERMINAL}\" /tmp/{name}.log)"
+            f" $(grep -ciE \"password:|panicked\" /tmp/{name}.log); elif kill -0 $(cat {pid_file} 2>/dev/null) 2>/dev/null;"
+            f" then echo mr-state-$((40+3)) 1; else echo mr-state-$((40+3)) 0; fi'",
         )
         if isinstance(probe_reply, NoAnswer):
             return Mount(name, pid_file, MountState.NO_ANSWER, None, live=True)
-        found = re.search(r"mr-state-42 +(\d+)|mr-state-44|mr-state-43|mr-state-41", probe_reply.out)
+        found = re.search(r"mr-state-42 +(\d+)|mr-state-41 +(\d+) +(\d+) +(\d+)|mr-state-43 +([01])", probe_reply.out)
         if not found:
             return Mount(name, pid_file, MountState.NO_ANSWER, None, live=True)
         if found.group(1) is not None:
             return Mount(name, pid_file, MountState.MOUNTED, int(found.group(1)), live=True)
-        if found.group(0) == "mr-state-44":
+        if found.group(2) is not None:
             run_status(vm, f"cat /tmp/{name}.log")
-            return Mount(name, pid_file, MountState.REFUSED, None, live=True)
-        if found.group(0) == "mr-state-41":
-            run_status(vm, f"cat /tmp/{name}.log")
-            return Mount(name, pid_file, MountState.REFUSED, None, live=False)
+            status, refusals, prompts = (int(found.group(index)) for index in (2, 3, 4))
+            state = MountState.REFUSED if status == 1 and refusals > 0 and prompts == 0 else MountState.EXITED
+            detail = f"exit status {status}, {refusals} no-terminal and {prompts} prompt or panic lines"
+            return Mount(name, pid_file, state, None, live=False, detail=detail)
+        running = found.group(5) == "1"
         time.sleep(MKFS_REUSE_POLL_S)
     run_status(vm, f"cat /tmp/{name}.log")
-    return Mount(name, pid_file, MountState.TIMED_OUT, None, live=True)
+    detail = "still running" if running else "ended without an exit status"
+    return Mount(name, pid_file, MountState.TIMED_OUT, None, live=True, detail=detail)
 
 
 def mkfs_reuse_unmount(vm, mount):
@@ -9422,7 +9431,7 @@ def mkfs_reuse_unmount(vm, mount):
 
 
 def test_mkfs_reuse(args, out):
-    """redoxfs-mkfs over a volume that was mounted and written creates a volume whose next mount is new and empty, and redoxfs-mkfs --encrypt over an unencrypted volume asks for its passphrase (the extra disk, a 64 MiB scratch file)."""
+    """redoxfs-mkfs over a volume that was mounted and written creates a volume whose next mount is new and empty, and after redoxfs-mkfs --encrypt over an unencrypted volume a mount with no terminal and no key file exits 1 at once with the no-terminal message, no prompt and no panic, and mounts empty with the key file (the extra disk, a 64 MiB scratch file)."""
     scratch = Path(tempfile.mkdtemp(prefix="ferrion-vm-test-mkfs-"))
     extra = scratch / "extra.img"
     try:
@@ -9478,7 +9487,7 @@ def test_mkfs_reuse(args, out):
                 return False, (
                     "the encrypted volume mounted with no passphrase: an older, unencrypted header won"
                     if active.state == MountState.MOUNTED
-                    else f"the encrypted volume check without a passphrase did not finish ({active.state.value}); see {vm.out}"
+                    else f"the encrypted volume without a passphrase was not refused at once ({active.state.value}: {active.detail}); see {vm.out}"
                 )
             mkfs_reuse_unmount(vm, active)
             active = mkfs_reuse_mount(vm, disk, "mkfsreuse4", "--key-file /tmp/mr.key", active=active)
