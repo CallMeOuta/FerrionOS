@@ -15063,6 +15063,119 @@ def test_driver_exit_quiet(vm, args):
                   f"quarantined_dma_frames=0, dma_quarantine_overflow_frames=0")
 
 
+def test_quarantine_hold(vm, args):
+    """On --config iommu-test with iommu=test, a driver's device-visible frames stay counted in quarantined_dma_frames until the PCI service acknowledges the close of its channel, then return to 0 with bus mastering clear, when the driver exits while the service is paused, gives up a channel that another process still holds, or keeps its channel across exec. After the service ends, frames still waiting for an acknowledgement and the frames of a driver that exits later stay counted in dma_quarantine_overflow_frames, and quarantined_dma_frames plus dma_quarantine_overflow_frames does not fall."""
+    found = vm.wait_serial(r"iommu-probe: granted: (\w+), not granted: (\w+)", args.timeout)
+    if not found:
+        return False, f"iommu-probe printed no verdict within {args.timeout}s; see {vm.out / 'serial.log'}"
+    if found.groups() != ("ok", "blocked"):
+        return False, f"unexpected boot probe verdict: {found.group(0)}"
+    if not root_shell(vm, args.timeout):
+        return False, f"no root shell within {args.timeout}s; see {vm.out / 'serial.log'}"
+
+    def request(command, marker, timeout):
+        mark = vm.mark()
+        deadline = time.monotonic() + timeout
+        ans = run_status(vm, command, timeout)
+        if getattr(ans, "status", None) != 0:
+            raise RuntimeError(f"hold request failed: {ans}")
+        reply = vm.wait_serial(
+            rf"iommu-probe: (?:{marker}|hold-error [^\r\n]+)[\r\n]",
+            max(0, deadline - time.monotonic()), mark,
+        )
+        if not reply:
+            raise RuntimeError(f"no reply to {command} within {timeout}s")
+        if "hold-error " in reply.group(0):
+            raise RuntimeError(reply.group(0).strip())
+        return int(reply.group(1)), vm.text(mark)
+
+    service, _ = request("mkdir /etc/iommu-hold", r"hold-ready pcid=(\d+)", 30)
+    problems = []
+    devices = pci_functions(vm)
+    testdev = devices.get(IOMMU_TESTDEV)
+    if testdev is None:
+        return False, f"QEMU lists no iommu-testdev ({IOMMU_TESTDEV})"
+    name = f"{testdev[0]:02x}:{testdev[1]:02x}.{testdev[2]}"
+    cmd, err = pci_config_command(vm, testdev, IOMMU_TESTDEV)
+    if err is not None:
+        problems.append(err)
+    elif cmd & 0x4:
+        problems.append(f"testdev {name} bus mastering still set before cases (command=0x{cmd:04x})")
+    stat = run_status(vm, "cat /scheme/sys/stat", timeout=30)
+    if not hasattr(stat, "status") or stat.status != 0:
+        problems.append("failed to read /scheme/sys/stat")
+    else:
+        for key in ("quarantined_dma_frames", "dma_quarantine_overflow_frames"):
+            match = re.search(rf"^{re.escape(key)}:\s*(\d+)\s*$", stat.out, re.M)
+            if not match:
+                problems.append(f"/scheme/sys/stat missing {key}")
+            elif int(match.group(1)) != 0:
+                problems.append(f"{key}={match.group(1)}, expected 0")
+    if problems:
+        return False, "; ".join(problems) + f"; see {vm.out}"
+    pid_ans = run_status(
+        vm,
+        r"ps | awk '/(^|[[:space:]\/])pcid([[:space:]]|$)/ && !/pcid-spawner/ && !/awk/ {print $1; exit}'",
+        timeout=20,
+    )
+    pcid_pid = pid_ans.out.strip() if hasattr(pid_ans, "status") and pid_ans.status == 0 else ""
+    if pcid_pid != str(service):
+        return False, f"pcid pid mismatch: boot probe {service}, ps {pid_ans}; see {vm.out}"
+    results = []
+    ok_count = 0
+    for tag in ("paused-service", "consume-coholder", "move-fd", "exec-keep"):
+        status, out = request(
+            f"printf go > /etc/iommu-hold/{tag}", rf"hold-done {tag} status=(-?\d+)", 60,
+        )
+        lines = re.findall(rf"iommu-probe: hold {tag}: [^\r\n]+", out)
+        line = lines[0] if len(lines) == 1 else ""
+        if status == 0 and line.startswith(f"iommu-probe: hold {tag}: ok "):
+            ok_count += 1
+            results.append(line)
+        else:
+            detail = line or f"{tag}: expected one result, got {len(lines)}, status={status}"
+            results.append(detail)
+            problems.append(detail)
+        cmd, err = pci_config_command(vm, testdev, IOMMU_TESTDEV)
+        if err is not None:
+            problems.append(f"{tag}: {err}")
+        elif cmd & 0x4:
+            problems.append(f"{tag}: testdev {name} bus mastering set (command=0x{cmd:04x})")
+    ended, ended_out = request(
+        "printf go > /etc/iommu-hold/service-end", r"hold-done service-end status=(-?\d+)", 60,
+    )
+    for tag in ("pending-service-end", "exit-after-service-gone"):
+        lines = re.findall(rf"iommu-probe: hold {tag}: [^\r\n]+", ended_out)
+        line = lines[0] if len(lines) == 1 else ""
+        if line.startswith(f"iommu-probe: hold {tag}: ok "):
+            ok_count += 1
+            results.append(line)
+        else:
+            detail = line or f"{tag}: expected one result, got {len(lines)}, status={ended}"
+            results.append(detail)
+            problems.append(detail)
+    if ended != 0:
+        problems.append(f"hold-service-end status={ended}")
+    stat_end = run_status(vm, "cat /scheme/sys/stat", timeout=30)
+    ov_val = None
+    if not hasattr(stat_end, "status") or stat_end.status != 0:
+        problems.append("failed to read /scheme/sys/stat after hold-service-end")
+    else:
+        m_ov = re.search(r"^dma_quarantine_overflow_frames:\s*(\d+)\s*$", stat_end.out, re.M)
+        if not m_ov:
+            problems.append("/scheme/sys/stat missing dma_quarantine_overflow_frames after hold-service-end")
+        else:
+            ov_val = int(m_ov.group(1))
+            if ov_val < 4:
+                problems.append(f"dma_quarantine_overflow_frames={ov_val}, expected >=4")
+    if problems or ok_count != 6:
+        return False, "; ".join(problems) + f" | cases: {'; '.join(results)}; see {vm.out}"
+    return True, (
+        f"testdev {name} command=0x{cmd:04x} (bme=0), "
+        f"6/6 cases ok (overflow={ov_val}): {'; '.join(results)}"
+    )
+
+
 def test_iommu_close(vm, args):
     """Slice 4 close part (image of --config iommu-test, iommu=test or iommu=test-nocm): closing or exiting without release blocks the device from memory before unpinning, neighbours and reopen work, concurrent races stay clean, no frames leak, and handle pin count caps at 256."""
     found = vm.wait_serial(r"iommu-probe: granted: (\w+), not granted: (\w+)", args.timeout)
@@ -17661,6 +17774,7 @@ def test_ifaddrs(vm, args):
 TESTS["ifaddrs"] = test_ifaddrs
 TESTS["dma-outside-grant"] = test_dma_outside_grant
 TESTS["driver-exit-quiet"] = test_driver_exit_quiet
+TESTS["quarantine-hold"] = test_quarantine_hold
 TESTS["iommu-close"] = test_iommu_close
 TESTS["iommu-close-nodomain"] = test_iommu_close_nodomain
 
@@ -18563,7 +18677,7 @@ def main():
             elif name in ("rune-headless", "rune-term", "rune-term-signals"):
                 if not any(assignment.startswith("gpu=") for assignment in args.make):
                     make = ("gpu=no",)
-            elif name in ("iommu", "dma-outside-grant", "driver-exit-quiet", "iommu-close", "iommu-close-nodomain"):
+            elif name in ("iommu", "dma-outside-grant", "driver-exit-quiet", "quarantine-hold", "iommu-close", "iommu-close-nodomain"):
                 if not any(assignment.startswith("iommu=") for assignment in args.make):
                     make = (
                         ("iommu=yes",)
@@ -18572,7 +18686,7 @@ def main():
                         if name == "iommu-close-nodomain"
                         else ("iommu=test",)
                     )
-                if name not in ("driver-exit-quiet", "iommu-close-nodomain"):
+                if name not in ("driver-exit-quiet", "quarantine-hold", "iommu-close-nodomain"):
                     run_args = argparse.Namespace(**{**vars(args), "trace": [*args.trace, *IOMMU_TRACE]})
             elif name == "seeded-keys":
                 if not any(assignment.startswith("rng=") for assignment in args.make):

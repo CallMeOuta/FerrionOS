@@ -57,6 +57,7 @@ const CHILD_HOLD_POLLS: usize = 600;
 const CHILD_MAP_LOOP_BOUND: usize = 100_000;
 const CLOSE_TRIGGER_PATH: &str = "/tmp/iommu-close.trigger";
 const CLOSE_SKIP_PATH: &str = "/tmp/iommu-close.skip";
+const HOLD_DIR: &str = "/etc/iommu-hold";
 const DMA_VERB_ADDRESS: u64 = 1;
 const DMA_VERB_RELEASE: u64 = 2;
 
@@ -72,6 +73,8 @@ const REG_GPA_HI: usize = 0x20;
 
 extern "C" {
     fn redox_current_thread_fd_unstable_v0() -> usize;
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn pipe(fds: *mut i32) -> i32;
 }
 
 #[derive(Clone, Copy)]
@@ -1423,10 +1426,10 @@ fn run_close_suite(
     Ok(())
 }
 
-fn wait_for_close_trigger(address: Address, registers: &Registers, translation: &Fd) {
+fn wait_for_close_trigger(address: Address, registers: &Registers, translation: &Fd) -> bool {
     for _ in 0..MAX_TRIGGER_POLLS {
         if fs::metadata(CLOSE_SKIP_PATH).is_ok() {
-            return;
+            return false;
         }
         if fs::metadata(CLOSE_TRIGGER_PATH).is_ok() {
             if let Err(Failure(err)) = run_close_suite(address, registers, translation) {
@@ -1434,10 +1437,14 @@ fn wait_for_close_trigger(address: Address, registers: &Registers, translation: 
                 println!("iommu-probe: close-suite: done");
                 let _ = std::io::stdout().flush();
             }
-            return;
+            return false;
+        }
+        if fs::metadata(HOLD_DIR).is_ok() {
+            return true;
         }
         thread::sleep(Duration::from_millis(100));
     }
+    false
 }
 
 fn run() -> Result<(bool, Address, Registers, Fd), Failure> {
@@ -1523,6 +1530,500 @@ fn run() -> Result<(bool, Address, Registers, Fd), Failure> {
     ))
 }
 
+const HOLD_PAGES: usize = 2;
+const HOLD_SETTLE_POLLS: usize = 200;
+const SIGKILL_NUM: i32 = 9;
+const SIGCONT_NUM: i32 = 18;
+const SIGSTOP_NUM: i32 = 19;
+
+fn hold_service_pid() -> Result<i32, Failure> {
+    let contexts =
+        fs::read_to_string("/scheme/sys/context").map_err(|err| Failure(err.to_string()))?;
+    let mut service = None;
+    for row in contexts.lines() {
+        let mut fields = row.split_whitespace();
+        let pid = fields.next().and_then(|field| field.parse::<i32>().ok());
+        if fields.next() == Some("0") && fields.next_back() == Some("/scheme/initfs/bin/pcid") {
+            let Some(pid) = pid.filter(|pid| *pid > 1) else {
+                return fail("invalid pcid process id");
+            };
+            if service.replace(pid).is_some_and(|other| other != pid) {
+                return fail("multiple pcid processes");
+            }
+        }
+    }
+    service.ok_or_else(|| Failure("pcid missing from /scheme/sys/context".into()))
+}
+
+fn run_hold_requests(registers: Registers) -> Result<(), Failure> {
+    unsafe { call::munmap(registers.0.cast(), BAR0_SIZE) }?;
+    let service = hold_service_pid()?;
+    find_device()?;
+    println!("iommu-probe: hold-ready pcid={service}");
+    for tag in [
+        "paused-service",
+        "consume-coholder",
+        "move-fd",
+        "exec-keep",
+        "service-end",
+    ] {
+        let request = format!("{HOLD_DIR}/{tag}");
+        if !(0..MAX_TRIGGER_POLLS).any(|_| {
+            if fs::metadata(&request).is_ok() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(100));
+            false
+        }) {
+            return fail(format!("no request for {tag}"));
+        }
+        if hold_service_pid()? != service {
+            return fail(format!("pcid changed before {tag}"));
+        }
+        let mut command = Command::new("/usr/bin/iommu-probe");
+        command
+            .env_remove("PCID_CLIENT_CHANNEL")
+            .env_remove("INIT_NOTIFY");
+        if tag == "service-end" {
+            command.arg("--hold-service-end");
+        } else {
+            command.args(["--hold-case", tag]);
+        }
+        let status = command
+            .arg(service.to_string())
+            .status()
+            .map_err(|err| Failure(format!("{tag}: {err}")))?;
+        if tag != "service-end" {
+            find_device()?;
+        }
+        println!(
+            "iommu-probe: hold-done {tag} status={}",
+            status.code().unwrap_or(-1)
+        );
+    }
+    Ok(())
+}
+
+fn signal_pid(pid: i32, sig: i32) -> Result<(), Failure> {
+    if unsafe { kill(pid, sig) } != 0 {
+        return fail(format!(
+            "kill({pid}, {sig}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+fn read_quarantine_counters() -> Result<(usize, usize), Failure> {
+    let text = fs::read_to_string("/scheme/sys/stat").map_err(|err| Failure(err.to_string()))?;
+    let mut quarantined = None;
+    let mut overflow = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("quarantined_dma_frames:") {
+            quarantined = rest.trim().parse::<usize>().ok();
+        } else if let Some(rest) = line.strip_prefix("dma_quarantine_overflow_frames:") {
+            overflow = rest.trim().parse::<usize>().ok();
+        }
+    }
+    match (quarantined, overflow) {
+        (Some(q), Some(o)) => Ok((q, o)),
+        _ => fail("missing quarantine counters in /scheme/sys/stat"),
+    }
+}
+
+fn wait_quarantine_zero() -> Result<(usize, usize), Failure> {
+    for _ in 0..HOLD_SETTLE_POLLS {
+        let (q, o) = read_quarantine_counters()?;
+        if q == 0 {
+            return Ok((q, o));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    read_quarantine_counters()
+}
+
+fn open_channel_flags(address: Address, cloexec: bool) -> Result<Fd, Failure> {
+    let flags = if cloexec {
+        flag::O_RDWR | flag::O_CLOEXEC
+    } else {
+        flag::O_RDWR
+    };
+    let channel = Fd::open(
+        &format!("/scheme/pci/{}/channel", address.channel_name()),
+        flags,
+        0,
+    )?;
+    enable_device(&channel)?;
+    Ok(channel)
+}
+
+fn alloc_dma_pages(pages: usize) -> Result<*mut u8, Failure> {
+    let memory = open("/scheme/memory/zeroed@wb?phys_contiguous", flag::O_RDWR)?;
+    let size = pages * PAGE;
+    let base = unsafe {
+        call::mmap(call::MmapArgs {
+            addr: ptr::null_mut(),
+            length: size,
+            prot: flag::PROT_READ | flag::PROT_WRITE,
+            flags: flag::MAP_PRIVATE,
+            fd: memory.raw(),
+            offset: 0,
+        })
+    }? as *mut u8;
+    for i in 0..pages {
+        unsafe { ptr::write_volatile(base.add(i * PAGE), 0xA5) };
+    }
+    Ok(base)
+}
+
+fn ready_child(mode: &str) -> Result<std::process::Child, Failure> {
+    let mut child = Command::new("/usr/bin/iommu-probe")
+        .arg(mode)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|err| Failure(format!("{mode}: {err}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Failure("missing stdout".into()))?;
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let read = reader.read_line(&mut line);
+    if read.is_err() || line.trim() != "ready" {
+        drop(child.stdin.take());
+        let status = child.wait().map_err(|err| Failure(err.to_string()))?;
+        return fail(format!(
+            "{mode} readiness {read:?}, line={line:?}, {status}"
+        ));
+    }
+    Ok(child)
+}
+
+fn hold_until_eof() -> Result<(), Failure> {
+    println!("ready");
+    std::io::stdout()
+        .flush()
+        .map_err(|err| Failure(err.to_string()))?;
+    let mut buf = String::new();
+    match std::io::stdin().read_line(&mut buf) {
+        Ok(0) => Ok(()),
+        Ok(_) => fail("expected EOF from parent"),
+        Err(err) => fail(format!("parent pipe: {err}")),
+    }
+}
+
+fn hold_child_exit(use_edu: bool) -> Result<(), Failure> {
+    let address = if use_edu {
+        find_pci_device(EDU_VENDOR, EDU_DEVICE)?
+    } else {
+        find_device()?
+    };
+    let channel = open_channel_flags(address, true)?;
+    let _buf = alloc_dma_pages(HOLD_PAGES)?;
+    hold_until_eof()?;
+    if use_edu {
+        drop(channel);
+    } else {
+        let _ = channel.into_raw();
+    }
+    Ok(())
+}
+
+fn hold_child_consume(ch_fd: usize) -> Result<(), Failure> {
+    call::fstat(ch_fd)?;
+    let _buf = alloc_dma_pages(HOLD_PAGES)?;
+    let mut empty = [];
+    let _ = call::call_ro(ch_fd, &mut empty, CallFlags::CONSUME, &[]);
+    match call::fstat(ch_fd) {
+        Err(err) if err.errno() == errno::EBADF => Ok(()),
+        _ => fail("CONSUME did not remove the inherited descriptor"),
+    }
+}
+
+fn descriptor_bytes(descriptor: &mut usize) -> &mut [u8] {
+    unsafe {
+        std::slice::from_raw_parts_mut(
+            ptr::from_mut(descriptor).cast(),
+            std::mem::size_of::<usize>(),
+        )
+    }
+}
+
+fn hold_child_move(pipe_wr: usize) -> Result<(), Failure> {
+    let address = find_device()?;
+    let channel = open_channel_flags(address, true)?;
+    let _buf = alloc_dma_pages(HOLD_PAGES)?;
+    let mut raw = channel.into_raw();
+    let sent = call::call_wo(pipe_wr, descriptor_bytes(&mut raw), CallFlags::FD, &[])?;
+    if sent != 1 {
+        return fail(format!("expected 1 moved descriptor, got {sent}"));
+    }
+    let _ = call::close(pipe_wr);
+    Ok(())
+}
+
+fn hold_child_exec() -> Result<(), Failure> {
+    use std::os::unix::process::CommandExt;
+    let address = find_device()?;
+    let channel = open_channel_flags(address, false)?;
+    let _buf = alloc_dma_pages(HOLD_PAGES)?;
+    let raw = channel.into_raw();
+    let err = Command::new("/usr/bin/iommu-probe")
+        .arg("--hold-child-exec-target")
+        .arg(raw.to_string())
+        .exec();
+    fail(format!("exec failed: {err}"))
+}
+
+fn hold_child_exec_target(ch_fd: usize) -> Result<(), Failure> {
+    call::fstat(ch_fd)?;
+    hold_until_eof()?;
+    call::close(ch_fd)?;
+    Ok(())
+}
+
+fn case_paused_service(pcid_pid: i32) -> Result<usize, Failure> {
+    let mut child = ready_child("--hold-child-exit")?;
+    signal_pid(pcid_pid, SIGSTOP_NUM)?;
+    drop(child.stdin.take());
+    let paused_res = (|| -> Result<usize, Failure> {
+        let status = child.wait().map_err(|err| Failure(err.to_string()))?;
+        if !status.success() {
+            return fail(format!("child failed: {status}"));
+        }
+        let (q_held, o_held) = read_quarantine_counters()?;
+        if q_held < HOLD_PAGES || o_held != 0 {
+            return fail(format!(
+                "frames not held while service was paused (q={q_held}, o={o_held})"
+            ));
+        }
+        Ok(q_held)
+    })();
+    let cont_res = signal_pid(pcid_pid, SIGCONT_NUM);
+    let (q_after, o_after) = wait_quarantine_zero()?;
+    let q_held = paused_res?;
+    cont_res?;
+    if q_after != 0 || o_after != 0 {
+        return fail(format!(
+            "frames not released after service resumed (q={q_after}, o={o_after})"
+        ));
+    }
+    Ok(q_held)
+}
+
+fn case_consume_coholder() -> Result<usize, Failure> {
+    let address = find_device()?;
+    let coholder = open_channel_flags(address, false)?;
+    let status = Command::new("/usr/bin/iommu-probe")
+        .arg("--hold-child-consume")
+        .arg(coholder.raw().to_string())
+        .status()
+        .map_err(|err| Failure(err.to_string()))?;
+    if !status.success() {
+        drop(coholder);
+        let _ = wait_quarantine_zero();
+        return fail(format!("child failed: {status}"));
+    }
+    let (q_consume, o_consume) = read_quarantine_counters()?;
+    drop(coholder);
+    let (q_after, o_after) = wait_quarantine_zero()?;
+    if q_consume < HOLD_PAGES || o_consume != 0 {
+        return fail(format!(
+            "frames not held until the other holder closed (q={q_consume}, o={o_consume})"
+        ));
+    }
+    if q_after != 0 || o_after != 0 {
+        return fail(format!(
+            "frames not released after the other holder closed (q={q_after}, o={o_after})"
+        ));
+    }
+    Ok(q_consume)
+}
+
+fn case_move_fd() -> Result<usize, Failure> {
+    let mut pipe_fds = [0i32; 2];
+    if unsafe { pipe(pipe_fds.as_mut_ptr()) } != 0 {
+        return fail(format!("pipe failed: {}", std::io::Error::last_os_error()));
+    }
+    let pipe_rd = Fd::new(pipe_fds[0] as usize);
+    let pipe_wr = Fd::new(pipe_fds[1] as usize);
+    pipe_rd.fcntl(syscall::F_SETFD, flag::O_CLOEXEC as usize)?;
+    let mut mover = Command::new("/usr/bin/iommu-probe")
+        .arg("--hold-child-move")
+        .arg(pipe_wr.raw().to_string())
+        .spawn()
+        .map_err(|err| Failure(err.to_string()))?;
+    drop(pipe_wr);
+    let mut received = usize::MAX;
+    let transfer = pipe_rd.call_ro(
+        descriptor_bytes(&mut received),
+        CallFlags::FD | CallFlags::FD_UPPER,
+        &[],
+    );
+    drop(pipe_rd);
+    let status = mover.wait().map_err(|err| Failure(err.to_string()))?;
+    let moved_fd = match transfer {
+        Ok(1) if received != usize::MAX => Fd::new(received),
+        other => return fail(format!("descriptor receive {other:?}, child {status}")),
+    };
+    if !status.success() {
+        drop(moved_fd);
+        let _ = wait_quarantine_zero();
+        return fail(format!("child failed: {status}"));
+    }
+    call::fstat(moved_fd.raw())?;
+    let (q_move, o_move) = read_quarantine_counters()?;
+    moved_fd.close()?;
+    let (q_after, o_after) = wait_quarantine_zero()?;
+    if q_move < HOLD_PAGES || o_move != 0 {
+        return fail(format!(
+            "frames not held until the receiver closed (q={q_move}, o={o_move})"
+        ));
+    }
+    if q_after != 0 || o_after != 0 {
+        return fail(format!(
+            "frames not released after the receiver closed (q={q_after}, o={o_after})"
+        ));
+    }
+    Ok(q_move)
+}
+
+fn case_exec_keep() -> Result<usize, Failure> {
+    let mut exec_child = ready_child("--hold-child-exec")?;
+    let (q_exec, o_exec) = read_quarantine_counters()?;
+    drop(exec_child.stdin.take());
+    let status = exec_child.wait().map_err(|err| Failure(err.to_string()))?;
+    let (q_after, o_after) = wait_quarantine_zero()?;
+    if !status.success() {
+        return fail(format!("child failed: {status}"));
+    }
+    if q_exec < HOLD_PAGES || o_exec != 0 {
+        return fail(format!(
+            "frames not held across exec until channel closed (q={q_exec}, o={o_exec})"
+        ));
+    }
+    if q_after != 0 || o_after != 0 {
+        return fail(format!(
+            "frames not released after exec target closed channel (q={q_after}, o={o_after})"
+        ));
+    }
+    Ok(q_exec)
+}
+
+fn run_hold_case(name: &str, pcid_pid: i32) -> bool {
+    let init = read_quarantine_counters();
+    let res = match init {
+        Err(err) => Err(err),
+        Ok((q0, o0)) if q0 != 0 || o0 != 0 => {
+            fail(format!("initial counters not zero (q={q0}, o={o0})"))
+        }
+        Ok(_) => match name {
+            "paused-service" => case_paused_service(pcid_pid),
+            "consume-coholder" => case_consume_coholder(),
+            "move-fd" => case_move_fd(),
+            "exec-keep" => case_exec_keep(),
+            _ => fail(format!("unknown hold case {name:?}")),
+        },
+    };
+    match res {
+        Ok(q_held) => {
+            println!("iommu-probe: hold {name}: ok held={q_held} after=0 overflow=0");
+            true
+        }
+        Err(Failure(reason)) => {
+            println!("iommu-probe: hold {name}: FAIL {reason}");
+            false
+        }
+    }
+}
+
+fn run_hold_service_end(pcid_pid: i32) -> Result<bool, Failure> {
+    if read_quarantine_counters()? != (0, 0) {
+        return fail("initial service-end counters not zero");
+    }
+    let mut child_a = ready_child("--hold-child-exit")?;
+    let mut child_b = match ready_child("--hold-child-exit-edu") {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = child_a.wait();
+            return Err(err);
+        }
+    };
+
+    signal_pid(pcid_pid, SIGSTOP_NUM)?;
+    drop(child_a.stdin.take());
+    let status_a = child_a.wait().map_err(|err| Failure(err.to_string()))?;
+    if !status_a.success() {
+        let _ = signal_pid(pcid_pid, SIGCONT_NUM);
+        drop(child_b.stdin.take());
+        let _ = child_b.wait();
+        return fail(format!("pending-service-end child_a failed: {status_a}"));
+    }
+    let (q_pending, o_before) = read_quarantine_counters()?;
+    if q_pending < HOLD_PAGES || o_before != 0 {
+        let _ = signal_pid(pcid_pid, SIGCONT_NUM);
+        drop(child_b.stdin.take());
+        let _ = child_b.wait();
+        return fail(format!(
+            "pending-service-end setup expected quarantined>={HOLD_PAGES}, got q={q_pending} o={o_before}"
+        ));
+    }
+
+    signal_pid(pcid_pid, SIGKILL_NUM)?;
+    let mut after_kill = read_quarantine_counters()?;
+    let mut dropped_polls = 0usize;
+    for _ in 0..HOLD_SETTLE_POLLS {
+        after_kill = read_quarantine_counters()?;
+        if after_kill.1 >= o_before + HOLD_PAGES {
+            break;
+        }
+        if after_kill.0 < q_pending {
+            dropped_polls += 1;
+            if dropped_polls >= 10 {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let (q_after_kill, o_after_kill) = after_kill;
+    let first_ok = o_after_kill >= o_before + HOLD_PAGES
+        && q_after_kill + o_after_kill >= q_pending + o_before;
+    if first_ok {
+        println!(
+            "iommu-probe: hold pending-service-end: ok pending={q_pending} overflow={o_after_kill} total={}",
+            q_after_kill + o_after_kill
+        );
+    } else {
+        println!(
+            "iommu-probe: hold pending-service-end: FAIL frames not held in overflow when service ended (before q={q_pending}, o={o_before}, after q={q_after_kill}, o={o_after_kill})"
+        );
+    }
+
+    drop(child_b.stdin.take());
+    let status_b = child_b.wait().map_err(|err| Failure(err.to_string()))?;
+    let second_ok = if !status_b.success() {
+        println!("iommu-probe: hold exit-after-service-gone: FAIL child failed: {status_b}");
+        false
+    } else {
+        let (q_after_b, o_after_b) = read_quarantine_counters()?;
+        if o_after_b >= o_after_kill + HOLD_PAGES
+            && q_after_b + o_after_b >= q_after_kill + o_after_kill + HOLD_PAGES
+        {
+            println!(
+                "iommu-probe: hold exit-after-service-gone: ok before={o_after_kill} after={o_after_b}"
+            );
+            true
+        } else {
+            println!(
+                "iommu-probe: hold exit-after-service-gone: FAIL frames not held in overflow after service ended (before o={o_after_kill}, after q={q_after_b}, o={o_after_b})"
+            );
+            false
+        }
+    };
+    Ok(first_ok && second_ok)
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
@@ -1574,12 +2075,113 @@ fn main() -> ExitCode {
                 }
             };
         }
+        Some("--hold-child-exit") => {
+            return match hold_child_exit(false) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(Failure(err)) => {
+                    eprintln!("iommu-probe: hold-child-exit error: {err}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        Some("--hold-child-exit-edu") => {
+            return match hold_child_exit(true) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(Failure(err)) => {
+                    eprintln!("iommu-probe: hold-child-exit-edu error: {err}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        Some("--hold-child-consume") => {
+            let Some(fd) = args.next().and_then(|s| s.parse::<usize>().ok()) else {
+                eprintln!("iommu-probe: --hold-child-consume requires fd");
+                return ExitCode::from(2);
+            };
+            return match hold_child_consume(fd) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(Failure(err)) => {
+                    eprintln!("iommu-probe: hold-child-consume error: {err}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        Some("--hold-child-move") => {
+            let Some(fd) = args.next().and_then(|s| s.parse::<usize>().ok()) else {
+                eprintln!("iommu-probe: --hold-child-move requires pipe fd");
+                return ExitCode::from(2);
+            };
+            return match hold_child_move(fd) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(Failure(err)) => {
+                    eprintln!("iommu-probe: hold-child-move error: {err}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        Some("--hold-child-exec") => {
+            return match hold_child_exec() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(Failure(err)) => {
+                    eprintln!("iommu-probe: hold-child-exec error: {err}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        Some("--hold-child-exec-target") => {
+            let Some(fd) = args.next().and_then(|s| s.parse::<usize>().ok()) else {
+                eprintln!("iommu-probe: --hold-child-exec-target requires fd");
+                return ExitCode::from(2);
+            };
+            return match hold_child_exec_target(fd) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(Failure(err)) => {
+                    eprintln!("iommu-probe: hold-child-exec-target error: {err}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        Some("--hold-case") => {
+            let Some(name) = args.next() else {
+                eprintln!("iommu-probe: --hold-case requires case name and pcid pid");
+                return ExitCode::from(2);
+            };
+            let Some(pid) = args.next().and_then(|s| s.parse::<i32>().ok()) else {
+                eprintln!("iommu-probe: --hold-case requires pcid pid");
+                return ExitCode::from(2);
+            };
+            return if run_hold_case(&name, pid) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            };
+        }
+        Some("--hold-service-end") => {
+            let Some(pid) = args.next().and_then(|s| s.parse::<i32>().ok()) else {
+                eprintln!("iommu-probe: --hold-service-end requires pcid pid");
+                return ExitCode::from(2);
+            };
+            return match run_hold_service_end(pid) {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => ExitCode::from(1),
+                Err(Failure(err)) => {
+                    eprintln!("iommu-probe: hold-service-end error: {err}");
+                    ExitCode::from(2)
+                }
+            };
+        }
         _ => {}
     }
     notify_ready();
     match run() {
         Ok((ok, address, registers, translation)) => {
-            wait_for_close_trigger(address, &registers, &translation);
+            if wait_for_close_trigger(address, &registers, &translation) {
+                drop(translation);
+                if let Err(Failure(err)) = run_hold_requests(registers) {
+                    println!("iommu-probe: hold-error {err}");
+                    return ExitCode::from(2);
+                }
+            }
             if ok {
                 ExitCode::SUCCESS
             } else {
