@@ -2066,8 +2066,7 @@ impl TransientContextHandle {
                     }
                     ContextVerb::ForceKill => {
                         if context::is_current(&context) {
-                            forcekill_self_unmap(args, token)?;
-                            forcekill_self_exit(id, context, CallFlags::empty(), None, token);
+                            Err(Error::new(EINVAL))
                         } else {
                             context::request_forcekill(&context, &mut token.downgrade());
                             Ok(size_of::<usize>())
@@ -2118,8 +2117,7 @@ impl TransientContextHandle {
                 match context_verb {
                     ContextVerb::ForceKill => {
                         if context::is_current(&context) {
-                            forcekill_self_unmap(args, token)?;
-                            forcekill_self_exit(id, context, CallFlags::empty(), None, token);
+                            Err(Error::new(EINVAL))
                         } else {
                             Err(Error::new(EPERM))
                         }
@@ -2345,6 +2343,9 @@ impl TransientContextHandle {
                 match context_verb {
                     ContextVerb::ForceKill => {
                         if context::is_current(&context) {
+                            if consumed.is_none() {
+                                return Err(Error::new(EINVAL));
+                            }
                             forcekill_self_unmap(args, token)?;
                             Ok(None)
                         } else {
@@ -2445,57 +2446,80 @@ impl TransientContextHandle {
                         if old == new {
                             return Ok(0);
                         }
-                        let file = {
-                            let mut context = context.read(token.token());
-                            let (context, mut token) = context.token_split();
-                            context.remove_file(new, &mut token)
-                        };
-                        if let Some(file) = file {
-                            if !Arc::ptr_eq(&context, &*context::current()) {
-                                crate::context::file::track_dma_detach_for_context(
-                                    &context,
-                                    &file.description,
-                                    token,
-                                );
+                        let (dup, detach_slot) = if matches!(op, FileTableVerb::Dup2) {
+                            let file = {
+                                let mut context = context.read(token.token());
+                                let (context, mut lock_token) = context.token_split();
+                                context.get_file(old, &mut lock_token)
                             }
-                            file.close(token)?;
-                        }
-
-                        let file = {
-                            let mut context = context.read(token.token());
-                            let (context, mut lock_token) = context.token_split();
-                            match op {
-                                FileTableVerb::Move => context.remove_file(old, &mut lock_token),
-                                _ => context.get_file(old, &mut lock_token),
-                            }
-                        }
-                        .ok_or(Error::new(EBADF))?;
-                        let detach_slot = if matches!(op, FileTableVerb::Dup2) {
-                            crate::context::file::reserve_user_detach_slot(
+                            .ok_or(Error::new(EBADF))?;
+                            match crate::context::file::reserve_user_detach_slot(
                                 &file.description,
                                 &mut token.token().downgrade(),
-                            )?
+                            ) {
+                                Ok(slot) => (Some(file), slot),
+                                Err(err) => {
+                                    file.close_in_flight(token);
+                                    return Err(err);
+                                }
+                            }
                         } else {
-                            crate::scheme::user::UserTodoSlot::empty()
+                            (None, crate::scheme::user::UserTodoSlot::empty())
                         };
-                        let desc = Arc::clone(&file.description);
-                        let inserted = {
+                        let replaced = {
                             let mut context = context.read(token.token());
                             let (context, mut lock_token) = context.token_split();
-                            context.insert_file(new, file, &mut lock_token)
-                        };
-                        if inserted.is_none() {
-                            if matches!(op, FileTableVerb::Move) {
-                                crate::context::file::release_user_detach_slot(
-                                    &desc,
-                                    &mut token.token().downgrade(),
-                                );
+                            let mut files = context.files.write(lock_token.token());
+                            match dup {
+                                Some(file) => files
+                                    .replace_file(new, file)
+                                    .map_err(|file| (Error::new(EMFILE), Some(file))),
+                                None => match files.remove_file(old) {
+                                    None => Err((Error::new(EBADF), None)),
+                                    Some(file) => match files.replace_file(new, file) {
+                                        Ok(displaced) => Ok(displaced),
+                                        Err(file) => Err((
+                                            Error::new(EMFILE),
+                                            files.try_insert_free_file(old, file).err(),
+                                        )),
+                                    },
+                                },
                             }
-                            return Err(Error::new(EMFILE));
+                        };
+                        match replaced {
+                            Ok(displaced) => {
+                                detach_slot.commit();
+                                if let Some(displaced) = displaced {
+                                    if !Arc::ptr_eq(&context, &*context::current()) {
+                                        crate::context::file::track_dma_detach_for_context(
+                                            &context,
+                                            &displaced.description,
+                                            token,
+                                        );
+                                    }
+                                    let _ = displaced.close(token);
+                                }
+                                Ok(0)
+                            }
+                            Err((err, file)) => {
+                                drop(detach_slot);
+                                if let Some(file) = file {
+                                    if matches!(op, FileTableVerb::Move) {
+                                        if !Arc::ptr_eq(&context, &*context::current()) {
+                                            crate::context::file::track_dma_detach_for_context(
+                                                &context,
+                                                &file.description,
+                                                token,
+                                            );
+                                        }
+                                        let _ = file.close(token);
+                                    } else {
+                                        file.close_in_flight(token);
+                                    }
+                                }
+                                Err(err)
+                            }
                         }
-                        detach_slot.commit();
-
-                        Ok(0)
                     }
                     FileTableVerb::Resize => {
                         FdTblLease::with_weak(filetable, token, |files, token| {
@@ -2655,7 +2679,7 @@ fn forcekill_self_exit(
                 assert!(HANDLES.read(token.token()).get(&id).is_none());
             }
         }
-        None => {}
+        None => unreachable!("self ForceKill requires CONSUME"),
     }
     drop(context);
     crate::syscall::exit_this_context(None, token);
