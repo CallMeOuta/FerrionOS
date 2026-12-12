@@ -3239,6 +3239,7 @@ impl<'a> ProcScheme<'a> {
 
                     let (ppid, pgid, aborted_before_start) =
                         (proc.ppid, proc.pgid, proc.aborted_before_start);
+                    let mut child_statuses = core::mem::take(&mut proc.waitpid);
                     drop(proc_guard);
 
                     if aborted_before_start {
@@ -3295,9 +3296,9 @@ impl<'a> ProcScheme<'a> {
                                     INIT_PID
                                 );
                                 child.ppid = INIT_PID;
-                                init_rc.borrow_mut().waitpid.append(&mut child.waitpid);
                                 drop(child);
                             }
+                            init_rc.borrow_mut().waitpid.append(&mut child_statuses);
                             // Check if any process group ID would become orphaned as a result of
                             // this exit.
                             for (affected_pgid, was_orphaned) in affected_pgids {

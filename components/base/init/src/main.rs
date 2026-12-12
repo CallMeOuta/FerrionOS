@@ -254,6 +254,6 @@ fn main() {
 
     loop {
         let mut status = 0;
-        libredox::call::waitpid(0, &mut status, 0).unwrap();
+        libredox::call::waitpid(usize::MAX, &mut status, 0).unwrap();
     }
 }
