@@ -15,7 +15,6 @@ ifeq ($(VERIFIED_BOOT)$(FSTOOLS_NO_MOUNT),11)
 endif
 	mkdir -p $(BUILD)
 	FUMOUNT='$(FUMOUNT)' scripts/image-mount.sh unmount-if-mounted "$(MOUNT_DIR)"
-	-$(FUMOUNT) /tmp/redox_installer || true
 	rm -rf $@  $@.partial $(MOUNT_DIR)
 	FILESYSTEM_SIZE=$(FILESYSTEM_SIZE) && \
 	if [ -z "$$FILESYSTEM_SIZE" ] ; then \
@@ -48,7 +47,6 @@ ifeq ($(FSTOOLS_IN_PODMAN),1)
 else
 	mkdir -p $(BUILD)
 	rm -rf $@  $@.partial
-	-$(FUMOUNT) /tmp/redox_installer || true
 	FILESYSTEM_SIZE=$(FILESYSTEM_SIZE) && \
 	if [ -z "$$FILESYSTEM_SIZE" ] ; then \
 	FILESYSTEM_SIZE=$(shell $(INSTALLER) --filesystem-size -c $(FILESYSTEM_CONFIG)); \
@@ -66,7 +64,6 @@ else
 	mkdir -p $(BUILD)
 	FUMOUNT='$(FUMOUNT)' scripts/image-mount.sh unmount-if-mounted "$(MOUNT_DIR)"
 	rm -rf $@  $@.partial $(MOUNT_DIR)
-	-$(FUMOUNT) /tmp/redox_installer || true
 	FILESYSTEM_SIZE=$(FILESYSTEM_SIZE) && \
 	if [ -z "$$FILESYSTEM_SIZE" ] ; then \
 	FILESYSTEM_SIZE=$(shell $(INSTALLER) --filesystem-size -c $(FILESYSTEM_CONFIG)); \
@@ -105,5 +102,4 @@ ifeq ($(FSTOOLS_IN_PODMAN),1)
 	$(PODMAN_RUN) make $@
 else
 	FUMOUNT='$(FUMOUNT)' scripts/image-mount.sh unmount "$(MOUNT_DIR)"
-	@-$(FUMOUNT) /tmp/redox_installer 2>/dev/null || true
 endif

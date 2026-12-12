@@ -6,7 +6,6 @@ all: $(BUILD)/harddrive.img
 
 live:
 	FUMOUNT='$(FUMOUNT)' scripts/image-mount.sh unmount-if-mounted "$(MOUNT_DIR)"
-	-$(FUMOUNT) /tmp/redox_installer/ || true
 	rm -f $(BUILD)/redox-live.iso
 	$(MAKE) $(BUILD)/redox-live.iso
 
@@ -15,13 +14,11 @@ popsicle: $(BUILD)/redox-live.iso
 
 image:
 	FUMOUNT='$(FUMOUNT)' scripts/image-mount.sh unmount-if-mounted "$(MOUNT_DIR)"
-	-$(FUMOUNT) /tmp/redox_installer/ || true
 	rm -f $(BUILD)/harddrive.img $(BUILD)/redox-live.iso
 	$(MAKE) all
 
 rebuild:
 	FUMOUNT='$(FUMOUNT)' scripts/image-mount.sh unmount-if-mounted "$(MOUNT_DIR)"
-	-$(FUMOUNT) /tmp/redox_installer/ || true
 	rm -rf $(BUILD)/repo.tag $(BUILD)/harddrive.img $(BUILD)/redox-live.iso
 	$(MAKE) all
 
@@ -76,7 +73,6 @@ ifneq ($(NOT_ON_PODMAN),1)
 	$(MAKE) repo_clean
 endif
 	FUMOUNT='$(FUMOUNT)' scripts/image-mount.sh unmount-if-mounted "$(MOUNT_DIR)"
-	-$(FUMOUNT) /tmp/redox_installer/ || true
 	rm -rf repo
 	rm -rf $(BUILD) $(PREFIX)
 	$(MAKE) fstools_clean
