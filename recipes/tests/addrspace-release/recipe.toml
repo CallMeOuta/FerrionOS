@@ -1,0 +1,11 @@
+[package]
+description = "Checks that address spaces that hold one another, in any number or arrangement, are released with the kernel still up and the clean-up counters and free frames back where they started"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie \
+    -o "${COOKBOOK_STAGE}/usr/bin/addrspace-release" "${COOKBOOK_RECIPE}/addrspace-release.c" ${LDFLAGS}
+"""

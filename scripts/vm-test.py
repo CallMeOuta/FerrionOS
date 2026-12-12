@@ -15554,6 +15554,50 @@ def test_proc_handle_paths(vm, args):
     return True, f"all {len(passes)} cases passed; descriptions_dropped_unclosed=0, file_table_leases_dropped_unreleased=0, no kernel panic"
 
 
+def test_addrspace_release(vm, args):
+    """Logs in as `user` and runs addrspace-release: address spaces that hold one another, in any number or arrangement, are released with the kernel still up and the clean-up counters and free frames back where they started. Fails on a missing result or pass line, a probe that runs past 180s, a root uid, no answer afterwards, or a panic, kernel-mode exception, double fault, out-of-memory or unhandled exception line on serial (use --config desktop)."""
+    start = vm.mark()
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, f"no serial login prompt within {args.timeout}s"
+    vm.type("user\n")
+    time.sleep(3)
+    since = vm.mark()
+    vm.type("bash -c 'addrspace-release; echo addrspace-release-exit-$?'\n")
+    found = vm.wait_serial(r"(?s)\n(.*?)addrspace-release-exit-(\d+)\s", 180, since)
+    output = found.group(1) if found else vm.text(since)
+    status = int(found.group(2)) if found else None
+    log = vm.out / "addrspace-release.txt"
+    log.write_text(f"exit {status}\n{output}\n")
+    problems = []
+    if status is None:
+        problems.append("addrspace-release did not exit within 180s")
+    elif status != 0:
+        problems.append(f"addrspace-release exit {status}")
+    uid = re.search(r"addrspace-release: uid=(\d+)", output)
+    if uid is None or int(uid.group(1)) == 0:
+        problems.append(f"uid {uid.group(1) if uid else 'missing'}")
+    cases = ("line-1024", "line-1024-again", "fan-1024", "branching-256", "shared-source", "counters")
+    missing = [case for case in cases if not re.search(rf"(?m)^addrspace-release: pass {re.escape(case)}\r?$", output)]
+    if missing:
+        problems.append(f"missing pass lines {missing}")
+    if "addrspace-release: FAIL" in output or "addrspace-release: SETUP" in output:
+        problems.append("FAIL or SETUP line")
+    if not re.search(r"(?m)^addrspace-release: PASS\r?$", output):
+        problems.append("no PASS line")
+    if not problems:
+        mark = vm.mark()
+        vm.type("bash -c 'cat /scheme/sys/uname > /dev/null; echo addrspace-release-alive-$?'\n")
+        if not vm.wait_serial(r"addrspace-release-alive-0\s", 30, mark):
+            problems.append("no answer from the guest within 30s after the probe")
+    serial = vm.text(start)
+    for line in ("CS:    0000000000000008", "KERNEL PANIC", "Double fault", "OUT OF MEMORY", "UNHANDLED EXCEPTION"):
+        if line in serial:
+            problems.append(f"serial: {line}")
+    if problems:
+        return False, f"{'; '.join(problems)}; see {log}"
+    return True, "address spaces released in every case as user; kernel up, clean-up counters and free frames restored, nothing on serial"
+
+
 def test_tiocsctty(vm, args):
     """Logs in as `user` and runs tiocsctty-probe through fenced_run: checks forkpty/login_tty (no extra setsid/ioctl in the child) and direct setsid + ioctl(TIOCSCTTY, 0) attach the controlling terminal with tcgetpgrp == pid == sid and ttyname matching ptsname."""
     if not vm.wait_serial(r"login: ", args.timeout):
@@ -16388,6 +16432,7 @@ TESTS["blocked-wait"] = test_blocked_wait
 TESTS["echo-fence"] = test_echo_fence
 TESTS["handle-charge"] = test_handle_charge
 TESTS["proc-handle-paths"] = test_proc_handle_paths
+TESTS["addrspace-release"] = test_addrspace_release
 
 
 PASSWD_HASH_MIN_MEM_KIB = 65536

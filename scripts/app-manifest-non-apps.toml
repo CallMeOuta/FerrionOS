@@ -1,5 +1,8 @@
 format = 1
 
+[non_app.addrspace-release]
+reason = "In-OS test probe for address-space release checks."
+
 [non_app.audio-probe]
 reason = "In-OS test probe for audio ring and stream checks."
 
