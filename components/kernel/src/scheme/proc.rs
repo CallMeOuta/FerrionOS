@@ -318,11 +318,12 @@ const MAX_PROC_HANDLES_TOTAL: usize = 65_536;
 struct ProcHandleSlot(Option<Arc<AtomicUsize>>);
 
 impl ProcHandleSlot {
-    fn acquire() -> Result<Self> {
-        let Ok(addrsp) = AddrSpace::current() else {
-            return Ok(Self(None));
+    fn acquire_for(context: &Arc<ContextLock>, token: &mut CleanLockToken) -> Result<Self> {
+        let counter = {
+            let guard = context.read(token.token());
+            let addrsp = guard.addr_space().map_err(|_| Error::new(ESRCH))?;
+            Arc::clone(&addrsp.proc_handle_count)
         };
-        let counter = Arc::clone(&addrsp.proc_handle_count);
         counter
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_PROC_HANDLES_PER_PROCESS).then_some(n + 1)
@@ -795,7 +796,7 @@ fn new_handle(
     let slot = if is_authority {
         ProcHandleSlot::untracked()
     } else {
-        match ProcHandleSlot::acquire() {
+        match ProcHandleSlot::acquire_for(&handle.context, token) {
             Ok(slot) => slot,
             Err(err) => {
                 cleanup_uninserted_handle(handle, token);
