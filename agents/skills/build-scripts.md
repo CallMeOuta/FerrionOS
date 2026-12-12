@@ -28,7 +28,7 @@ These files run on Linux, macOS, FreeBSD and on FerrionOS itself, inside the Pod
 A tool the build needs on the host is declared once per package manager. Adding or renaming one touches all of these:
 
 - `native_bootstrap.sh`: every distribution function (`osx_macports`, `osx_homebrew`, `freebsd`, `archLinux`, `ubuntu`, `fedora`, `suse`, `gentoo`, `solus`, `redox`).
-- `podman/redox-base-containerfile`, the image Podman builds run in, and `podman/redox-toolchain-containerfile` when the toolchain build needs the tool too.
+- `podman/redox-base-containerfile`, the image Podman builds run in.
 - `flake.nix`, in the `native` shell.
 - `mk/depends.mk`, when make should refuse to start without it.
 

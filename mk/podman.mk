@@ -126,7 +126,7 @@ KERNEL_PATH_TARGET := $(ROOT)/$(KERNEL_PATH)/target/$(TARGET)
 # TODO: make this work using `make debug.kernel` and remove this
 kernel_debugger:
 	@echo "Building and running gdbgui container..."
-	podman build -t redox-kernel-debug - < $(ROOT)/podman/redox-gdb-containerfile
+	podman build -t redox-kernel-debug -f $(ROOT)/podman/redox-gdb-containerfile $(ROOT)/podman
 	podman run --rm -p 5000:5000 $(PODMAN_INTERACTIVE) --name redox-gdb \
 		-v "$(KERNEL_PATH_TARGET)/build/kernel.sym:/kernel.sym" \
 		-v "$(KERNEL_PATH_SOURCE)/src:/src" \

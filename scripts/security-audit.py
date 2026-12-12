@@ -807,9 +807,140 @@ def check_config_sub_pin():
                 f"pinned {config_sub_rel} matches sha256 in {script_rel}")
 
 
+def check_podman_containerfiles():
+    out = []
+    podman_dir = ROOT / "podman"
+    if not podman_dir.is_dir():
+        return out
+    checked_scripts = set()
+    for path in sorted(podman_dir.iterdir()):
+        if not path.is_file() or "containerfile" not in path.name.lower():
+            continue
+        subject = rel(path)
+        try:
+            text = path.read_text()
+        except OSError as err:
+            out.append(line("downloads", subject, "fail", f"cannot read {subject}: {err}"))
+            continue
+        from_lines = [l.strip() for l in text.splitlines() if re.match(r"^\s*FROM\s+", l)]
+        if not from_lines or not all(re.search(r"@sha256:[0-9a-f]{64}\b", fl) for fl in from_lines):
+            out.append(line("downloads", f"{subject}: FROM", "fail",
+                            f"{subject} uses a floating FROM image tag without @sha256 digest",
+                            f"pin FROM with @sha256:<64-hex> in {subject}"))
+        else:
+            out.append(line("downloads", f"{subject}: FROM", "pass",
+                            f"FROM digest pinned in {subject}"))
+        has_apt = bool(re.search(r"\bapt-get\s+install\b", text))
+        if has_apt:
+            snap_ok = all(
+                re.search(pat, text, re.MULTILINE)
+                for pat in (
+                    r"^ARG APT_SNAPSHOT=\d{8}T\d{6}Z$",
+                    r"snapshot\.debian\.org/archive/debian/\$\{APT_SNAPSHOT\}/",
+                    r"rm (?:-f )?/etc/apt/sources\.list\.d/debian\.sources",
+                )
+            )
+            out.append(line("downloads", f"{subject}: apt-snapshot",
+                            "pass" if snap_ok else "fail",
+                            f"apt snapshot pinned in {subject}" if snap_ok else
+                            f"{subject} runs apt-get install without pinned APT_SNAPSHOT",
+                            "" if snap_ok else f"pin APT_SNAPSHOT in {subject}"))
+        for lineno, joined in join_continued_lines(text):
+            st = joined.strip()
+            if not st or st.startswith("#"):
+                continue
+            if re.match(r"^ADD\s+https?://", st, re.IGNORECASE):
+                out.append(line("downloads", f"{subject}:{lineno}: ADD", "fail",
+                                f"remote ADD without hash check in {subject}:{lineno}",
+                                f"replace ADD with curl/wget plus sha256sum --check in {subject}"))
+            if re.search(r"\|\s*(?:env\s+)?(?:ba)?sh\b", st):
+                out.append(line("downloads", f"{subject}:{lineno}: pipe-sh", "fail",
+                                f"piped shell execution in {subject}:{lineno}",
+                                f"download to a file, check sha256sum, then run in {subject}"))
+            if re.search(r"\b(?:curl|wget)\b", st) and re.search(r"https?://|\$\{[A-Z0-9_]*URL", st):
+                if "sha256sum --check" not in st:
+                    out.append(line("downloads", f"{subject}:{lineno}: download", "fail",
+                                    f"unverified remote download in {subject}:{lineno}",
+                                    f"verify downloaded file with sha256sum --check in {subject}"))
+            if re.search(r"\bpip3?\s+install\b", st):
+                if "--require-hashes" not in st:
+                    out.append(line("downloads", f"{subject}:{lineno}: pip", "fail",
+                                    f"pip install without --require-hashes in {subject}:{lineno}",
+                                    f"pin all packages with --require-hashes in {subject}"))
+                else:
+                    m_req = re.search(r"-r\s+(\S+)", st)
+                    if m_req:
+                        req_name = Path(m_req.group(1)).name
+                        req_path = podman_dir / req_name
+                        out.extend(check_pip_requirements_hashes(req_path))
+                    else:
+                        out.append(line("downloads", f"{subject}:{lineno}: pip", "pass",
+                                        f"pip install uses --require-hashes in {subject}:{lineno}"))
+            m_copy = re.match(r"^COPY\s+(?:--[^\s]+\s+)*(\S+)\s+", st)
+            if m_copy:
+                copied = podman_dir / Path(m_copy.group(1)).name
+                if copied.is_file() and copied.suffix == ".sh":
+                    checked_scripts.add(copied)
+    for sh_path in sorted(podman_dir.glob("*.sh")):
+        checked_scripts.add(sh_path)
+    for sh_path in sorted(checked_scripts):
+        subject = rel(sh_path)
+        try:
+            text = sh_path.read_text()
+        except OSError as err:
+            out.append(line("downloads", subject, "fail", f"cannot read {subject}: {err}"))
+            continue
+        has_sha_check = "sha256sum --check" in text
+        bad = False
+        for lineno, joined in join_continued_lines(text):
+            st = joined.strip()
+            if not st or st.startswith("#"):
+                continue
+            if re.search(r"\|\s*(?:env\s+)?(?:ba)?sh\b", st):
+                bad = True
+                out.append(line("downloads", f"{subject}:{lineno}: pipe-sh", "fail",
+                                f"piped shell execution in {subject}:{lineno}",
+                                f"download to a file, verify sha256sum, then run in {subject}"))
+            if re.search(r"\b(?:curl|wget)\b", st) and not has_sha_check:
+                bad = True
+                out.append(line("downloads", f"{subject}:{lineno}: download", "fail",
+                                f"download in {subject}:{lineno} lacks sha256sum --check",
+                                f"verify downloaded file with sha256sum --check in {subject}"))
+        if not bad:
+            out.append(line("downloads", subject, "pass",
+                            f"no unverified downloads or piped shell installs in {subject}"))
+    return out
+
+
+def check_pip_requirements_hashes(req_path):
+    subject = rel(req_path)
+    if not req_path.is_file():
+        return [line("downloads", subject, "fail",
+                     f"pip requirements file {subject} is missing",
+                     f"commit hash-locked {subject}")]
+    text = req_path.read_text()
+    entries = 0
+    for lineno, joined in join_continued_lines(text):
+        st = joined.strip()
+        if not st or st.startswith("#"):
+            continue
+        entries += 1
+        if "==" not in st or not re.search(r"--hash=sha256:[0-9a-f]{64}\b", st):
+            return [line("downloads", f"{subject}:{lineno}", "fail",
+                         f"unpinned pip requirement at {subject}:{lineno}",
+                         f"pin exact version and --hash=sha256:<64-hex> in {subject}")]
+    if entries == 0:
+        return [line("downloads", subject, "fail",
+                     f"pip requirements file {subject} has no entries",
+                     f"populate hash-locked entries in {subject}")]
+    return [line("downloads", subject, "pass",
+                 f"{entries} hash-locked pip packages in {subject}")]
+
+
 def check_downloads():
     out = []
     out.append(check_config_sub_pin())
+    out.extend(check_podman_containerfiles())
     for subject, file, marker, note, fix in DOWNLOADS:
         try:
             text = (ROOT / file).read_text()
