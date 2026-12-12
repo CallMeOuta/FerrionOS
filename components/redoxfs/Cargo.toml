@@ -71,6 +71,7 @@ xts-mode = { version = "0.5", default-features = false }
 zerocopy = "0.8.55"
 
 [features]
+boot-wipe = ["aes/zeroize", "argon2/zeroize"]
 default = ["std", "log", "fuse"]
 fuse = [
     "fuser",

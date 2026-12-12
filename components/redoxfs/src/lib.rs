@@ -55,6 +55,8 @@ mod allocator;
 #[cfg(feature = "std")]
 mod archive;
 mod block;
+#[cfg(feature = "boot-wipe")]
+pub mod boot;
 #[cfg(feature = "std")]
 mod clone;
 mod dir;

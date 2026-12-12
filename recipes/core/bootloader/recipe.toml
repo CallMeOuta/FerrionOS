@@ -10,14 +10,30 @@ patches = ["ferrion-quiet-boot.patch", "ferrion-verified-boot.patch", "ferrion-m
 template = "custom"
 dev-dependencies = ["redoxfs"]
 script = """
-OUTDIR="${COOKBOOK_BUILD}"
+loader_work="${COOKBOOK_BUILD:?}/boot-work"
+mkdir -m 700 "$loader_work" || exit 1
+trap 'rm -rf -- "${loader_work:?}"' EXIT
+OUTDIR="$loader_work"
+mkdir "$OUTDIR/loader" "$OUTDIR/components"
+cp -R "$COOKBOOK_SOURCE"/{Cargo.toml,Cargo.lock,Makefile,src,mk,targets,asm,linkers} "$OUTDIR/loader/"
+ln -s "$COOKBOOK_RECIPE/../redoxfs/source" "$OUTDIR/components/redoxfs"
+pin=26a499eeaf55d42fb24206830345e26fb8f5f835
+cache="${COOKBOOK_SHARED_CARGO_HOME:-${CARGO_HOME:-$HOME/.cargo}}"
+runtime=("$cache"/git/db/uefi-*)
+if [[ ! -d "${runtime[0]}" ]] || ! git -C "${runtime[0]}" cat-file -e "$pin^{commit}"; then
+    TARGET=x86_64-unknown-uefi cookbook_cargo_fetch_locked "$COOKBOOK_SOURCE/Cargo.toml"
+    runtime=("$cache"/git/db/uefi-*)
+fi
+[[ "${#runtime[@]}" == 1 && -d "${runtime[0]}" ]]
+git -C "${runtime[0]}" archive "$pin" crates/uefi_std | tar -x -C "$OUTDIR/loader"
+patch -d "$OUTDIR/loader" -p1 --batch --forward --fuzz=0 < "$COOKBOOK_RECIPE/ferrion-halt-wipe.patch"
 mkdir -pv "${COOKBOOK_STAGE}/usr/lib/boot"
 
 function bootloader {
     export TARGET="$1"
     src="$2"
     dst="$3"
-    "${COOKBOOK_MAKE}" -j "${COOKBOOK_MAKE_JOBS}" -f "${COOKBOOK_SOURCE}/Makefile" -C "${OUTDIR}" "${OUTDIR}/${src}"
+    "${COOKBOOK_MAKE}" -j "${COOKBOOK_MAKE_JOBS}" -f "$OUTDIR/loader/Makefile" -C "${OUTDIR}" "${OUTDIR}/${src}"
     cp -v "${OUTDIR}/${src}" "${COOKBOOK_STAGE}/usr/lib/boot/${dst}"
 }
 

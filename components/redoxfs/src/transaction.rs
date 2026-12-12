@@ -337,7 +337,10 @@ impl<'a, D: Disk> Transaction<'a, D> {
         }
 
         // Update header to next generation
-        let generation = self.header.update(self.fs.cipher_opt.as_ref());
+        let generation = self.header.update(match &self.fs.cipher_opt {
+            Some(cipher) => Some(cipher),
+            None => None,
+        });
         let gen_block = generation % HEADER_RING;
 
         assert!(!self.fs.access.is_read_only(), "write_at under ReadOnly");

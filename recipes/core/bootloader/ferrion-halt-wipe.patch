@@ -1,0 +1,379 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -23,18 +23,18 @@
+ spin = "0.9.5"
+ 
+ [dependencies.redoxfs]
+-path = "../../redoxfs/source"
++path = "../components/redoxfs"
+ default-features = false
+-features = ["log"]
++features = ["log", "boot-wipe"]
+ 
+ [target.'cfg(target_os = "uefi")'.dependencies]
+ redox_uefi = { git = "https://gitlab.redox-os.org/redox-os/uefi.git" }
+-redox_uefi_std = { git = "https://gitlab.redox-os.org/redox-os/uefi.git" }
++redox_uefi_std = { path = "crates/uefi_std" }
+ 
+ #TODO: riscv cannot use target_os = "uefi" at this time
+ [target.'cfg(target_arch = "riscv64")'.dependencies]
+ redox_uefi = { git = "https://gitlab.redox-os.org/redox-os/uefi.git" }
+-redox_uefi_std = { git = "https://gitlab.redox-os.org/redox-os/uefi.git" }
++redox_uefi_std = { path = "crates/uefi_std" }
+ 
+ [target."aarch64-unknown-uefi".dependencies]
+ dmidecode = "0.8.0"
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -11,6 +11,7 @@
+  "cfg-if",
+  "cipher",
+  "cpufeatures",
++ "zeroize",
+ ]
+ 
+ [[package]]
+@@ -21,6 +22,7 @@
+ dependencies = [
+  "base64ct",
+  "blake2",
++ "zeroize",
+ ]
+ 
+ [[package]]
+@@ -348,7 +350,6 @@
+ [[package]]
+ name = "redox_uefi_std"
+ version = "0.1.14"
+-source = "git+https://gitlab.redox-os.org/redox-os/uefi.git#26a499eeaf55d42fb24206830345e26fb8f5f835"
+ dependencies = [
+  "redox_uefi",
+  "redox_uefi_alloc",
+@@ -514,3 +515,9 @@
+  "quote",
+  "syn",
+ ]
++
++[[package]]
++name = "zeroize"
++version = "1.9.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+--- a/crates/uefi_std/Cargo.toml
++++ b/crates/uefi_std/Cargo.toml
+@@ -11,5 +11,5 @@
+ name = "uefi_std"
+ 
+ [dependencies]
+-redox_uefi = { path = "../uefi", version = "0.1.14" }
+-redox_uefi_alloc = { path = "../uefi_alloc", version = "0.1.14" }
++redox_uefi = { git = "https://gitlab.redox-os.org/redox-os/uefi.git" }
++redox_uefi_alloc = { git = "https://gitlab.redox-os.org/redox-os/uefi.git" }
+--- a/crates/uefi_std/src/rt/panic.rs
++++ b/crates/uefi_std/src/rt/panic.rs
+@@ -1,5 +1,9 @@
+ #[panic_handler]
+ pub fn panic(pi: &core::panic::PanicInfo) -> ! {
++    unsafe extern "C" {
++        fn ferrion_wipe();
++    }
++    unsafe { ferrion_wipe() };
+     print!("SETUP PANIC: {}", pi);
+ 
+     loop {}
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -27,6 +27,7 @@
+ mod editor;
+ mod logger;
+ mod serial_16550;
++mod wipe;
+ // Verified boot runs on UEFI only; the BIOS bootloader gets a stub that never verifies.
+ #[cfg(any(target_arch = "riscv64", target_os = "uefi"))]
+ mod verify;
+@@ -490,20 +491,9 @@
+     mode_opt
+ }
+ 
+-/// Overwrites a buffer that held a passphrase with zeros. The writes are volatile so the compiler
+-/// keeps them although nothing reads the buffer afterwards.
+-fn wipe(buf: &mut [u8]) {
+-    for byte in buf.iter_mut() {
+-        unsafe { ptr::write_volatile(byte, 0) };
+-    }
+-    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+-}
+-
+-/// Overwrites a passphrase's whole allocation with zeros, then drops it.
+-fn wipe_password(mut password: String) {
+-    let buf = unsafe { password.as_mut_vec() };
+-    let capacity = buf.capacity();
+-    wipe(unsafe { slice::from_raw_parts_mut(buf.as_mut_ptr(), capacity) });
++fn wipe_password(password: String) {
++    unsafe { wipe::INPUT.clear() };
++    drop(password);
+ }
+ 
+ struct UnlockReport {
+@@ -544,11 +534,12 @@
+     loud_print!("{}", label);
+ }
+ 
++#[inline(never)]
+ fn redoxfs<O: Os>(
+     os: &O,
+ ) -> (
+     redoxfs::FileSystem<O::D>,
+-    Option<&'static [u8]>,
++    Option<(*mut u8, usize)>,
+     Option<UnlockReport>,
+ ) {
+     let attempts = 10;
+@@ -559,32 +550,40 @@
+             let accounts = accounts.get_or_insert_with(|| os.unlock_accounts());
+             draw_unlock_prompt(os, accounts, attempt, attempts);
+ 
+-            let mut password = String::with_capacity(64);
++            let mut password = String::with_capacity(wipe::PAGE_BYTES);
++            let input = unsafe { password.as_mut_vec().as_mut_ptr() };
++            assert!(unsafe { wipe::INPUT.register(input) });
++            let mut overflow = false;
+ 
+             loop {
+                 match os.get_key() {
++                    OsKey::Enter => break,
++                    _ if overflow => (),
+                     OsKey::Backspace | OsKey::Delete => {
+-                        if !password.is_empty() {
++                        if password.pop().is_some() {
+                             loud_print!("\x08 \x08");
+-                            password.pop();
+                         }
+                     }
+-                    OsKey::Char(c) => {
+-                        loud_print!("*");
+-                        if password.len() + c.len_utf8() > password.capacity() {
+-                            let mut bigger = String::with_capacity(password.capacity() * 2);
+-                            bigger.push_str(&password);
+-                            wipe_password(mem::replace(&mut password, bigger));
++                    OsKey::Char(character) => {
++                        if password.len() + character.len_utf8() > wipe::PAGE_BYTES {
++                            overflow = true;
++                            loud_println!("Passphrase too long. Press Enter to retry.");
++                            continue;
+                         }
+-                        password.push(c)
++                        loud_print!("*");
++                        password.push(character);
+                     }
+-                    OsKey::Enter => break,
+                     _ => (),
+                 }
+             }
+ 
+             os.clear_text();
++            os.clear_keyboard();
+ 
++            if overflow {
++                wipe_password(password);
++                continue;
++            }
+             if !password.is_empty() {
+                 password_opt = Some(password);
+             } else {
+@@ -594,30 +593,29 @@
+         match os.filesystem(password_opt.as_ref().map(|x| x.as_bytes())) {
+             Ok(fs) => {
+                 let report = password_opt.as_ref().and_then(|password| {
+-                    fs.header
+-                        .unlock(password.as_bytes())
+-                        .map(|(slot, _)| UnlockReport {
+-                            slot,
+-                            recovery: recovery_shaped(password.as_bytes()),
+-                        })
++                    fs.unlock_slot.map(|slot| UnlockReport {
++                        slot,
++                        recovery: recovery_shaped(password.as_bytes()),
++                    })
+                 });
+                 return (
+                     fs,
+                     password_opt.map(|password| {
+                         let password_size = password.len();
+-                        let password_base = os.alloc_zeroed_page_aligned(password_size);
++                        let password_base = os.alloc_zeroed_page_aligned(wipe::PAGE_BYTES);
++                        assert!(unsafe { wipe::PAGE.register(password_base) });
+ 
+                         area_add(OsMemoryEntry {
+                             base: password_base as u64,
+-                            size: password_size as u64,
++                            size: wipe::PAGE_BYTES as u64,
+                             kind: OsMemoryKind::Reserved,
+                         });
+ 
+                         unsafe {
+                             ptr::copy(password.as_ptr(), password_base, password_size);
+-                            wipe_password(password);
+-                            slice::from_raw_parts(password_base, password_size)
+                         }
++                        wipe_password(password);
++                        (password_base, password_size)
+                     }),
+                     report,
+                 );
+@@ -791,6 +789,9 @@
+     };
+ 
+     let (mut fs, password_opt, unlock) = redoxfs(os);
++    if password_opt.is_some() {
++        redoxfs::boot::scrub_stack(usize::MAX);
++    }
+     let hardware_live = hardware_live(&mut fs);
+     HARDWARE_LIVE.store(hardware_live, Ordering::Relaxed);
+     if hardware_live {
+@@ -970,14 +971,11 @@
+             write!(w, "{:>02x}", fs.header.uuid()[i]).unwrap();
+         }
+         writeln!(w).unwrap();
+-        if let Some(password) = password_opt {
+-            writeln!(
+-                w,
+-                "REDOXFS_PASSWORD_ADDR={:016x}",
+-                password.as_ptr() as usize
+-            )
+-            .unwrap();
+-            writeln!(w, "REDOXFS_PASSWORD_SIZE={:016x}", password.len()).unwrap();
++        drop(fs);
++        if let Some((base, size)) = password_opt {
++            redoxfs::boot::scrub_stack(usize::MAX);
++            writeln!(w, "REDOXFS_PASSWORD_ADDR={:016x}", base as usize).unwrap();
++            writeln!(w, "REDOXFS_PASSWORD_SIZE={:016x}", size).unwrap();
+         }
+ 
+         #[cfg(target_arch = "riscv64")]
+--- a/src/os/mod.rs
++++ b/src/os/mod.rs
+@@ -130,6 +130,7 @@
+     fn get_key(&self) -> OsKey;
+ 
+     fn clear_text(&self);
++    fn clear_keyboard(&self) {}
+     fn get_text_position(&self) -> (usize, usize);
+     fn set_text_position(&self, x: usize, y: usize);
+     fn set_text_highlight(&self, highlight: bool);
+--- a/src/os/bios/mod.rs
++++ b/src/os/bios/mod.rs
+@@ -229,6 +229,10 @@
+         vga.clear();
+     }
+ 
++    fn clear_keyboard(&self) {
++        crate::wipe::clear_keyboard();
++    }
++
+     fn get_text_position(&self) -> (usize, usize) {
+         let vga = VGA.lock();
+         (vga.x, vga.y)
+@@ -268,6 +272,7 @@
+     thunk15: extern "C" fn(),
+     thunk16: extern "C" fn(),
+ ) -> ! {
++    crate::wipe::set_stack_bounds();
+     unsafe {
+         #[cfg(feature = "serial_debug")]
+         {
+--- a/src/os/bios/panic.rs
++++ b/src/os/bios/panic.rs
+@@ -7,6 +7,7 @@
+ /// Required to handle panics
+ #[panic_handler]
+ pub fn rust_begin_unwind(info: &PanicInfo) -> ! {
++    crate::wipe::ferrion_wipe();
+     unsafe {
+         println!("BOOTLOADER PANIC:\n{}", info);
+         loop {
+--- a/src/os/uefi/arch/aarch64.rs
++++ b/src/os/uefi/arch/aarch64.rs
+@@ -122,7 +122,7 @@
+         } else if currentel == (1 << 2) {
+             // Already in EL1
+         } else {
+-            //TODO: what to do if not EL2 or already EL1?
++            crate::wipe::ferrion_wipe();
+             loop {
+                 asm!("wfi");
+             }
+--- a/src/os/uefi/mod.rs
++++ b/src/os/uefi/mod.rs
+@@ -549,6 +549,7 @@
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn main() -> Status {
++    crate::wipe::set_stack_bounds();
+     let uefi = std::system_table();
+ 
+     let _ = (uefi.BootServices.SetWatchdogTimer)(0, 0, 0, ptr::null());
+--- a/src/verify.rs
++++ b/src/verify.rs
+@@ -44,6 +44,7 @@
+ 
+ /// Stops the boot with a message on screen and serial, shown by a quiet boot too.
+ fn refuse(reason: core::fmt::Arguments) -> ! {
++    crate::wipe::ferrion_wipe();
+     loud_println!();
+     loud_println!("FerrionOS verified boot refused to start: {}", reason);
+     loud_println!("This bootloader starts only a kernel and initfs signed with its built-in key.");
+--- /dev/null
++++ b/src/wipe.rs
+@@ -0,0 +1,51 @@
++use redoxfs::boot::{CIPHER, Region};
++
++pub const PAGE_BYTES: usize = 4096;
++pub static INPUT: Region<PAGE_BYTES> = Region::empty();
++pub static PAGE: Region<PAGE_BYTES> = Region::empty();
++
++const CEILING_BYTES: usize = 4096;
++
++#[cfg(all(target_arch = "x86", target_os = "none"))]
++#[inline(never)]
++pub fn set_stack_bounds() {
++    unsafe extern "C" {
++        static __end: u8;
++    }
++    let top = 0u8;
++    let top = core::hint::black_box(&raw const top) as usize;
++    unsafe { redoxfs::boot::set_stack_bounds(&raw const __end as usize, top + CEILING_BYTES) };
++}
++
++#[cfg(any(target_arch = "riscv64", target_os = "uefi"))]
++#[inline(never)]
++pub fn set_stack_bounds() {
++    const STACK_BYTES: usize = 96 * 1024;
++    let top = 0u8;
++    let top = core::hint::black_box(&raw const top) as usize;
++    unsafe {
++        redoxfs::boot::set_stack_bounds(top.saturating_sub(STACK_BYTES), top + CEILING_BYTES)
++    };
++}
++
++#[cfg(all(target_arch = "x86", target_os = "none"))]
++pub fn clear_keyboard() {
++    const KEYBOARD_BASE: usize = 0x41e;
++    const KEYBOARD_BYTES: usize = 32;
++    let base = KEYBOARD_BASE as *mut u8;
++    for offset in 0..KEYBOARD_BYTES {
++        unsafe { base.wrapping_add(offset).write_volatile(0) };
++    }
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn ferrion_wipe() {
++    #[cfg(all(target_arch = "x86", target_os = "none"))]
++    clear_keyboard();
++    unsafe {
++        CIPHER.clear();
++        INPUT.clear();
++        PAGE.clear();
++    }
++    redoxfs::boot::scrub_stack(usize::MAX);
++}

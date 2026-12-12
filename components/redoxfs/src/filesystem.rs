@@ -43,6 +43,12 @@ impl Access {
     }
 }
 
+pub(crate) type PayloadCipher = Xts128<Aes128>;
+#[cfg(not(feature = "boot-wipe"))]
+type Cipher = PayloadCipher;
+#[cfg(feature = "boot-wipe")]
+use crate::boot::Cipher;
+
 /// A file system
 pub struct FileSystem<D: Disk> {
     //TODO: make private
@@ -52,7 +58,9 @@ pub struct FileSystem<D: Disk> {
     //TODO: make private
     pub header: Header,
     pub(crate) allocator: Allocator,
-    pub(crate) cipher_opt: Option<Xts128<Aes128>>,
+    pub(crate) cipher_opt: Option<Cipher>,
+    #[cfg(feature = "boot-wipe")]
+    pub unlock_slot: Option<usize>,
     pub(crate) compress_cache: Vec<u8>,
     pub node_usages: BTreeMap<u32, u64>,
     pub access: Access,
@@ -136,13 +144,19 @@ impl<D: Disk> FileSystem<D> {
                 return Err(Error::new(ENOENT));
             }
 
+            #[cfg(feature = "boot-wipe")]
+            let mut unlock_slot = None;
             let cipher_opt = match password_opt {
                 Some(password) => {
                     if !header.encrypted() {
                         // Header not encrypted but password provided
                         return Err(Error::new(EKEYREJECTED));
                     }
-                    match header.cipher(password) {
+                    #[cfg(feature = "boot-wipe")]
+                    let unlocked = crate::boot::unlock(&header, password, &mut unlock_slot)?;
+                    #[cfg(not(feature = "boot-wipe"))]
+                    let unlocked = header.cipher(password);
+                    match unlocked {
                         Some(cipher) => Some(cipher),
                         None => {
                             // Header encrypted with a different password
@@ -165,6 +179,8 @@ impl<D: Disk> FileSystem<D> {
                 header,
                 allocator: Allocator::default(),
                 cipher_opt,
+                #[cfg(feature = "boot-wipe")]
+                unlock_slot,
                 compress_cache: compress_cache(),
                 node_usages: BTreeMap::new(),
                 access: Access::ReadWrite {
@@ -265,7 +281,10 @@ impl<D: Disk> FileSystem<D> {
                     (Key::new().unwrap(), Key::new().unwrap()),
                 )
                 .unwrap();
-                Some(header.key_slots[0].cipher(password).unwrap())
+                let cipher = header.key_slots[0].cipher(password).unwrap();
+                #[cfg(feature = "boot-wipe")]
+                let cipher = Cipher::register(alloc::boxed::Box::new(cipher))?;
+                Some(cipher)
             }
             None => None,
         };
@@ -276,6 +295,8 @@ impl<D: Disk> FileSystem<D> {
             header,
             allocator: Allocator::default(),
             cipher_opt,
+            #[cfg(feature = "boot-wipe")]
+            unlock_slot: password_opt.map(|_| 0),
             compress_cache: compress_cache(),
             node_usages: BTreeMap::new(),
             access: Access::ReadWrite {

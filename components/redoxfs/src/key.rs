@@ -124,7 +124,28 @@ impl KeySlot {
             params_builder.params()?,
         );
 
+        #[cfg(not(feature = "boot-wipe"))]
         argon2.hash_password_into(password, &salt.0, &mut key.0)?;
+        #[cfg(feature = "boot-wipe")]
+        {
+            let count = argon2.params().block_count();
+            let mut memory = alloc::vec::Vec::new();
+            memory
+                .try_reserve_exact(count)
+                .map_err(|_| argon2::Error::MemoryTooMuch)?;
+            memory.resize(count, argon2::Block::default());
+            let result = argon2.hash_password_into_with_memory(
+                password,
+                &salt.0,
+                &mut key.0,
+                memory.as_mut_slice(),
+            );
+            for block in &mut memory {
+                unsafe { core::ptr::write_volatile(block, argon2::Block::default()) };
+            }
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            result?;
+        }
 
         Ok(key.into_aes())
     }
