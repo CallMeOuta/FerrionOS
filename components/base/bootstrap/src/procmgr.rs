@@ -1175,8 +1175,15 @@ impl<'a> ProcScheme<'a> {
             sig_pctl: None,
             rtqs: Vec::new(),
         }));
-        if let Err(err) = new_process.borrow_mut().sync_kernel_attrs(&self.auth) {
+        let sync_res = new_process.borrow_mut().sync_kernel_attrs(&self.auth);
+        if let Err(err) = sync_res {
             log::warn!("Failed to set kernel attrs when forking: {err}");
+            let _ = self.queue.unsubscribe(thread_ident, thread_ident);
+            let _ = new_process.borrow().threads[0]
+                .borrow()
+                .status_hndl
+                .write(&(ContextVerb::ForceKill as usize).to_ne_bytes());
+            return Err(err);
         }
 
         if let Some(group) = self.groups.get(&pgid) {
@@ -2929,6 +2936,9 @@ impl<'a> ProcScheme<'a> {
             }
         }
 
+        let old = (
+            proc.ruid, proc.euid, proc.suid, proc.rgid, proc.egid, proc.sgid,
+        );
         if let Some(new_ruid) = new_ruid {
             proc.ruid = new_ruid;
         }
@@ -2949,6 +2959,11 @@ impl<'a> ProcScheme<'a> {
         }
         if let Err(err) = proc.sync_kernel_attrs(&self.auth) {
             log::warn!("Failed to sync proc attrs in setresugid: {err}");
+            (
+                proc.ruid, proc.euid, proc.suid, proc.rgid, proc.egid, proc.sgid,
+            ) = old;
+            let _ = proc.sync_kernel_attrs(&self.auth);
+            return Err(err);
         }
         Ok(())
     }
