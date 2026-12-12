@@ -138,12 +138,15 @@ pub fn main() -> ! {
         kernel_schemes,
         false,
         0,
-        |write_fd, socket, _, _| unsafe {
-            crate::initfs::run(
-                core::slice::from_raw_parts(initfs_start, initfs_length),
-                write_fd,
-                socket,
-            );
+        |write_fd, socket, auth, _| {
+            drop(auth);
+            unsafe {
+                crate::initfs::run(
+                    core::slice::from_raw_parts(initfs_start, initfs_length),
+                    write_fd,
+                    socket,
+                );
+            }
         },
     );
 
@@ -203,7 +206,8 @@ pub fn main() -> ! {
         kernel_schemes,
         false,
         0,
-        |write_fd, socket, _, kernel_schemes| {
+        |write_fd, socket, auth, kernel_schemes| {
+            drop(auth);
             drop(FdGuard::new(pty_auth_raw));
             drop(FdGuard::new(proc_creds_raw));
             drop(FdGuard::new(init_cap_raw));
