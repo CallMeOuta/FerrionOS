@@ -15830,6 +15830,50 @@ def test_rlimit_nofile(vm, args):
     return False, f"exit dyn={d_st} static={s_st}, passed {len(passed)}/{len(expected)}: {detail}; see {vm.out / 'rlimit-nofile.txt'}"
 
 
+def test_borrow_rights(vm, args):
+    """Logs in as root (for scheme-creation-cap in the Site 4 server-leak cases) and runs borrow-rights: checks that pinned user-scheme borrows refuse RO/RX/PROT_NONE write-backs and PROT_NONE reads with EFAULT and leak no pinned head grant in the serving daemon, while preserving small, large, lazy, cross-boundary, guard-adjacent, shared, and post-fork COW writable reads and writes from RO/RX memory (use --config desktop)."""
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, f"no serial login prompt within {args.timeout}s"
+    since = vm.mark()
+    vm.type("root\n")
+    if not vm.wait_serial(r"(?i)password: ", 20, since):
+        return False, f"no password prompt for root; see {vm.out}"
+    vm.type("password\n")
+    if not vm.wait_serial(r"root:.*# ", 20, since):
+        return False, f"no root shell; see {vm.out}"
+    passes = (
+        "read-into-ro-page",
+        "read-into-rx-page",
+        "read-into-none-page",
+        "write-from-none-page",
+        "read-unaligned-rw-then-ro",
+        "server-unmapped-no-pin-leak",
+        "server-ro-no-request",
+        "read-small-rw",
+        "read-large-rw",
+        "read-lazy-untouched-rw",
+        "read-spanning-boundary-rw",
+        "write-from-ro-page",
+        "write-from-rx-page",
+        "read-next-to-guard",
+        "read-into-shared-mapping",
+        "read-into-cow-after-fork",
+    )
+    since = vm.mark()
+    vm.type("bash -c 'borrow-rights; echo borrow-rights-exit-$?'\n")
+    found = vm.wait_serial(r"(?s)\n(.*?)borrow-rights-exit-(\d+)\s", 120, since)
+    output = found.group(1) if found else vm.text(since)
+    status = int(found.group(2)) if found else None
+    log = vm.out / "borrow-rights.txt"
+    log.write_text(f"exit {status}\n{output}\n")
+    if status is None:
+        return False, f"borrow-rights did not exit within 120s; see {log}"
+    missing = [name for name in passes if f"borrow-rights: pass {name}" not in output]
+    if status != 0 or "borrow-rights: FAIL" in output or missing or not re.search(r"borrow-rights: PASS\r?\n", output):
+        return False, f"borrow-rights failed (exit {status}, missing {missing}); see {log}"
+    return True, f"all {len(passes)} borrow-rights cases passed"
+
+
 def test_new_thread_exit(vm, args):
     """Creating a thread while a process is exiting cannot prevent the process from being reaped."""
     if not user_bash(vm, args.timeout):
@@ -15913,6 +15957,7 @@ TESTS["event-del-purge"] = test_event_del_purge
 TESTS["desktop-regions"] = test_desktop_regions
 TESTS["shm-reuse"] = test_shm_reuse
 TESTS["shm-read-back"] = test_shm_read_back
+TESTS["borrow-rights"] = test_borrow_rights
 TESTS["resolver"] = test_resolver
 TESTS["cli-tools"] = test_cli_tools
 TESTS["dlopen-ctor"] = test_dlopen_ctor

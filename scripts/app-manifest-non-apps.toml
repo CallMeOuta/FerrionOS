@@ -15,6 +15,9 @@ reason = "Command-line shell."
 [non_app.bootloader]
 reason = "UEFI and BIOS bootloader for starting the kernel."
 
+[non_app.borrow-rights]
+reason = "In-OS test probe for scheme call buffer access checks."
+
 [non_app.bottom]
 reason = "Terminal system monitor command-line tool."
 

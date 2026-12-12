@@ -1,0 +1,11 @@
+[package]
+description = "Checks that pinned user-scheme borrows enforce caller present rights and leave no pinned head grant leaked in the serving daemon on refusal, while preserving writable reads, COW after fork, shared mappings, guard-adjacent buffers, and writes from RO/RX memory"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie \
+    -o "${COOKBOOK_STAGE}/usr/bin/borrow-rights" "${COOKBOOK_RECIPE}/borrow-rights.c" ${LDFLAGS} -lpthread
+"""
