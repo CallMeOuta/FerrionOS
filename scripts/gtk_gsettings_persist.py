@@ -17,6 +17,8 @@ from loupe_view import (
     window_rect,
 )
 
+from guest_read import read_guest
+
 FIXTURE_RGB = (220, 40, 40)
 FIXTURE_SIZE = 256
 EXIT_POLL_ITERS = 30
@@ -143,7 +145,7 @@ def run_gtk_gsettings_persist(vm, args, helpers):
         vm.command("sendkey meta_l-shift-e")
         exited = False
         for _ in range(EXIT_POLL_ITERS):
-            _, ctx = run_user("grep ferrion-wm /scheme/sys/context 2>/dev/null || true", timeout=15)
+            ctx = read_guest(run_user, "grep ferrion-wm /scheme/sys/context", timeout=15, grep=True)
             if not re.search(r"(?m)^\s*\d+\s+\d+\s.*ferrion-wm\b", ctx):
                 exited = True
                 break

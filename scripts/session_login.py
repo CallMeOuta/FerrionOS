@@ -4,6 +4,8 @@ import re
 import shlex
 import time
 
+from guest_read import read_guest
+
 
 CURSOR_EVENT_RE = re.compile(r"FERRION_CURSOR\s+read_us=(\d+)\s+completed_us=(\d+)\s+x=(-?\d+)\s+y=(-?\d+)")
 DESKTOP_BIND_APP_ID = "com.system76.CosmicTerm"
@@ -23,7 +25,7 @@ def parse_windows_json(output):
 
 
 def context_owners(vm, run_status, pattern):
-    _, output = run_status(vm, f"grep '{pattern}' /scheme/sys/context")
+    output = read_guest(run_status, vm, f"grep '{pattern}' /scheme/sys/context", timeout=120, grep=True)
     return [int(m) for m in re.findall(rf"(?m)^\s*\d+\s+(\d+)\s.*{re.escape(pattern)}\b", output)]
 
 

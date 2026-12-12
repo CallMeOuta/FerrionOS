@@ -4,6 +4,8 @@ import re
 import time
 from pathlib import Path
 
+from guest_read import read_guest
+
 MAX_STOP_POLLS = 40
 MAX_READY_POLLS = 60
 MAX_FINISH_POLLS = 80
@@ -73,8 +75,8 @@ def stop_ferrion_wm(vm, run_status):
         30,
     )
     for _ in range(MAX_STOP_POLLS):
-        _, out = run_status(vm, "/bin/bash -c 'ps | grep -v grep | grep ferrion-wm || true'", 20)
-        if "ferrion-wm" not in out:
+        out = read_guest(run_status, vm, "grep -F ferrion-wm /scheme/sys/context", timeout=20, grep=True)
+        if not re.search(r"(?m)^\s*\d+\s+\d+\s.*ferrion-wm\b", out):
             return True
         time.sleep(0.25)
     return False
