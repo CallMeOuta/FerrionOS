@@ -28,6 +28,8 @@ The fixed `/hw-live` policy lives inside the image, rather than in an editable s
 | 6. Image | `make image`, `make qemu`, `scripts/vm-test.py boot` | The config assembles into an image, and the image boots; with the script, that the boot stays quiet and reaches the login (see [`agents/skills/images-and-qemu.md`](../agents/skills/images-and-qemu.md)). | Every package of the config cooked. |
 | 7. In the OS | A config whose init script runs a suite (below) | Behavior inside FerrionOS. | Rung 6. |
 
+At rung 1, run `python3 scripts/shipped-pins-check.py` after changing a shipped filesystem configuration, `scripts/shipped-configs.toml`, a recipe source or its dependencies. It follows the dependencies of each shipped configuration and requires a full Git revision or archive digest for every remote source.
+
 `make -n` still parses every makefile. With `PODMAN_BUILD=0`, which image targets also pass to a nested make, that parse calls `rustc`, and rustup then installs the pinned toolchain when it is missing.
 
 ## Hosting and readiness checks

@@ -1,0 +1,11 @@
+configs = [
+    "config/minimal.toml",
+    "config/desktop-minimal.toml",
+    "config/server.toml",
+    "config/desktop.toml",
+    "config/x86_64/desktop.toml",
+    "config/riscv64gc/desktop.toml",
+    "config/hardware-live.toml",
+    "config/hardware-live-desktop.toml",
+    "config/aarch64/raspi3bp/minimal.toml",
+]
