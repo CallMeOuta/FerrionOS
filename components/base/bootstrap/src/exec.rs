@@ -138,8 +138,9 @@ pub fn main() -> ! {
         kernel_schemes,
         false,
         0,
-        |write_fd, socket, auth, _| {
+        |write_fd, socket, auth, kernel_schemes| {
             drop(auth);
+            drop(kernel_schemes);
             unsafe {
                 crate::initfs::run(
                     core::slice::from_raw_parts(initfs_start, initfs_length),
