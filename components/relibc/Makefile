@@ -14,6 +14,7 @@ export OBJCOPY?=objcopy
 export CARGO_TARGET_DIR?=$(shell pwd)/target
 BUILD?=$(CARGO_TARGET_DIR)/$(TARGET)
 CARGOFLAGS+=--target=$(TARGET)
+CARGOFLAGS+=--locked
 EXCEPT_MATH=-not -name "math"
 FEATURE_MATH=
 ifneq ($(USE_RUST_LIBM),)
@@ -65,7 +66,7 @@ clean:
 	rm -rf sysroot
 
 check:
-	$(CARGO) check
+	$(CARGO) check --locked
 
 fmt:
 	./fmt.sh

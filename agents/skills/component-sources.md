@@ -7,6 +7,7 @@ Read this before changing code in `components/` (the kernel, relibc, `base` with
 The kernel, relibc, `base` (system services plus `graphics-ipc` and `inputd`) and RedoxFS live under `components/<name>/` ([ADR 0027](../../docs/adr/0027-monorepo.md)). Their recipes link `recipes/core/<name>/source` to `../../../components/<name>` via `[source] path`, and the cookbook never fetches, patches, resets or deletes them.
 
 - A change is an ordinary edit and commit under the component's category (`kernel:`, `relibc:`, `base:`, `redoxfs:`). No patch files are added under `recipes/core/<name>/`.
+- Every component Makefile and shipped cookbook cargo build passes `--locked`: any manifest or dependency change must update its `Cargo.lock` in the same commit, or the build fails instead of silently rewriting the lockfile.
 - Cook with `CI=1 COOKBOOK_LOGS=true make r.<name>` (and `make p.<name>` or `make rp.<name>` to push into an existing image).
 - Cook dependents when shared interfaces or boot images change: `make r.redoxfs,bootloader,base,initfs` after RedoxFS changes (`make fstools` also rebuilds host tools from `components/redoxfs`); `make r.relibc,base,drivers,initfs` after `components/relibc/redox-ioctl` changes; `make c.relibc` when the cross toolchain's copy must follow.
 - `components/kernel/config.toml` is generated during kernel cooks and git-ignored; leave it out of commits.

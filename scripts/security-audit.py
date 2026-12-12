@@ -48,6 +48,16 @@ KEY_SCAN_SKIP_NESTED_CHECKOUT_DIRS = frozenset({
     "sim",
 })
 KEY_SCAN_SKIP_BUILD_ARCHES = frozenset({"x86_64", "aarch64", "riscv64gc"})
+SHIPPED_CONFIGS_REL = "scripts/shipped-configs.toml"
+MAX_CARGO_LOCKED_EXCEPTIONS = 16
+CARGO_LOCKED_EXCEPTIONS = {}
+CARGO_BUILD_SUBCMDS = frozenset({"build", "rustc", "install", "run", "check", "test"})
+CARGO_NONBUILD_SUBCMDS = frozenset({"clean", "clippy", "fmt", "metadata", "fetch", "doc", "tree"})
+REDOXER_NONBUILD_SUBCMDS = frozenset({"exec", "env", "pkg", "toolchain", "bench", "clippy"})
+CARGO_LINE_RE = re.compile(r"\b(?:cargo|redoxer|rustc)\b|\$\{?COOKBOOK_CARGO\}?|\$\(CARGO(?:_HOST)?\)")
+CARGO_INVOC_RE = re.compile(
+    r'(?:^|\s)"?(?:\b(?:cargo|redoxer)\b|\$\{?COOKBOOK_CARGO\}?|\$\(CARGO(?:_HOST)?\))"?\s+([a-zA-Z0-9_-]+)'
+)
 CLOSURE_CONFIGS = (
     "config/minimal.toml",
     "config/desktop-minimal.toml",
@@ -87,14 +97,15 @@ DF_1_NOW = 0x1
 ELF_TYPES = {0: "ET_NONE", 1: "ET_REL", 2: "ET_EXEC", 3: "ET_DYN", 4: "ET_CORE"}
 USAGE = f"""Audits FerrionOS's configs, recipes, build files and mounted images for security findings.
 
-Usage: {sys.argv[0]} [--json] [--check <name>]... [--closure <config|all>]... [--repo-bin <path>] [--root <dir>]
+Usage: {sys.argv[0]} [--json] [--check <name>]... [--closure <config|all>]... [--repo-bin <path>] [--repo-root <dir>] [--root <dir>]
   --json               one JSON object per line: check, subject, status, note, fix
   --check <name>       run only this check ({", ".join(ALL_CHECKS)}); repeatable
   --closure <cfg|all>  check every source cooked for this config (or 'all' for the 5 release configs),
                        including wip, with zero baseline; repeatable; requires target/release/repo
   --repo-bin <path>    path to cookbook repo binary (default: target/release/repo)
+  --repo-root <dir>    repository root to inspect read-only (default: this script's repository)
   --root <dir>         mounted image root for the `files` check
-Exit code 1 for any unpinned or unreadable closure source, otherwise when a `fail` line is absent from {BASELINE.relative_to(ROOT)}."""
+Exit code 1 for any unpinned or unreadable closure source, unclassified cargo-locked row, otherwise when a `fail` line is absent from {BASELINE.relative_to(ROOT)}."""
 
 
 def line(check, subject, status, note, fix=""):
@@ -381,7 +392,265 @@ def check_sources(closures=(), repo_bin=None):
         lock_row = check_cargo_lock(path, subject, source, build)
         if lock_row is not None:
             out.append(lock_row)
+    if not use_closure:
+        out.extend(check_shipped_cargo_locked())
     return sorted(out, key=lambda row: row["subject"])
+
+
+def join_continued_lines(text):
+    joined = []
+    buf = ""
+    start_line = 1
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        if not buf:
+            start_line = lineno
+        if raw.endswith("\\"):
+            buf += raw[:-1] + " "
+        else:
+            joined.append((start_line, buf + raw))
+            buf = ""
+    if buf:
+        joined.append((start_line, buf))
+    return joined
+
+
+def discover_recipe_index():
+    recipe_index = {}
+    walk_q = deque([(ROOT / "recipes", 0)])
+    walk_visited = 0
+    while walk_q:
+        cur, depth = walk_q.popleft()
+        walk_visited += 1
+        if walk_visited > MAX_CLOSURE_RECIPES:
+            break
+        rtoml = cur / "recipe.toml"
+        if rtoml.is_file():
+            recipe_index.setdefault(cur.name, []).append(rtoml)
+            continue
+        if depth >= 6:
+            continue
+        try:
+            dir_entries = sorted(cur.iterdir(), key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in dir_entries:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if entry.name in (".git", "source", "source.tmp", "source-new", "source-old", "target"):
+                continue
+            walk_q.append((entry, depth + 1))
+    resolved = {}
+    for name, paths in recipe_index.items():
+        non_wip = [p for p in paths if p.relative_to(ROOT / "recipes").parts[0] != "wip"]
+        resolved[name] = sorted(non_wip)[0] if non_wip else sorted(paths)[0]
+    return resolved
+
+
+def load_shipped_closure_paths():
+    shipped_path = ROOT / SHIPPED_CONFIGS_REL
+    if not shipped_path.is_file():
+        shipped_path = Path(__file__).resolve().parent / "shipped-configs.toml"
+    data = tomllib.loads(shipped_path.read_text())
+    configs = data.get("configs", [])
+    recipe_index = discover_recipe_index()
+
+    def load_pkgs(cfg_path, stack=()):
+        resolved = cfg_path.resolve()
+        if resolved in stack or len(stack) >= 64:
+            return set()
+        cfg_data = tomllib.loads(resolved.read_text())
+        pkgs = {k for k, v in (cfg_data.get("packages", {}) or {}).items() if v != "ignore"}
+        for inc in cfg_data.get("include", []) or []:
+            pkgs |= load_pkgs(resolved.parent / inc, stack + (resolved,))
+        return pkgs
+
+    seen = set()
+    queue = deque()
+    for cfg_rel in configs:
+        cfg_path = ROOT / cfg_rel
+        if not cfg_path.is_file():
+            continue
+        for pkg in sorted(load_pkgs(cfg_path)):
+            base = pkg.removeprefix("host:").split(".", 1)[0]
+            if base in recipe_index:
+                queue.append(recipe_index[base])
+    while queue and len(seen) < MAX_CLOSURE_RECIPES:
+        rtoml = queue.popleft().resolve()
+        if rtoml in seen:
+            continue
+        seen.add(rtoml)
+        try:
+            rdata = tomllib.loads(rtoml.read_text())
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        src = rdata.get("source")
+        if isinstance(src, dict) and "same_as" in src:
+            canon = (rtoml.parent / src["same_as"] / "recipe.toml").resolve()
+            if canon.is_file():
+                queue.append(canon)
+        bld = rdata.get("build", {}) or {}
+        pkg_sec = rdata.get("package", {}) or {}
+        deps = (
+            list(bld.get("dependencies", []) or [])
+            + list(bld.get("dev-dependencies", []) or [])
+            + list(pkg_sec.get("dependencies", []) or [])
+        )
+        for dep in deps:
+            base = dep.removeprefix("host:").split(".", 1)[0]
+            if base in recipe_index:
+                queue.append(recipe_index[base])
+    return sorted(seen)
+
+
+def classify_cargo_commands(subject_prefix, text, is_makefile=False):
+    out = []
+    locked_vars = set()
+    if not is_makefile:
+        locked_vars.add("COOKBOOK_CARGO_FLAGS")
+    for _lineno, line_text in join_continued_lines(text):
+        stripped = line_text.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not is_makefile and re.search(r"\bCOOKBOOK_CARGO_FLAGS\s*=\s*\(\s*\)", stripped):
+            locked_vars.discard("COOKBOOK_CARGO_FLAGS")
+            continue
+        m_var = re.match(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\+|:|\?)?=\s*(.*)$", stripped)
+        if m_var:
+            var_name, rhs = m_var.group(1), m_var.group(2)
+            if "--locked" in rhs or "--frozen" in rhs or any(
+                f"$({v})" in rhs or f"${{{v}}}" in rhs or f"${v}" in rhs for v in locked_vars
+            ):
+                locked_vars.add(var_name)
+
+    def has_locked_flag(cmd):
+        if "--locked" in cmd or "--frozen" in cmd:
+            return True
+        for var in locked_vars:
+            if f"$({var})" in cmd or f"${{{var}" in cmd or f"${var}" in cmd:
+                return True
+        return False
+
+    for lineno, raw_line in join_continued_lines(text):
+        if is_makefile and not raw_line.startswith("\t"):
+            continue
+        stripped = raw_line.strip().lstrip("@-")
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not CARGO_LINE_RE.search(stripped):
+            continue
+        if re.match(r"^export\s+[A-Za-z_][A-Za-z0-9_]*=", stripped) and "&&" not in stripped and ";" not in stripped:
+            continue
+        if "cookbook_cargo" in stripped:
+            if "COOKBOOK_CARGO_FLAGS" not in locked_vars:
+                subj = f"{subject_prefix}:{lineno}: cargo-locked"
+                out.append(line("sources", subj, "fail",
+                                "cookbook_cargo called after clearing COOKBOOK_CARGO_FLAGS",
+                                "keep --locked in COOKBOOK_CARGO_FLAGS"))
+            continue
+        if "CARGO_FLAGS=" in stripped and ("--locked" in stripped or "--frozen" in stripped):
+            continue
+        m = CARGO_INVOC_RE.search(stripped)
+        if not m:
+            if re.search(r'(?:^|\s|&&|;)"?(?:\$\{?COOKBOOK_MAKE\}?|make)"?\s', stripped) and re.search(r'\bCARGO=', stripped):
+                continue
+            if re.search(r"(?:^|[\s/])(?:rustc|cargo|redoxer)(?:\s|$)", stripped):
+                if re.search(r"RUSTC|rustc\s+--version|rustc\s+-vV|cargo\s+--version|echo\s+|printf\s+|rm\s+|cp\s+|ln\s+|mkdir\s+|sed\s+|grep\s+", stripped):
+                    continue
+                subj = f"{subject_prefix}:{lineno}: cargo-locked"
+                if subj in CARGO_LOCKED_EXCEPTIONS:
+                    out.append(line("sources", subj, "info", f"cargo-locked exception: {CARGO_LOCKED_EXCEPTIONS[subj]}"))
+                else:
+                    out.append(line("sources", subj, "unknown",
+                                    f"unclassified cargo/redoxer/rustc command: {stripped[:120]}",
+                                    "pass --locked or --frozen explicitly or add a bounded exception with a reason"))
+            continue
+        subcmd = m.group(1)
+        is_redoxer = "redoxer" in m.group(0)
+        if subcmd in CARGO_NONBUILD_SUBCMDS or (is_redoxer and subcmd in REDOXER_NONBUILD_SUBCMDS):
+            continue
+        subj = f"{subject_prefix}:{lineno}: cargo-locked"
+        if subcmd in CARGO_BUILD_SUBCMDS:
+            if has_locked_flag(stripped):
+                continue
+            if subj in CARGO_LOCKED_EXCEPTIONS:
+                out.append(line("sources", subj, "info", f"cargo-locked exception: {CARGO_LOCKED_EXCEPTIONS[subj]}"))
+            else:
+                out.append(line("sources", subj, "fail",
+                                f"cargo {subcmd} invocation lacks --locked or --frozen",
+                                f"add --locked to the cargo {subcmd} invocation at {subject_prefix}:{lineno}"))
+        else:
+            if subj in CARGO_LOCKED_EXCEPTIONS:
+                out.append(line("sources", subj, "info", f"cargo-locked exception: {CARGO_LOCKED_EXCEPTIONS[subj]}"))
+            else:
+                out.append(line("sources", subj, "unknown",
+                                f"unclassified cargo subcommand {subcmd!r}: {stripped[:120]}",
+                                "pass --locked or --frozen or classify this invocation"))
+    return out
+
+
+def check_shipped_cargo_locked():
+    out = []
+    if len(CARGO_LOCKED_EXCEPTIONS) > MAX_CARGO_LOCKED_EXCEPTIONS:
+        out.append(line("sources", "cargo-locked: exceptions", "fail",
+                        f"CARGO_LOCKED_EXCEPTIONS exceeds bound {MAX_CARGO_LOCKED_EXCEPTIONS}",
+                        "reduce exceptions in scripts/security-audit.py"))
+    closure_paths = load_shipped_closure_paths()
+    checked_makefiles = set()
+    for rtoml in closure_paths:
+        subject = rel(rtoml.parent)
+        try:
+            rdata = tomllib.loads(rtoml.read_text())
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        bld = rdata.get("build", {}) or {}
+        src = rdata.get("source")
+        tmpl = bld.get("template", "")
+        if tmpl == "cargo" and bld.get("clearlocked"):
+            subj = f"{subject}: cargo-locked"
+            if subj in CARGO_LOCKED_EXCEPTIONS:
+                out.append(line("sources", subj, "info", f"cargo-locked exception: {CARGO_LOCKED_EXCEPTIONS[subj]}"))
+            else:
+                out.append(line("sources", subj, "fail",
+                                "shipped cargo recipe sets clearlocked = true",
+                                f"remove clearlocked = true from {rel(rtoml)}"))
+        elif tmpl == "custom":
+            script = bld.get("script", "")
+            if isinstance(script, str):
+                out.extend(classify_cargo_commands(rel(rtoml), script, is_makefile=False))
+        if isinstance(src, dict) and "path" in src:
+            comp_dir = (rtoml.parent / src["path"]).resolve()
+            mk_path = comp_dir / "Makefile"
+            if mk_path.is_file() and mk_path not in checked_makefiles:
+                checked_makefiles.add(mk_path)
+                out.extend(classify_cargo_commands(rel(mk_path), mk_path.read_text(), is_makefile=True))
+    comp_root = ROOT / "components"
+    if comp_root.is_dir():
+        for comp_dir in sorted(comp_root.iterdir()):
+            manifest = comp_dir / "Cargo.toml"
+            if not manifest.is_file():
+                continue
+            try:
+                mdata = tomllib.loads(manifest.read_text())
+            except (OSError, tomllib.TOMLDecodeError):
+                continue
+            patch_tbl = mdata.get("patch", {})
+            if not isinstance(patch_tbl, dict):
+                continue
+            for registry, entries in sorted(patch_tbl.items()):
+                if not isinstance(entries, dict):
+                    continue
+                for crate_name, spec in sorted(entries.items()):
+                    if not isinstance(spec, dict) or "git" not in spec:
+                        continue
+                    rev = str(spec.get("rev", ""))
+                    subj = f"{rel(manifest)}: patch.{registry}.{crate_name}"
+                    if not GIT_REV_RE.match(rev):
+                        out.append(line("sources", subj, "fail",
+                                        f"git [patch] entry for {crate_name} has no 40-hex rev",
+                                        f"add rev = \"<40-hex commit>\" in {rel(manifest)}"))
+                    else:
+                        out.append(line("sources", subj, "pass", f"git [patch] pinned to {rev[:12]}"))
+    return out
 
 
 # downloads ------------------------------------------------------------------
@@ -844,6 +1113,7 @@ def check_keys():
 # main -----------------------------------------------------------------------
 
 def main(argv):
+    global ROOT, BASELINE
     as_json, only, closures, repo_bin, image_root = False, [], [], None, None
     args = iter(argv)
     for arg in args:
@@ -869,6 +1139,13 @@ def main(argv):
             if not repo_bin:
                 print(USAGE, file=sys.stderr)
                 return 2
+        elif arg == "--repo-root":
+            repo_root = next(args, None)
+            if not repo_root:
+                print(USAGE, file=sys.stderr)
+                return 2
+            ROOT = Path(repo_root).resolve()
+            BASELINE = ROOT / "scripts" / "security-audit.baseline.jsonl"
         elif arg == "--root":
             image_root = next(args, None)
             if not image_root:
@@ -899,8 +1176,12 @@ def main(argv):
                 b = json.loads(raw)
                 if b["status"] == "fail":
                     known.add((b["check"], b["subject"]))
-    new = [r for r in results if r["status"] == "fail"
-           and ((closures and r["check"] == "sources") or (r["check"], r["subject"]) not in known)]
+    new = [r for r in results if (
+           r["status"] == "fail"
+           and ((closures and r["check"] == "sources") or (r["check"], r["subject"]) not in known)
+    ) or (
+           r["status"] == "unknown" and r["subject"].endswith(": cargo-locked")
+    )]
 
     if as_json:
         for r in results:

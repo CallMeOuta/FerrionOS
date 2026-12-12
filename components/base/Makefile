@@ -10,7 +10,7 @@ BUILD_DIR ?= $(shell pwd)/target/$(TARGET)/build
 DESTDIR ?= ./sysroot
 SYSROOT ?= $(shell pwd)/target/$(TARGET)/sysroot
 TARGET_DIR = $(BUILD_DIR)/$(TARGET)/$(BUILD_TYPE)
-BUILD_FLAGS +=  --target-dir $(BUILD_DIR)
+BUILD_FLAGS += --locked --target-dir $(BUILD_DIR)
 
 INITFS_BINS = ipcd init logd ramfs randd udsd zerod inputd
 BASE_BINS = getty inputd audiod dhcpd ptyd netstack
@@ -65,7 +65,7 @@ test-gui: all
 # test the ipcd examples
 test-ipcd: all
 	$(MAKE) install
-	$(CARGO) build --target $(TARGET) -p ipcd --examples --target-dir $(BUILD_DIR)/ipcd
+	$(CARGO) build --locked --target $(TARGET) -p ipcd --examples --target-dir $(BUILD_DIR)/ipcd
 	REDOXER_SYSROOT=$(DESTDIR) redoxer exec --folder $(SRC_DIR)/ipcd:/root --folder $(BUILD_DIR)/ipcd/$(TARGET)/debug:/root/target -- sh -- ipcd/redoxer.sh event main unnamed shm_demo
 	# FIXME: shm is currently broken
 
@@ -137,7 +137,7 @@ install-initfs: $(SYSROOT)/bin/redoxfs
 	@mkdir -pv "$(BUILD_DIR)/initfs"
 	cp -r "$(SYSROOT)/usr/lib/initfs/root/." "$(BUILD_DIR)/initfs/"
 	cp "$(SYSROOT)/bin/redoxfs" "$(BUILD_DIR)/initfs/bin"
-	$(CARGO_HOST) run --manifest-path "$(SRC_DIR)/initfs/tools/Cargo.toml" --bin redox-initfs-ar -- \
+	$(CARGO_HOST) run --locked --manifest-path "$(SRC_DIR)/initfs/tools/Cargo.toml" --bin redox-initfs-ar -- \
 		"$(BUILD_DIR)/initfs" "$(SYSROOT)/usr/lib/initfs/bootstrap" -o "$(BUILD_DIR)/initfs.img"
 	@mkdir -pv "$(DESTDIR)/usr/lib/boot"
 	cp -v "$(BUILD_DIR)/initfs.img" "$(DESTDIR)/usr/lib/boot/initfs"

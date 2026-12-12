@@ -517,7 +517,7 @@ dependencies = [
 [[package]]
 name = "redox_syscall"
 version = "0.9.6"
-source = "git+https://gitlab.redox-os.org/redox-os/kernel/#7824a967b630d4a81c0dbe75a3e50a2a3657cacd"
+source = "git+https://gitlab.redox-os.org/redox-os/kernel/?rev=7824a967b630d4a81c0dbe75a3e50a2a3657cacd#7824a967b630d4a81c0dbe75a3e50a2a3657cacd"
 dependencies = [
  "bitflags",
 ]

@@ -14,13 +14,13 @@ else
 endif
 
 image.bin:
-	cargo build --release --bin redoxfs-mkfs
+	cargo build --locked --release --bin redoxfs-mkfs
 	dd if=/dev/zero of=image.bin bs=1048576 count=1024
 	target/release/redoxfs-mkfs image.bin
 
 mount: image.bin FORCE
 	mkdir -p image
-	cargo build --release --bin redoxfs
+	cargo build --locked --release --bin redoxfs
 	target/release/redoxfs image.bin image
 
 unmount: FORCE
