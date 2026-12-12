@@ -14984,6 +14984,82 @@ def test_dma_outside_grant(vm, args):
                   f"fault at B {b_address.group(1)}, status domain {status.group(1)} pages {status.group(2)} faults 1")
 
 
+def pci_config_command(vm, bdf, expected_ids):
+    """Reads the PCI command register for bdf over Q35 ECAM after verifying its vendor:device."""
+    def xp_word(address):
+        reply = vm.command(f"xp /1wx {address:#x}")
+        match = re.search(r":\s*0x([0-9a-fA-F]+)", reply)
+        return int(match.group(1), 16) if match else None
+
+    candidates = []
+    for line in vm.command("info mtree").splitlines():
+        if "mmcfg" in line.lower() or "ecam" in line.lower():
+            match = re.search(r"([0-9a-fA-F]+)-[0-9a-fA-F]+", line)
+            if match:
+                candidates.append(int(match.group(1), 16))
+    for fallback in (0xE000_0000, 0xB000_0000, 0xC000_0000):
+        if fallback not in candidates:
+            candidates.append(fallback)
+    ecam_base = next((base for base in candidates if xp_word(base) == 0x29C0_8086), None)
+    if ecam_base is None:
+        return None, "Q35 ECAM base not found"
+    bus, device, function = bdf
+    base = ecam_base + (bus << 20) + (device << 15) + (function << 12)
+    ids_word = xp_word(base)
+    if ids_word is None:
+        return None, f"ECAM vendor/device read failed for {bus:02x}:{device:02x}.{function}"
+    actual = f"{ids_word & 0xFFFF:04x}:{(ids_word >> 16) & 0xFFFF:04x}"
+    if actual != expected_ids:
+        return None, f"ECAM mismatch at {bus:02x}:{device:02x}.{function}: got {actual}, expected {expected_ids}"
+    cmd_stat = xp_word(base + 4)
+    if cmd_stat is None:
+        return None, f"ECAM command read failed for {bus:02x}:{device:02x}.{function}"
+    return cmd_stat & 0xFFFF, None
+
+
+def test_driver_exit_quiet(vm, args):
+    """After iommu-probe exits on --config iommu-test with iommu=test, iommu-testdev has bus mastering cleared and /scheme/sys/stat reports quarantined_dma_frames and dma_quarantine_overflow_frames as 0."""
+    found = vm.wait_serial(r"iommu-probe: granted: (\w+), not granted: (\w+)", args.timeout)
+    if not found:
+        return False, f"iommu-probe printed no verdict within {args.timeout}s; see {vm.out / 'serial.log'}"
+    if not root_shell(vm, args.timeout):
+        return False, f"no root shell within {args.timeout}s; see {vm.out / 'serial.log'}"
+    gone = False
+    for _ in range(20):
+        ans = run_status(vm, "ps | awk '/iommu-probe/ {print $1}'", timeout=20)
+        if hasattr(ans, "status") and ans.status == 0 and not ans.out.strip():
+            gone = True
+            break
+        time.sleep(0.25)
+    problems = []
+    if not gone:
+        problems.append("iommu-probe still listed in ps")
+    devices = pci_functions(vm)
+    testdev = devices.get(IOMMU_TESTDEV)
+    if testdev is None:
+        return False, f"QEMU lists no iommu-testdev ({IOMMU_TESTDEV})"
+    name = f"{testdev[0]:02x}:{testdev[1]:02x}.{testdev[2]}"
+    cmd, err = pci_config_command(vm, testdev, IOMMU_TESTDEV)
+    if err is not None:
+        problems.append(err)
+    elif cmd & 0x4:
+        problems.append(f"testdev {name} bus mastering still set (command=0x{cmd:04x})")
+    stat = run_status(vm, "cat /scheme/sys/stat", timeout=30)
+    if not hasattr(stat, "status") or stat.status != 0:
+        problems.append("failed to read /scheme/sys/stat")
+    else:
+        for key in ("quarantined_dma_frames", "dma_quarantine_overflow_frames"):
+            match = re.search(rf"^{re.escape(key)}:\s*(\d+)\s*$", stat.out, re.M)
+            if not match:
+                problems.append(f"/scheme/sys/stat missing {key}")
+            elif int(match.group(1)) != 0:
+                problems.append(f"{key}={match.group(1)}, expected 0")
+    if problems:
+        return False, "; ".join(problems) + f"; see {vm.out}"
+    return True, (f"testdev {name} command=0x{cmd:04x} (bme=0), "
+                  f"quarantined_dma_frames=0, dma_quarantine_overflow_frames=0")
+
+
 def test_hw_live(args, out):
     """Boot the storage-free USB images with real keyboard input and an untouched writable NVMe."""
     import hw_live
@@ -17300,6 +17376,7 @@ def test_ifaddrs(vm, args):
 
 TESTS["ifaddrs"] = test_ifaddrs
 TESTS["dma-outside-grant"] = test_dma_outside_grant
+TESTS["driver-exit-quiet"] = test_driver_exit_quiet
 
 
 def test_media_decode(vm, args):
@@ -18200,10 +18277,11 @@ def main():
             elif name in ("rune-headless", "rune-term", "rune-term-signals"):
                 if not any(assignment.startswith("gpu=") for assignment in args.make):
                     make = ("gpu=no",)
-            elif name in ("iommu", "dma-outside-grant"):
+            elif name in ("iommu", "dma-outside-grant", "driver-exit-quiet"):
                 if not any(assignment.startswith("iommu=") for assignment in args.make):
                     make = ("iommu=yes",) if name == "iommu" else ("iommu=test",)
-                run_args = argparse.Namespace(**{**vars(args), "trace": [*args.trace, *IOMMU_TRACE]})
+                if name != "driver-exit-quiet":
+                    run_args = argparse.Namespace(**{**vars(args), "trace": [*args.trace, *IOMMU_TRACE]})
             elif name == "seeded-keys":
                 if not any(assignment.startswith("rng=") for assignment in args.make):
                     make = ("rng=no",)

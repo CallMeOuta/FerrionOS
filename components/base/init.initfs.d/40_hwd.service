@@ -8,3 +8,4 @@ inherit_envs = ["RSDP_ADDR", "RSDP_SIZE"]
 type = "notify"
 # Reads ACPI tables and starts acpid and pcid, which inherit the right.
 hardware = true
+dma_quarantine_capability = true
