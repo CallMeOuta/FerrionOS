@@ -47,7 +47,8 @@ PODMAN_CONFIG=--env ARCH=$(ARCH) --env BOARD=$(BOARD) --env CONFIG_NAME=$(CONFIG
 	--env REPO_APPSTREAM=$(REPO_APPSTREAM) --env REPO_BINARY=$(REPO_BINARY) --env REPO_NONSTOP=$(REPO_NONSTOP) --env REPO_OFFLINE=$(REPO_OFFLINE) --env TESTBIN=$(TESTBIN) \
 	--env HOSTED_REDOX=$(HOSTED_REDOX) --env PREFIX_USE_UPSTREAM_RUST_COMPILER=$(PREFIX_USE_UPSTREAM_RUST_COMPILER) --env COOKBOOK_CLEAN_TARGET=$(COOKBOOK_CLEAN_TARGET) \
 	--env VERIFIED_BOOT=$(VERIFIED_BOOT) --env 'VERIFIED_BOOT_SIGNER=$(VERIFIED_BOOT_SIGNER)' --env FFMPEG_AAC_LC=$(FFMPEG_AAC_LC) --env HOST_RUST_BACKEND=$(HOST_RUST_BACKEND) $(PODMAN_CONFIG_MIRROR)
-PODMAN_OPTIONS=--rm --workdir $(CONTAINER_WORKDIR) --interactive --tty --cap-add SYS_ADMIN --device /dev/fuse --network=host --env TERM=$(TERM) --pids-limit=-1
+PODMAN_INTERACTIVE=--interactive $(shell test -t 0 && echo --tty)
+PODMAN_OPTIONS=--rm --workdir $(CONTAINER_WORKDIR) $(PODMAN_INTERACTIVE) --cap-add SYS_ADMIN --device /dev/fuse --network=host --env TERM=$(TERM) --pids-limit=-1
 ifeq ($(SCCACHE_SHARED),1)
 PODMAN_RUN_HOOK_ARGS=--sccache-shared --sccache-store $(SCCACHE_SHARED_DIR) --sccache-port $(SCCACHE_SHARED_PORT) --sccache-max-bytes $(SCCACHE_SHARED_MAX_BYTES) --sccache-env-dir $(ROOT)/build
 else
@@ -126,7 +127,7 @@ KERNEL_PATH_TARGET := $(ROOT)/$(KERNEL_PATH)/target/$(TARGET)
 kernel_debugger:
 	@echo "Building and running gdbgui container..."
 	podman build -t redox-kernel-debug - < $(ROOT)/podman/redox-gdb-containerfile
-	podman run --rm -p 5000:5000 -it --name redox-gdb \
+	podman run --rm -p 5000:5000 $(PODMAN_INTERACTIVE) --name redox-gdb \
 		-v "$(KERNEL_PATH_TARGET)/build/kernel.sym:/kernel.sym" \
 		-v "$(KERNEL_PATH_SOURCE)/src:/src" \
 		redox-kernel-debug --gdb-cmd "gdb -ex 'set confirm off' \

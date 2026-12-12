@@ -390,7 +390,7 @@ ifeq ($(PODMAN_BUILD),1)
 		file $$BIN_PATH 2> /dev/null || ( echo "Binary is not found, please set DEBUG_BIN" && exit 1 ) && \
 		echo "Opening gdbgui for debugging $* with binary '$$BIN_PATH'" && echo "----------" && \
 		podman build -t redox-kernel-debug - < $(ROOT)/podman/redox-gdb-containerfile > /dev/null && \
-		podman run --rm -p 5000:5000 -it --name redox-gdb \
+		podman run --rm -p 5000:5000 $(PODMAN_INTERACTIVE) --name redox-gdb \
 		-v "./$$BIN_PATH:/binary" \
 		-v "./source:/source" -w "/source" \
 		redox-kernel-debug --gdb-cmd "gdb -ex 'set confirm off' \
