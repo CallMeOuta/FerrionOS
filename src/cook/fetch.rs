@@ -443,14 +443,7 @@ pub fn fetch(recipe: &CookRecipe, check_source: bool, logger: &PtyOut) -> Result
         }
         // Local Sources
         None => {
-            if !source_dir.is_dir() {
-                log_to_pty!(
-                    logger,
-                    "WARNING: Recipe without source section expected source dir at '{}'",
-                    source_dir.display(),
-                );
-                create_dir(&source_dir)?;
-            }
+            create_dir(&source_dir)?;
             FetchResult::cached(source_dir, "local_source".into(), "".into())
         }
     };

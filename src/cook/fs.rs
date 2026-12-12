@@ -114,49 +114,37 @@ pub fn modified_all(
     path: &Vec<PathBuf>,
     func: fn(path: &Path) -> Result<SystemTime>,
 ) -> Result<SystemTime> {
-    let mut newest = SystemTime::UNIX_EPOCH;
-    for entry_res in path {
-        let modified = func(entry_res)?;
-        if modified > newest {
-            newest = modified;
-        }
-    }
-    Ok(newest)
+    modified_all_btree(path.iter().map(PathBuf::as_path), func)
 }
 
 pub fn modified_all_btree<'a>(
-    path: impl Iterator<Item = &'a Path>,
+    mut path: impl Iterator<Item = &'a Path>,
     func: fn(path: &Path) -> Result<SystemTime>,
 ) -> Result<SystemTime> {
-    let mut newest = SystemTime::UNIX_EPOCH;
-    for entry_res in path {
-        let modified = func(entry_res)?;
-        if modified > newest {
-            newest = modified;
-        }
-    }
-    Ok(newest)
+    path.try_fold(SystemTime::UNIX_EPOCH, |newest, entry| {
+        Ok(newest.max(func(entry)?))
+    })
 }
 
 fn modified_dir_inner<F: FnMut(&DirEntry) -> bool>(dir: &Path, filter: F) -> Result<SystemTime> {
     let mut newest = modified(dir)?;
     for entry_res in WalkDir::new(dir).into_iter().filter_entry(filter) {
         let entry = entry_res?;
-        let modified = modified_inner(entry.path(), entry.metadata()?)?;
-        if modified > newest {
-            newest = modified;
-        }
+        newest = newest.max(modified_inner(entry.path(), entry.metadata()?)?);
     }
     Ok(newest)
 }
 
 pub fn modified_dir_ignore_git(dir: &Path) -> Result<SystemTime> {
+    modified_dir_inner(dir, |entry| entry.file_name() != ".git")
+}
+
+pub(super) fn modified_local_recipe(dir: &Path) -> Result<SystemTime> {
     modified_dir_inner(dir, |entry| {
-        entry
-            .file_name()
-            .to_str()
-            .map(|s| s != ".git")
-            .unwrap_or(true)
+        let name = entry.file_name();
+        name != ".git"
+            && !(entry.depth() == 1 && name == "source")
+            && !(entry.file_type().is_dir() && name == "target")
     })
 }
 

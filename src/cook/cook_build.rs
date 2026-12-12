@@ -395,7 +395,7 @@ pub fn build(
             source_dir,
             &auto_deps_file,
             stage_pkgars,
-            &recipe.build.crate_patches,
+            recipe,
         )
     {
         if auto_deps_file.is_file() {
@@ -1199,7 +1199,7 @@ fn build_is_source_newer(
     source_dir: &Path,
     auto_deps_file: &Path,
     stage_pkgars: Vec<PathBuf>,
-    crate_patches: &[String],
+    recipe: &Recipe,
 ) -> bool {
     if !auto_deps_file.is_file() {
         return true;
@@ -1211,6 +1211,15 @@ fn build_is_source_newer(
         return false;
     };
     let mut recipe_is_newest = false;
+    if recipe.source.is_none() {
+        let Ok(local_modified) = fs::modified_local_recipe(recipe_dir) else {
+            return true;
+        };
+        if local_modified > source_modified {
+            source_modified = local_modified;
+            recipe_is_newest = true;
+        }
+    }
     if let Ok(recipe_modified) = fs::modified(&recipe_dir.join("recipe.toml"))
         && recipe_modified > source_modified
     {
@@ -1224,7 +1233,7 @@ fn build_is_source_newer(
         recipe_is_newest = true;
     }
     if let Some(patches_modified) =
-        crate_patches::patches_dir_modified(Path::new("."), crate_patches)
+        crate_patches::patches_dir_modified(Path::new("."), &recipe.build.crate_patches)
         && patches_modified > source_modified
     {
         source_modified = patches_modified;
