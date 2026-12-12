@@ -7,12 +7,14 @@ use core::{
     num::NonZeroUsize,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use spin::Mutex;
 use syscall::{Error, Result, ENOENT, ENOMEM};
 
-use super::memory::{handle_free_action, GenericFlusher, TlbShootdownActions};
+use super::memory::{handle_free_action, AddrSpaceWrapper, GenericFlusher, TlbShootdownActions};
 use crate::{
+    context,
     memory::{get_page_info, Frame},
-    sync::{CleanLockToken, Mutex, L1},
+    sync::CleanLockToken,
 };
 
 const MAX_PENDING_CLOSE_ACKS: usize = 32;
@@ -30,7 +32,13 @@ pub(crate) fn overflow_frames() -> usize {
     DMA_QUARANTINE_OVERFLOW_FRAMES.load(Ordering::Relaxed)
 }
 
-type CloseAck = Mutex<L1, ArrayVec<Arc<QuarantinedFrames>, MAX_ADDRSPACES_PER_CLOSE>>;
+#[derive(Default)]
+pub(crate) struct CloseAckState {
+    abandoned: bool,
+    holders: ArrayVec<Arc<QuarantinedFrames>, MAX_ADDRSPACES_PER_CLOSE>,
+}
+
+pub(crate) type CloseAck = Mutex<CloseAckState>;
 
 struct Channel {
     id: usize,
@@ -38,8 +46,27 @@ struct Channel {
     ack: Arc<CloseAck>,
 }
 
+struct QuarantineState {
+    abandoned: bool,
+    entries: Vec<Channel>,
+}
+
 pub(crate) struct QuarantineTable {
-    entries: Mutex<L1, Vec<Channel>>,
+    state: Mutex<QuarantineState>,
+}
+
+fn abandon_channels(channels: Vec<Channel>) {
+    for channel in channels {
+        let holders = {
+            let mut state = channel.ack.lock();
+            state.abandoned = true;
+            core::mem::take(&mut state.holders)
+        };
+        for frames in holders {
+            frames.leak();
+        }
+        core::mem::forget(channel.ack);
+    }
 }
 
 impl QuarantineTable {
@@ -49,42 +76,99 @@ impl QuarantineTable {
             .try_reserve_exact(MAX_QUARANTINED_CLOSES)
             .map_err(|_| Error::new(ENOMEM))?;
         Ok(Self {
-            entries: Mutex::new(entries),
+            state: Mutex::new(QuarantineState {
+                abandoned: false,
+                entries,
+            }),
         })
     }
 
-    pub(crate) fn register(
-        &self,
-        id: usize,
-        closing: bool,
-        token: &mut CleanLockToken,
-    ) -> Option<Weak<CloseAck>> {
-        let candidate = Arc::try_new(Mutex::new(ArrayVec::new()));
-        let mut entries = self.entries.lock(token.token());
-        if let Some(channel) = entries.iter_mut().find(|channel| channel.id == id) {
+    pub(crate) fn register(&self, id: usize, closing: bool) -> Option<Weak<CloseAck>> {
+        let candidate = Arc::try_new(Mutex::new(CloseAckState::default()));
+        let mut state = self.state.lock();
+        if state.abandoned {
+            return None;
+        }
+        if let Some(channel) = state.entries.iter_mut().find(|channel| channel.id == id) {
             channel.closing |= closing;
             return Some(Arc::downgrade(&channel.ack));
         }
-        if entries.len() == MAX_QUARANTINED_CLOSES {
+        if state.entries.len() == MAX_QUARANTINED_CLOSES {
             return None;
         }
         let ack = candidate.ok()?;
         let pending = Arc::downgrade(&ack);
-        entries.push(Channel { id, closing, ack });
+        state.entries.push(Channel { id, closing, ack });
         Some(pending)
     }
 
-    pub(crate) fn acknowledge(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
+    pub(crate) fn acknowledge(&self, id: usize) -> Result<()> {
         let removed = {
-            let mut entries = self.entries.lock(token.token());
-            let index = entries
+            let mut state = self.state.lock();
+            if state.abandoned {
+                return Err(Error::new(ENOENT));
+            }
+            let index = state
+                .entries
                 .iter()
                 .position(|channel| channel.id == id && channel.closing)
                 .ok_or(Error::new(ENOENT))?;
-            entries.swap_remove(index)
+            state.entries.swap_remove(index)
         };
         drop(removed);
         Ok(())
+    }
+
+    pub(crate) fn abandon(&self) {
+        let drained = {
+            let mut state = self.state.lock();
+            state.abandoned = true;
+            core::mem::take(&mut state.entries)
+        };
+        abandon_channels(drained);
+    }
+}
+
+impl Drop for QuarantineTable {
+    fn drop(&mut self) {
+        let state = self.state.get_mut();
+        state.abandoned = true;
+        let drained = core::mem::take(&mut state.entries);
+        abandon_channels(drained);
+    }
+}
+
+pub(crate) enum DmaTrackTarget<'a> {
+    Current,
+    Pending(&'a mut PendingCloseAcks),
+    Space(&'a Arc<AddrSpaceWrapper>),
+}
+
+pub(crate) fn track_dma_pending(
+    pending: Option<Weak<CloseAck>>,
+    target: DmaTrackTarget<'_>,
+    token: &mut CleanLockToken,
+) {
+    match target {
+        DmaTrackTarget::Pending(acks) => acks.track(pending),
+        DmaTrackTarget::Space(space) => {
+            space
+                .acquire_write(token.downgrade())
+                .pending_close_acks
+                .track(pending);
+        }
+        DmaTrackTarget::Current => {
+            let current = context::current();
+            let mut guard = current.read(token.token());
+            let (context, token) = guard.token_split();
+            if let Some(space) = context
+                .addr_space
+                .as_ref()
+                .or(context.exiting_addr_space.as_ref())
+            {
+                space.acquire_write(token).pending_close_acks.track(pending);
+            }
+        }
     }
 }
 
@@ -115,7 +199,7 @@ impl PendingCloseAcks {
         self.overflowed || self.entries.iter().any(|entry| entry.strong_count() != 0)
     }
 
-    pub(crate) fn hold(&self, frames: QuarantinedFrames, token: &mut CleanLockToken) {
+    pub(crate) fn hold(&self, frames: QuarantinedFrames) {
         if frames.count == 0 || !self.is_pending() {
             return;
         }
@@ -129,12 +213,13 @@ impl PendingCloseAcks {
         };
         *Arc::get_mut(&mut shared).expect("new frame list is unique") = frames;
         for ack in self.entries.iter().filter_map(Weak::upgrade) {
-            let mut holders = ack.lock(token.token());
-            if holders.is_full() {
+            let mut state = ack.lock();
+            if state.abandoned || state.holders.is_full() {
+                drop(state);
                 shared.leak();
                 return;
             }
-            holders.push(Arc::clone(&shared));
+            state.holders.push(Arc::clone(&shared));
         }
     }
 }
@@ -148,9 +233,10 @@ pub(crate) struct QuarantinedFrames {
 
 impl QuarantinedFrames {
     fn leak(&self) {
-        assert!(!self.leaked.swap(true, Ordering::Relaxed));
-        DMA_QUARANTINE_OVERFLOW_FRAMES.fetch_add(self.count, Ordering::Relaxed);
-        QUARANTINED_DMA_FRAMES.fetch_sub(self.count, Ordering::Relaxed);
+        if !self.leaked.swap(true, Ordering::AcqRel) {
+            DMA_QUARANTINE_OVERFLOW_FRAMES.fetch_add(self.count, Ordering::Relaxed);
+            QUARANTINED_DMA_FRAMES.fetch_sub(self.count, Ordering::Relaxed);
+        }
     }
 }
 
@@ -185,7 +271,7 @@ impl GenericFlusher for QuarantinedFrames {
 
 impl Drop for QuarantinedFrames {
     fn drop(&mut self) {
-        if self.leaked.load(Ordering::Relaxed) {
+        if self.leaked.load(Ordering::Acquire) {
             return;
         }
         for (frame, contiguous) in self.actions.drain(..) {

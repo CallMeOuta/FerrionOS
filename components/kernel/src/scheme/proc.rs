@@ -396,6 +396,20 @@ mod handle_store {
             f(&self.0.read(token.token()))
         }
 
+        pub(super) fn link_context_addrspace(
+            &self,
+            context: &Arc<ContextLock>,
+            token: &mut CleanLockToken,
+        ) {
+            let target_space = context.read(token.token()).addr_space.clone();
+            if let Some(space) = target_space {
+                crate::context::file::link_addrspace_to_filetable(&space, &self.0, token);
+                if let Some(space) = Arc::into_inner(space) {
+                    space.into_drop(token);
+                }
+            }
+        }
+
         pub(super) fn release_owner(self, token: &mut CleanLockToken) -> Option<FdTbl> {
             self.0.release_owner(token)
         }
@@ -406,15 +420,26 @@ mod handle_store {
             current_pid: usize,
             token: &mut CleanLockToken,
         ) -> Option<(FdTbl, bool)> {
-            let (table_to_close, detach) = {
+            let (table_to_close, target_space, detach) = {
                 let mut guard = context.write(token.token());
                 if guard.files_closed {
-                    (self.0, false)
+                    (self.0, None, false)
                 } else {
                     let same_proc = guard.pid == current_pid;
-                    (core::mem::replace(&mut guard.files, self.0), same_proc)
+                    let target_space = guard.addr_space.clone();
+                    (
+                        core::mem::replace(&mut guard.files, self.0),
+                        target_space,
+                        same_proc,
+                    )
                 }
             };
+            if let Some(space) = target_space {
+                crate::context::file::link_addrspace_to_filetable(&space, &table_to_close, token);
+                if let Some(space) = Arc::into_inner(space) {
+                    space.into_drop(token);
+                }
+            }
             table_to_close.release_owner(token).map(|ft| (ft, detach))
         }
     }
@@ -774,6 +799,7 @@ fn cleanup_uninserted_handle(handle: Handle, token: &mut CleanLockToken) {
             }
         }
         ContextHandle::NewFiletable { filetable, .. } => {
+            filetable.link_context_addrspace(&handle.context, token);
             if let Some(table) = filetable.release_owner(token) {
                 let _ = crate::context::file::close_item(
                     crate::context::file::CloseItem::Filetable {
@@ -1100,6 +1126,18 @@ impl ProcScheme {
                         arg1,
                     },
             } => {
+                {
+                    let (space, files) = {
+                        let guard = context.read(token.token());
+                        (guard.addr_space.clone(), Arc::clone(&guard.files))
+                    };
+                    if let Some(space) = space {
+                        crate::context::file::link_addrspace_to_filetable(&space, &files, token);
+                        if let Some(space) = Arc::into_inner(space) {
+                            space.into_drop(token);
+                        }
+                    }
+                }
                 let mut new = Some(new);
                 let old_ctx = try_stop_context(context, token, |context, token| {
                     let regs = context.regs_mut().ok_or(Error::new(EBADFD))?;
@@ -1112,18 +1150,20 @@ impl ProcScheme {
                     ))]
                     regs.set_arg1(arg1);
 
-                    Ok(context.set_addr_space(new.take(), token))
+                    let files = Arc::clone(&context.files);
+                    Ok((context.set_addr_space(new.take(), token), files))
                 });
                 if let Some(unused_new) = new
                     && let Some(addrspace) = Arc::into_inner(unused_new)
                 {
                     addrspace.into_drop(token);
                 }
-                let old_ctx = old_ctx?;
-                if let Some(old_ctx) = old_ctx
-                    && let Some(addrspace) = Arc::into_inner(old_ctx)
-                {
-                    addrspace.into_drop(token);
+                let (old_ctx, files) = old_ctx?;
+                if let Some(old_ctx) = old_ctx {
+                    crate::context::file::link_addrspace_to_filetable(&old_ctx, &files, token);
+                    if let Some(addrspace) = Arc::into_inner(old_ctx) {
+                        addrspace.into_drop(token);
+                    }
                 }
                 let _ = ptrace::send_event(
                     crate::syscall::ptrace_event!(PTRACE_EVENT_ADDRSPACE_SWITCH, 0),
@@ -1140,8 +1180,9 @@ impl ProcScheme {
             }
             Handle {
                 kind: ContextHandle::NewFiletable { filetable, .. },
-                ..
+                context,
             } => {
+                filetable.link_context_addrspace(&context, token);
                 if let Some(ft) = filetable.release_owner(token) {
                     return Ok(Some((ft, false)));
                 }
@@ -2379,7 +2420,15 @@ impl TransientContextHandle {
                             let num_fds = fds.len();
                             let files_to_close =
                                 files.write(token.token()).bulk_remove_files(&fds)?;
+                            let cross_ctx = !Arc::ptr_eq(&context, &*context::current());
                             files_to_close.into_iter().for_each(|file| {
+                                if cross_ctx {
+                                    crate::context::file::track_dma_detach_for_context(
+                                        &context,
+                                        &file.description,
+                                        token,
+                                    );
+                                }
                                 let _ = file.close(token);
                             });
                             Ok(num_fds)
@@ -2402,6 +2451,13 @@ impl TransientContextHandle {
                             context.remove_file(new, &mut token)
                         };
                         if let Some(file) = file {
+                            if !Arc::ptr_eq(&context, &*context::current()) {
+                                crate::context::file::track_dma_detach_for_context(
+                                    &context,
+                                    &file.description,
+                                    token,
+                                );
+                            }
                             file.close(token)?;
                         }
 

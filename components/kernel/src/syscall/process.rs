@@ -7,7 +7,10 @@ use syscall::data::GlobalSchemes;
 use crate::{
     context::{
         context::SyscallFrame,
-        file::{FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef},
+        file::{
+            link_addrspace_to_filetable, FileDescription, FileDescriptor, InternalFlags,
+            KernelSchemeRef,
+        },
         memory::{AddrSpace, Grant, PageSpan, UnmapVec},
         ContextRef,
     },
@@ -49,7 +52,7 @@ fn exit_context(
     context_lock: Arc<RwLock<crate::sync::L4, context::Context>>,
 ) {
     assert!(context::is_current(&context_lock));
-    let (old_files, exit_pid, exit_debug_id) = {
+    let (old_files, exiting_space, exit_pid, exit_debug_id) = {
         let mut context = context_lock.write(token.token());
         let exit_pid = context.pid;
         let exit_debug_id = context.debug_id;
@@ -57,15 +60,20 @@ fn exit_context(
         let (context, token) = context.token_split();
         let old_files = mem::replace(&mut context.files, Arc::new(LockedFdTbl::ownerless()));
         context.exiting_addr_space = context.set_addr_space(None, token);
+        let exiting_space = context.exiting_addr_space.clone();
         drop(mem::replace(&mut context.syscall_head, SyscallFrame::Dummy));
         drop(mem::replace(&mut context.syscall_tail, SyscallFrame::Dummy));
-        (old_files, exit_pid, exit_debug_id)
+        (old_files, exiting_space, exit_pid, exit_debug_id)
     };
     let was_oom_victim = crate::memory::is_oom_victim_pid(exit_pid);
     assert!(
         old_files.owners() >= 1,
         "exiting context filetable had no owner"
     );
+    if let Some(ref space) = exiting_space {
+        link_addrspace_to_filetable(space, &old_files, token);
+    }
+    drop(exiting_space);
     let mut close_files = old_files.release_owner(token).unwrap_or_else(FdTbl::new);
 
     // Files must be closed while context is valid so that messages can be passed

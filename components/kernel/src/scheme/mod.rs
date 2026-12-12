@@ -269,10 +269,13 @@ impl SchemeList {
         let scheme = handles().write(token.token()).remove(&SchemeId(id));
 
         assert!(scheme.is_some());
-        if let Some(Handle::Scheme(KernelSchemes::User(user))) = scheme
-            && let Some(user) = Arc::into_inner(user.inner)
-        {
-            user.into_drop(token);
+        if let Some(Handle::Scheme(KernelSchemes::User(user))) = scheme {
+            if let Some(table) = user.inner.quarantined_closes.as_ref() {
+                table.abandon();
+            }
+            if let Some(user) = Arc::into_inner(user.inner) {
+                user.into_drop(token);
+            }
         }
     }
 }
@@ -445,7 +448,7 @@ impl KernelScheme for SchemeList {
         if let [SCHEME_SOCKET_CALL_CLOSE_ACK, number] = metadata {
             let table = inner.quarantined_closes.as_ref().ok_or(Error::new(EPERM))?;
             let number = usize::try_from(*number).map_err(|_| Error::new(EINVAL))?;
-            table.acknowledge(number, token)?;
+            table.acknowledge(number)?;
             return Ok(0);
         }
 

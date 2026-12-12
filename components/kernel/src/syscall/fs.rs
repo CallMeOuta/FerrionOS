@@ -7,11 +7,11 @@ use alloc::{string::String, sync::Arc, vec::Vec};
 use crate::{
     context::{
         self,
+        dma::DmaTrackTarget,
         file::{
             release_user_detach_slot, reserve_user_close_slot, reserve_user_detach_slot,
-            ConsumedFile, FileDescLease, FileDescription, FileDescriptionSnapshot, FileDescriptor,
-            InternalFlags,
-            LockedFileDescription,
+            track_dma_detach_desc, ConsumedFile, FileDescLease, FileDescription,
+            FileDescriptionSnapshot, FileDescriptor, InternalFlags, LockedFileDescription,
         },
         memory::{
             handle_notify_files, AddrSpace, GenericFlusher, Grant, PageSpan, TlbShootdownActions,
@@ -337,7 +337,10 @@ fn call_normal(
         release_user_detach_slot(&target_file.description, &mut token.token().downgrade());
         let consumed = match target_file.into_last_or_lease() {
             Ok(desc) => ConsumedFile::Last(desc),
-            Err(lease) => ConsumedFile::Lease(lease),
+            Err(lease) => {
+                track_dma_detach_desc(lease.description(), DmaTrackTarget::Current, token);
+                ConsumedFile::Lease(lease)
+            }
         };
         let call_flags = if matches!(consumed, ConsumedFile::Last(_)) {
             flags
@@ -481,6 +484,12 @@ fn call_fdwrite(
             descs_to_send.extend(files.into_iter().map(|f| f.description));
             Ok(())
         })?;
+
+        if !is_clone {
+            for desc in &descs_to_send {
+                track_dma_detach_desc(desc, DmaTrackTarget::Current, token);
+            }
+        }
 
         let res = scheme.kfdwrite(number, &mut descs_to_send, flags_to_scheme, metadata, token);
 

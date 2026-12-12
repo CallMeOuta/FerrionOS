@@ -4,7 +4,8 @@ use crate::{
     context::{
         self,
         context::{FdTbl, LockedFdTbl},
-        dma::PendingCloseAcks,
+        dma::{track_dma_pending, DmaTrackTarget, PendingCloseAcks},
+        memory::AddrSpaceWrapper,
         ContextLock,
     },
     event,
@@ -15,7 +16,10 @@ use crate::{
     sync::{CleanLockToken, LockToken, RwLock, L1, L6},
     syscall::error::Result,
 };
-use alloc::sync::{Arc, Weak};
+use alloc::{
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use syscall::{
     schemev2::NewFdFlags, Error, GlobalSchemes, RwFlags, ENODEV, ENOMEM, EOWNERDEAD, O_APPEND,
@@ -365,6 +369,117 @@ pub fn release_user_detach_slot(desc: &Arc<LockedFileDescription>, token: &mut L
     }
 }
 
+pub(crate) fn track_dma_detach(
+    scheme_ref: &KernelSchemeRef,
+    number: usize,
+    internal_flags: InternalFlags,
+    target: DmaTrackTarget<'_>,
+    token: &mut CleanLockToken,
+) {
+    if !internal_flags.contains(InternalFlags::DMA_QUARANTINE) {
+        return;
+    }
+    let pending = match scheme_ref.upgrade() {
+        Ok(KernelSchemes::User(user)) if user.is_daemon_alive() => {
+            user.register_dma_close(number, false)
+        }
+        _ => None,
+    };
+    track_dma_pending(pending, target, token);
+}
+
+pub(crate) fn track_dma_detach_desc(
+    desc: &Arc<LockedFileDescription>,
+    target: DmaTrackTarget<'_>,
+    token: &mut CleanLockToken,
+) {
+    let (scheme_ref, number, internal_flags) = {
+        let guard = desc.read(token.token());
+        if !guard.internal_flags.contains(InternalFlags::DMA_QUARANTINE) {
+            return;
+        }
+        (guard.scheme_ref.clone(), guard.number, guard.internal_flags)
+    };
+    track_dma_detach(&scheme_ref, number, internal_flags, target, token);
+}
+
+pub(crate) fn track_dma_detach_for_context(
+    context: &Arc<ContextLock>,
+    desc: &Arc<LockedFileDescription>,
+    token: &mut CleanLockToken,
+) {
+    let (scheme_ref, number, internal_flags) = {
+        let guard = desc.read(token.token());
+        if !guard.internal_flags.contains(InternalFlags::DMA_QUARANTINE) {
+            return;
+        }
+        (guard.scheme_ref.clone(), guard.number, guard.internal_flags)
+    };
+    let target_space = {
+        let guard = context.read(token.token());
+        guard
+            .addr_space
+            .clone()
+            .or_else(|| guard.exiting_addr_space.clone())
+    };
+    if let Some(space) = target_space {
+        track_dma_detach(
+            &scheme_ref,
+            number,
+            internal_flags,
+            DmaTrackTarget::Space(&space),
+            token,
+        );
+        if let Some(space) = Arc::into_inner(space) {
+            space.into_drop(token);
+        }
+    }
+}
+
+pub(crate) fn link_addrspace_to_filetable(
+    space: &Arc<AddrSpaceWrapper>,
+    files: &Arc<LockedFdTbl>,
+    token: &mut CleanLockToken,
+) {
+    if !space.has_dma_exposed(token) {
+        return;
+    }
+    let mut leases = Vec::new();
+    let mut overflow = false;
+    {
+        let mut guard = files.read(token.token());
+        let (tbl, mut ftoken) = guard.token_split();
+        tbl.for_each(|file_opt| {
+            if overflow {
+                return;
+            }
+            let Some(file) = file_opt else {
+                return;
+            };
+            if !file
+                .description
+                .read(ftoken.token())
+                .internal_flags
+                .contains(InternalFlags::DMA_QUARANTINE)
+            {
+                return;
+            }
+            if leases.try_reserve(1).is_err() {
+                overflow = true;
+                return;
+            }
+            leases.push(FileDescLease::new(file.clone()));
+        });
+    }
+    for lease in leases {
+        track_dma_detach_desc(lease.description(), DmaTrackTarget::Space(space), token);
+        lease.release(token);
+    }
+    if overflow {
+        track_dma_pending(None, DmaTrackTarget::Space(space), token);
+    }
+}
+
 impl FileDescription {
     /// Try closing a file, although at this point the description will be destroyed anyway, if
     /// doing so fails.
@@ -378,9 +493,17 @@ impl FileDescription {
         token: &mut CleanLockToken,
     ) -> Result<()> {
         let close_slot = core::mem::replace(&mut self.close_slot, UserTodoSlot::empty());
+        let dma_quarantine = self.internal_flags.contains(InternalFlags::DMA_QUARANTINE);
+        let target = match dropping {
+            Some(acks) => DmaTrackTarget::Pending(acks),
+            None => DmaTrackTarget::Current,
+        };
         let scheme = match self.scheme_ref.upgrade() {
             Ok(scheme) => scheme,
             Err(err) => {
+                if dma_quarantine {
+                    track_dma_pending(None, target, token);
+                }
                 self._live.state = CloseState::SchemeGone;
                 return Err(err);
             }
@@ -390,16 +513,23 @@ impl FileDescription {
         match scheme {
             KernelSchemes::User(user) => {
                 if !user.is_daemon_alive() {
+                    if dma_quarantine {
+                        track_dma_pending(None, target, token);
+                    }
                     self._live.state = CloseState::SchemeGone;
                     return Ok(());
                 }
-                if self.internal_flags.contains(InternalFlags::DMA_QUARANTINE) {
-                    user.track_dma_close(self.number, true, dropping, token);
+                if dma_quarantine {
+                    let pending = user.register_dma_close(self.number, true);
+                    track_dma_pending(pending, target, token);
                 }
                 self._live.state = CloseState::Closed;
                 user.close_with_slot(self.number, close_slot, token)
             }
             _ => {
+                if dma_quarantine {
+                    track_dma_pending(None, target, token);
+                }
                 self._live.state = CloseState::Closed;
                 scheme.close(self.number, token)
             }
@@ -434,9 +564,14 @@ impl FileDescriptor {
             };
             if internal_flags.contains(InternalFlags::DMA_QUARANTINE)
                 && Arc::strong_count(&self.description) > 1
-                && let Ok(KernelSchemes::User(user)) = scheme_ref.upgrade()
             {
-                user.track_dma_close(number, false, None, token);
+                track_dma_detach(
+                    &scheme_ref,
+                    number,
+                    internal_flags,
+                    DmaTrackTarget::Current,
+                    token,
+                );
             }
             if let Ok(scheme) = scheme_ref.upgrade()
                 && internal_flags.contains(InternalFlags::NOTIFY_ON_NEXT_DETACH)

@@ -18,7 +18,7 @@ use syscall::{error::*, flag::MapFlags, GrantFlags, MunmapFlags, NumaMemoryPolic
 
 use crate::{
     context::{
-        dma::{PendingCloseAcks, QuarantinedFrames},
+        dma::{DmaTrackTarget, PendingCloseAcks, QuarantinedFrames},
         file::{InternalFlags, LockedFileDescription},
     },
     cpu_set::LogicalCpuSet,
@@ -140,20 +140,23 @@ impl UnmapResult {
         // TODO: This is not ideal, the lock must be held until try_close(), however that would break borrowing rules.
         // Proper unmap operation would be a recursive operation, since closing a file can trigger another unmap().
         // We should refactor Result of munmap() to handle unmap and closing files recursively.
-        let (scheme_res, number, dma_channel) = {
+        let (scheme_ref, scheme_res, number, internal_flags) = {
             let desc = description.write(token.token());
             (
+                desc.scheme_ref.clone(),
                 desc.scheme_ref.upgrade(),
                 desc.number,
-                desc.internal_flags.contains(InternalFlags::DMA_QUARANTINE),
+                desc.internal_flags,
             )
         };
+        let dma_channel = internal_flags.contains(InternalFlags::DMA_QUARANTINE);
 
-        if dma_channel
-            && Arc::strong_count(&description) > 1
-            && let Ok(KernelSchemes::User(user)) = &scheme_res
-        {
-            user.track_dma_close(number, false, dropping.as_deref_mut(), token);
+        if dma_channel && Arc::strong_count(&description) > 1 {
+            let target = match dropping.as_deref_mut() {
+                Some(acks) => DmaTrackTarget::Pending(acks),
+                None => DmaTrackTarget::Current,
+            };
+            super::file::track_dma_detach(&scheme_ref, number, internal_flags, target, token);
         }
         let funmap_result = if dma_channel && dropping.is_some() {
             Ok(())
@@ -230,6 +233,12 @@ impl AddrSpaceWrapper {
         lock_token: LockToken<'a, L5>,
     ) -> RwLockWriteGuard<'a, L5, AddrSpace> {
         unsafe { self.inner.rewrite(lock_token) }
+    }
+    pub(crate) fn has_dma_exposed(&self, token: &mut CleanLockToken) -> bool {
+        self.acquire_read(token.downgrade())
+            .grants
+            .dma_exposed_grant_count
+            != 0
     }
     pub fn into_drop(self, token: &mut CleanLockToken) {
         crate::syscall::futex::cleanup_addr_space(self.id, token);
@@ -927,7 +936,7 @@ impl AddrSpace {
                     let res = grant.unmap(&mut self.table.utable, &mut frames);
                     let _ = res.unmap_inner(Some(&mut self.pending_close_acks), token);
                 }
-                self.pending_close_acks.hold(frames, token);
+                self.pending_close_acks.hold(frames);
                 return;
             }
         }

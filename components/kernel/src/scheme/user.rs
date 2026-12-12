@@ -18,7 +18,7 @@ use crate::{
     context::{
         self,
         context::{bulk_insert_fds, HardBlockedReason},
-        dma::{PendingCloseAcks, QuarantineTable},
+        dma::{CloseAck, DmaTrackTarget, QuarantineTable},
         file::{FileDescriptor, InternalFlags, LockedFileDescription},
         memory::{
             handle_notify_files, AddrSpace, AddrSpaceWrapper, BorrowedFmapSource, Grant,
@@ -1117,6 +1117,7 @@ impl UserInner {
                 }
                 .ok_or(Error::new(EINVAL))?
                 .description;
+                crate::context::file::track_dma_detach_desc(&desc, DmaTrackTarget::Current, token);
                 crate::context::file::release_user_detach_slot(&desc, &mut token.token().downgrade());
                 self.respond(tag, Response::Fd(desc), token)?;
             }
@@ -1841,29 +1842,15 @@ impl UserScheme {
         self.inner.context.upgrade().is_some()
     }
 
-    pub(crate) fn track_dma_close(
+    pub(crate) fn register_dma_close(
         &self,
         number: usize,
         closing: bool,
-        dropping: Option<&mut PendingCloseAcks>,
-        token: &mut CleanLockToken,
-    ) {
-        let table = self.inner.quarantined_closes.as_ref().expect("DMA scheme");
-        let pending = table.register(number, closing, token);
-        if let Some(acks) = dropping {
-            acks.track(pending);
-        } else {
-            let current = context::current();
-            let mut guard = current.read(token.token());
-            let (context, token) = guard.token_split();
-            if let Some(space) = context
-                .addr_space
-                .as_ref()
-                .or(context.exiting_addr_space.as_ref())
-            {
-                space.acquire_write(token).pending_close_acks.track(pending);
-            }
-        }
+    ) -> Option<Weak<CloseAck>> {
+        self.inner
+            .quarantined_closes
+            .as_ref()?
+            .register(number, closing)
     }
 
     pub fn close_with_slot(
