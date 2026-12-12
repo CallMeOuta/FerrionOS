@@ -15598,6 +15598,18 @@ def test_addrspace_release(vm, args):
     return True, "address spaces released in every case as user; kernel up, clean-up counters and free frames restored, nothing on serial"
 
 
+def test_init_reap(vm, args):
+    """Checks, as user, that init collects exited processes whose parents have exited, whichever of the two exits first, and that a process keeps its own child's exit status when its parent exits (use --config desktop)."""
+    ok, note = user_probe(
+        vm,
+        args,
+        "init-reap",
+        ("adopted", "early", "nested", "gone", "count"),
+        timeout=120,
+    )
+    return ok, note or "all ten PIDs disappeared, the nested owner collected its child, and the user's process count returned to baseline"
+
+
 def test_tiocsctty(vm, args):
     """Logs in as `user` and runs tiocsctty-probe through fenced_run: checks forkpty/login_tty (no extra setsid/ioctl in the child) and direct setsid + ioctl(TIOCSCTTY, 0) attach the controlling terminal with tcgetpgrp == pid == sid and ttyname matching ptsname."""
     if not vm.wait_serial(r"login: ", args.timeout):
@@ -16433,6 +16445,7 @@ TESTS["echo-fence"] = test_echo_fence
 TESTS["handle-charge"] = test_handle_charge
 TESTS["proc-handle-paths"] = test_proc_handle_paths
 TESTS["addrspace-release"] = test_addrspace_release
+TESTS["init-reap"] = test_init_reap
 
 
 PASSWD_HASH_MIN_MEM_KIB = 65536

@@ -162,6 +162,9 @@ reason = "In-OS test probe for process-handle allowance checks."
 [non_app.hicolor-icon-theme]
 reason = "Fallback icon theme data package."
 
+[non_app.init-reap]
+reason = "In-OS test probe that checks exited processes are collected."
+
 [non_app.initfs]
 reason = "Initial ramdisk archive read by the kernel at boot."
 

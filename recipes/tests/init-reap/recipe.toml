@@ -1,0 +1,12 @@
+[package]
+description = "Checks that exited processes are collected after their parents exit"
+dependencies = ["bash"]
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie \
+    -o "${COOKBOOK_STAGE}/usr/bin/init-reap" "${COOKBOOK_RECIPE}/init-reap.c" ${LDFLAGS}
+"""

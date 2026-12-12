@@ -101,6 +101,7 @@ pthread-create-fail-probe = {}
 rlimit-nofile-probe = {}
 handle-charge = "source"
 addrspace-release = "source"
+init-reap = "source"
 new-thread-exit-probe = {}
 forcekill-wakeup-probe = {}
 sigkill-exit-probe = {}
