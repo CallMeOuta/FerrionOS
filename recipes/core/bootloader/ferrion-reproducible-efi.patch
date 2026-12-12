@@ -1,0 +1,20 @@
+--- a/mk/x86_64-unknown-uefi.mk
++++ b/mk/x86_64-unknown-uefi.mk
+@@ -13,2 +13,3 @@
+ 		-- \
++		-C link-arg=/timestamp:0 -C link-arg=/debug:none \
+ 		--emit link="$@"
+@@ -25,2 +26,3 @@
+ 		-- \
++		-C link-arg=/timestamp:0 -C link-arg=/debug:none \
+ 		--emit link="$@"
+--- a/mk/aarch64-unknown-uefi.mk
++++ b/mk/aarch64-unknown-uefi.mk
+@@ -13,2 +13,3 @@
+ 		-- \
++		-C link-arg=/timestamp:0 -C link-arg=/debug:none \
+ 		--emit link="$@"
+@@ -24,2 +25,3 @@
+ 		-- \
++		-C link-arg=/timestamp:0 -C link-arg=/debug:none \
+ 		--emit link="$@"
