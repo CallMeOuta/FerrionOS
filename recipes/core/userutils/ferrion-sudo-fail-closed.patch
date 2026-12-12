@@ -1,0 +1,33 @@
+FerrionOS change to upstream userutils (MIT license, kept), made against upstream commit 641a5aa81574db79d883151bc3438d3e59f90b88 after the existing recipe patches.
+
+The sudo daemon's on_sendfd copies the daemon's namespace handle before it changes the requester's IDs. If the copy fails, it returns that errno and leaves the IDs unchanged; if the ID change fails, it closes the copy, returns that errno and hands out no namespace.
+
+--- a/src/bin/sudo.rs
++++ b/src/bin/sudo.rs
+@@ -568,6 +568,10 @@
+                     std::slice::from_mut(&mut proc_fd),
+                 )?;
+                 let proc_fd = unsafe { OwnedFd::from_raw_fd(proc_fd as RawFd) };
++                let cur_ns = libredox::call::getns().map_err(|err| Error::new(err.errno()))?;
++                let ns = libredox::Fd::new(
++                    libredox::call::dup(cur_ns, b"").map_err(|err| Error::new(err.errno()))?,
++                );
+ 
+                 let [ruid, euid, suid] = [0, 0, 0];
+                 let [rgid, egid, sgid] = [0, 0, 0];
+@@ -583,13 +587,10 @@
+                     &[ProcCall::SetResugid as u64],
+                 ) {
+                     eprintln!("failed to setresugid: {err}");
++                    return Err(Error::new(err.errno()));
+                 }
+ 
+-                *handle = Handle::AwaitingNamespaceFetch {
+-                    ns: libredox::Fd::new(
+-                        libredox::call::dup(libredox::call::getns().unwrap(), b"").unwrap(),
+-                    ),
+-                };
++                *handle = Handle::AwaitingNamespaceFetch { ns };
+             }
+             old => {
+                 *handle = old;
