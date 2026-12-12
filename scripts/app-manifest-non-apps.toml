@@ -150,6 +150,9 @@ reason = "In-OS test probe for GPU sync-object checks."
 [non_app.graphics-bounds-probe]
 reason = "In-OS test probe for display driver bounds checks."
 
+[non_app.handle-charge]
+reason = "In-OS test probe for process-handle allowance checks."
+
 [non_app.hicolor-icon-theme]
 reason = "Fallback icon theme data package."
 

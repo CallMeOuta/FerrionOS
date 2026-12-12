@@ -1,0 +1,11 @@
+[package]
+description = "Checks that proc handles opened through procmgr are charged to the target process rather than procmgr, so filling one process's 4096-handle cap does not block another process from duping proc handles, forking, execing, or starting a thread"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie \
+    -o "${COOKBOOK_STAGE}/usr/bin/handle-charge" "${COOKBOOK_RECIPE}/handle-charge.c" ${LDFLAGS} -lpthread
+"""

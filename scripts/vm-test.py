@@ -15135,6 +15135,25 @@ def test_echo_fence(vm, args):
     return True, "guest_run, pfr1_run_as_user, fenced_run(bash), read_root_contexts, and run_status fenced 1/2/4-row lines and preserved printf abc"
 
 
+def test_handle_charge(vm, args):
+    """Checks that proc handles opened through procmgr are charged to the target process rather than procmgr: filling one process's 4096-handle cap leaves another process able to dup proc handles, fork, exec, and start a thread, and closing the handles refunds the cap (use --config desktop)."""
+    ok, note = user_probe(
+        vm,
+        args,
+        "handle-charge",
+        (
+            "fill-self-cap",
+            "other-status-dup",
+            "other-fork",
+            "other-exec",
+            "other-thread-start",
+            "release-after-close",
+        ),
+        timeout=120,
+    )
+    return ok, note or "filling one process's proc handle cap left another process able to dup, fork, exec, and start threads, and closing refunded the cap"
+
+
 def test_tiocsctty(vm, args):
     """Logs in as `user` and runs tiocsctty-probe through fenced_run: checks forkpty/login_tty (no extra setsid/ioctl in the child) and direct setsid + ioctl(TIOCSCTTY, 0) attach the controlling terminal with tcgetpgrp == pid == sid and ttyname matching ptsname."""
     if not vm.wait_serial(r"login: ", args.timeout):
@@ -15922,6 +15941,7 @@ TESTS["nvme-queue"] = test_nvme_queue
 TESTS["ring-wake"] = test_ring_wake
 TESTS["blocked-wait"] = test_blocked_wait
 TESTS["echo-fence"] = test_echo_fence
+TESTS["handle-charge"] = test_handle_charge
 
 
 PASSWD_HASH_MIN_MEM_KIB = 65536

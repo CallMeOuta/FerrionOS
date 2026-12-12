@@ -98,6 +98,7 @@ exec-pending-sig-probe = {}
 pthread-sigmask-probe = {}
 pthread-create-fail-probe = {}
 rlimit-nofile-probe = {}
+handle-charge = "source"
 new-thread-exit-probe = {}
 forcekill-wakeup-probe = {}
 sigkill-exit-probe = {}
