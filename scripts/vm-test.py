@@ -15486,6 +15486,42 @@ def test_handle_charge(vm, args):
     return ok, note or "filling one process's proc handle cap left another process able to dup, fork, exec, and start threads, and closing refunded the cap"
 
 
+def test_proc_handle_paths(vm, args):
+    """Logs in as `user` and runs proc-handle-paths-probe: on its own file table and on a child's, a dup2 or move that the kernel refuses leaves both descriptors where they were, one that names a descriptor that is not open fails with EBADF and keeps the target, and one onto an open descriptor puts the descriptor there and closes the replaced one; a thread's request to end itself, made other than with the consuming call through its own status handle, is refused with EINVAL while the thread keeps running with its memory mapped, and the consuming call ends the thread through a sole or a shared status handle. No case changes the count of descriptions destroyed without a close or the probe's process handle count. Afterwards /scheme/sys/stat reports descriptions_dropped_unclosed and file_table_leases_dropped_unreleased as 0, and the serial log shows no kernel panic (use --config desktop)."""
+    if not user_bash(vm, args.timeout):
+        return False, "no user Bash prompt after login"
+    passes = (
+        "refused-missing-slot",
+        "old-not-open",
+        "onto-open-target",
+        "consuming-self-end",
+        "self-end-refused",
+    )
+    status, output = fenced_run(vm, "proc-handle-paths-probe", 600, tag="proc-handle-paths", shell="raw")
+    stat_status, stat_out = fenced_run(vm, "cat /scheme/sys/stat", 30, tag="proc-handle-paths-stat", shell="raw")
+    log = vm.out / "proc-handle-paths.txt"
+    log.write_text(f"exit {status}\n{output}\n/scheme/sys/stat exit {stat_status}\n{stat_out}\n")
+    problems = []
+    missing = [name for name in passes if f"proc-handle-paths-probe: pass {name}" not in output]
+    if (status != 0 or missing or "proc-handle-paths-probe: FAIL" in output
+            or not re.search(r"proc-handle-paths-probe: PASS\r?\n", output)):
+        problems.append(f"probe failed (exit {status}, missing {missing})")
+    if stat_status != 0:
+        problems.append("failed to read /scheme/sys/stat")
+    else:
+        for key in ("descriptions_dropped_unclosed", "file_table_leases_dropped_unreleased"):
+            match = re.search(rf"^{re.escape(key)}:\s*(\d+)\s*$", stat_out, re.M)
+            if not match:
+                problems.append(f"/scheme/sys/stat missing {key}")
+            elif int(match.group(1)) != 0:
+                problems.append(f"{key}={match.group(1)}, expected 0")
+    if "KERNEL PANIC" in vm.text(0):
+        problems.append("KERNEL PANIC on serial")
+    if problems:
+        return False, "; ".join(problems) + f"; see {log}"
+    return True, f"all {len(passes)} cases passed; descriptions_dropped_unclosed=0, file_table_leases_dropped_unreleased=0, no kernel panic"
+
+
 def test_tiocsctty(vm, args):
     """Logs in as `user` and runs tiocsctty-probe through fenced_run: checks forkpty/login_tty (no extra setsid/ioctl in the child) and direct setsid + ioctl(TIOCSCTTY, 0) attach the controlling terminal with tcgetpgrp == pid == sid and ttyname matching ptsname."""
     if not vm.wait_serial(r"login: ", args.timeout):
@@ -16319,6 +16355,7 @@ TESTS["ring-wake"] = test_ring_wake
 TESTS["blocked-wait"] = test_blocked_wait
 TESTS["echo-fence"] = test_echo_fence
 TESTS["handle-charge"] = test_handle_charge
+TESTS["proc-handle-paths"] = test_proc_handle_paths
 
 
 PASSWD_HASH_MIN_MEM_KIB = 65536

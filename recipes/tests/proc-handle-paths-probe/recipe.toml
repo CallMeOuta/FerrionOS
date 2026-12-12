@@ -1,0 +1,10 @@
+[package]
+description = "Checks that dup2 and move on a file table leave both slots as they were when they fail and close a replaced descriptor when they succeed, and that a thread ends itself only with the consuming call, without leaving process handles behind"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -O2 -Wall -Wextra -o "${COOKBOOK_STAGE}/usr/bin/proc-handle-paths-probe" "${COOKBOOK_RECIPE}/proc-handle-paths-probe.c" ${LDFLAGS} -lpthread
+"""

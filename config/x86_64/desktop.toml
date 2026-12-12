@@ -108,6 +108,7 @@ spawn-failure-probe = {}
 spurious-sig-probe = {}
 tiocsctty-probe = {}
 thread-exit-handles-probe = {}
+proc-handle-paths-probe = "source"
 dlopen-tls-probe = {}
 dynamic-init-probe = {}
 stack-info-probe = {}
