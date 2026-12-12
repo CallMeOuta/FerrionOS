@@ -1631,6 +1631,26 @@ impl<'a> ProcScheme<'a> {
                 _ => Err(Error::new(EINVAL)),
             },
             Handle::Thread(ref thread_weak) => {
+                const FORWARDABLE: &[&[u8]] = &[
+                    b"addrspace",
+                    b"filetable",
+                    b"filetable-binary",
+                    b"current-addrspace",
+                    b"current-filetable",
+                    b"regs/float",
+                    b"regs/int",
+                    b"regs/env",
+                    b"sighandler",
+                    b"foreign-call",
+                    b"start",
+                    b"open_via_dup",
+                    b"mmap-min-addr",
+                    b"sched-affinity",
+                    b"status",
+                ];
+                if !FORWARDABLE.contains(&buf) {
+                    return Err(Error::new(EACCES));
+                }
                 let thread_rc = thread_weak.upgrade().ok_or(Error::new(EOWNERDEAD))?;
                 let thread = thread_rc.borrow();
 
