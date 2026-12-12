@@ -30,7 +30,7 @@ After the first build, `make all` and `make qemu` reuse what exists: they cook a
 - `target/<target>/stage/`: the files the package installs. `stage.pkgar` is the package and `stage.toml` its metadata. An optional package `<x>` gets `stage.<x>/`, `stage.<x>.pkgar` and `stage.<x>.toml`.
 - `target/<target>/auto_deps.toml` and `source_info.toml`: the detected runtime dependencies, and the source revision that was built.
 
-A recipe is cooked again when its `source/` or `recipe.toml` is newer than `stage.pkgar`, or when the package of a build dependency changed. Otherwise it reports `cached`. A change in the cookbook's own build scripts (`src/cook/script.rs`) or in the environment does not count: run `make c.<recipe>` first to see it.
+When checking a selected recipe for changes, the cookbook compares `stage.pkgar` with `source/`, `recipe.toml`, `manifest.toml` and declared crate patches. For a local recipe without `[source]`, it also checks files beside `recipe.toml`, including nested sources and assets, skipping `.git` and `target/` output trees. This covers probes whose build script compiles `main.c` directly. A changed build dependency or declared build environment variable can also cause a rebuild. After changing the cookbook run `make cookbook`. Changes to its embedded build scripts in `src/cook/script.rs` can require `make c.<recipe>` before the next cook.
 
 ## Where settings come from
 

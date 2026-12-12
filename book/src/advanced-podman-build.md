@@ -298,7 +298,7 @@ The **Containerfile** uses a single `RUN` command, as **Podman** commits the ima
 
 Containers in the build process are run with `--rm` to ensure the container is discarded after each use. This prevents a proliferation of used containers. However, when you use `make container_clean`, you may notice multiple items being deleted. These are the partial images created as each `RUN` command is executed while building.
 
-`PODMAN_OPTIONS` in `mk/podman.mk` also has `--interactive --tty`, so a Podman build is started from a terminal, as well as `--cap-add SYS_ADMIN`, `--device /dev/fuse`, `--network=host` and `--pids-limit=-1`.
+`PODMAN_OPTIONS` in `mk/podman.mk` also has `--interactive`, and `--tty` when make's standard input is a terminal, as well as `--cap-add SYS_ADMIN`, `--device /dev/fuse`, `--network=host` and `--pids-limit=-1`.
 
 Container images and container data is normally stored in the directory `$HOME/.local/share/containers/storage`. The following command removes that directory in its entirety. However, the contents of any **volume** are left alone:
 
