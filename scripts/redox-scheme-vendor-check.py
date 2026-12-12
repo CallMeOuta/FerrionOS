@@ -33,6 +33,10 @@ FETCHED_ALLOWLIST: dict[str, tuple[str, str]] = {
         "registry+",
         "installer/02",
     ),
+    "recipes/gui/installer-gui": (
+        "registry+",
+        "installer/02",
+    ),
     "recipes/gui/orbital": (
         "registry+",
         "retired in O5",
