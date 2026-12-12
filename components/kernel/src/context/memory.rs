@@ -1902,7 +1902,11 @@ impl Grant {
                 return Err(Error::new(EINVAL));
             }
 
-            if !src_grant.can_have_flags(map_flags) {
+            if is_pinned_userscheme_borrow {
+                if !src_grant.has_present_flags(map_flags) {
+                    return Err(Error::new(EFAULT));
+                }
+            } else if !src_grant.can_have_flags(map_flags) {
                 return Err(Error::new(EPERM));
             }
 
@@ -2763,6 +2767,11 @@ impl GrantInfo {
     }
     pub fn page_count(&self) -> usize {
         self.page_count
+    }
+    pub fn has_present_flags(&self, flags: MapFlags) -> bool {
+        (self.flags.has_user() || !prot_accessible(flags))
+            && (self.flags.has_write() || !flags.contains(MapFlags::PROT_WRITE))
+            && (self.flags.has_execute() || !flags.contains(MapFlags::PROT_EXEC))
     }
     pub fn can_have_flags(&self, flags: MapFlags) -> bool {
         // TODO: read (some architectures support execute-only pages)

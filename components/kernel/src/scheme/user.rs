@@ -893,33 +893,6 @@ impl UserInner {
             .ok_or(Error::new(ENOMEM))?;
 
         let mut notify_files = UnmapVec::new();
-        let head = if let Some(array) = head_buf_opt {
-            let frame = array.frame();
-            dst_space.mmap(
-                &dst_space_lock,
-                Some(free_span.base),
-                ONE,
-                map_flags | MAP_FIXED_NOREPLACE,
-                &mut notify_files,
-                move |dst_page, page_flags, mapper, flusher| {
-                    let is_pinned = true;
-                    Grant::allocated_shared_one_page(
-                        frame, dst_page, page_flags, mapper, flusher, is_pinned,
-                    )
-                },
-            )?;
-            assert!(notify_files.is_empty());
-
-            CopyInfo {
-                src: Some(array),
-                dst: WRITE.then_some(head_part_of_buf.reinterpret_unchecked()),
-            }
-        } else {
-            CopyInfo {
-                src: None,
-                dst: None,
-            }
-        };
         let (first_middle_dst_page, first_middle_src_page) = if !head_part_of_buf.is_empty() {
             (free_span.base.next(), src_page.next())
         } else {
@@ -968,6 +941,34 @@ impl UserInner {
             )?;
             assert!(notify_files.is_empty());
         }
+
+        let head = if let Some(array) = head_buf_opt {
+            let frame = array.frame();
+            dst_space.mmap(
+                &dst_space_lock,
+                Some(free_span.base),
+                ONE,
+                map_flags | MAP_FIXED_NOREPLACE,
+                &mut notify_files,
+                move |dst_page, page_flags, mapper, flusher| {
+                    let is_pinned = true;
+                    Grant::allocated_shared_one_page(
+                        frame, dst_page, page_flags, mapper, flusher, is_pinned,
+                    )
+                },
+            )?;
+            assert!(notify_files.is_empty());
+
+            CopyInfo {
+                src: Some(array),
+                dst: WRITE.then_some(head_part_of_buf.reinterpret_unchecked()),
+            }
+        } else {
+            CopyInfo {
+                src: None,
+                dst: None,
+            }
+        };
 
         let tail = if let Some(array) = tail_buf_opt {
             let tail_dst_page = first_middle_dst_page.next_by(middle_page_count);
