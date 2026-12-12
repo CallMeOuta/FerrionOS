@@ -22,12 +22,14 @@ use libredox::protocol::{
     ThreadCall, WaitFlags,
 };
 use redox_rt::proc::FdGuard;
-use redox_scheme::scheme::{IntoTag, Op, OpCall};
+use redox_scheme::scheme::{IntoTag, Op, OpCall, SchemeState, SchemeSync};
 use redox_scheme::{
     CallerCtx, Id, OpenResult, Request, RequestKind, Response, SendFdRequest, SignalBehavior,
     Socket, Tag,
 };
 use slab::Slab;
+use syscall::dirent::{DirEntry, DirentBuf, DirentKind};
+use syscall::flag::StdFsCallKind;
 use syscall::schemev2::NewFdFlags;
 use syscall::{
     CallFlags, ContextStatus, ContextVerb, CtxtStsBuf, E2BIG, EACCES, EAGAIN, EBADF, EBADFD, EBUSY,
@@ -410,6 +412,7 @@ fn handle_scheme<'a>(
                         Handle::ProcCredsCapability => b"/scheme/proc/proc-creds-capability",
                         Handle::InitCapability => b"/scheme/proc/init-capability",
                         Handle::Init => b"/scheme/proc/init",
+                        Handle::Ps(_) => b"/scheme/proc/ps",
                         Handle::Proc(pid) if *pid == INIT_PID => b"/scheme/proc/init-proc",
                         _ => b"/scheme/proc/",
                     };
@@ -418,21 +421,24 @@ fn handle_scheme<'a>(
                     buf[..scheme_bytes].copy_from_slice(&scheme_path[..scheme_bytes]);
                     Response::ready_ok(scheme_bytes, op)
                 }
-                Op::Fsize { req, fd } => {
-                    if let Handle::Ps(b) = &scheme.handles[fd] {
-                        Response::ready_ok(b.len(), req)
-                    } else {
-                        Response::ready_err(EOPNOTSUPP, req)
-                    }
+                Op::Fsize { .. } | Op::Fstat(_) | Op::Getdents(_) => {
+                    Ready(op.handle_sync(caller, scheme, &mut SchemeState::new()))
                 }
-                Op::Fstat(mut op) => {
-                    if let Handle::Ps(b) = &scheme.handles[op.fd] {
-                        op.buf().st_size = b.len() as _;
-                        op.buf().st_mode = syscall::MODE_FILE | 0o444;
-                        Response::ready_ok(0, op)
-                    } else {
-                        Response::ready_err(EOPNOTSUPP, op)
+                Op::StdFsCall(mut call) => {
+                    let (_, payload, meta) = call.fds_and_payload_and_metadata();
+                    let valid = match StdFsCallKind::try_from_raw(meta[0] as u8) {
+                        Some(StdFsCallKind::Fstat) => {
+                            payload.as_ptr().cast::<syscall::Stat>().is_aligned()
+                        }
+                        Some(StdFsCallKind::Getdents) => {
+                            meta[2] == size_of::<syscall::dirent::DirentHeader>() as u64
+                        }
+                        _ => return Response::ready_err(ENOSYS, call),
+                    };
+                    if !valid {
+                        return Response::ready_err(EINVAL, call);
                     }
+                    Ready(Op::StdFsCall(call).handle_sync(caller, scheme, &mut SchemeState::new()))
                 }
                 _ => {
                     log::trace!("UNKNOWN: {op:?}");
@@ -790,6 +796,7 @@ enum Handle {
 
     // TODO: stateless API, perhaps using intermediate daemon for providing a file-like API
     Ps(Vec<u8>),
+    Directory,
 
     // A handle that grants the holder the capability to obtain process credentials.
     ProcCredsCapability,
@@ -852,6 +859,54 @@ impl RawEventQueue {
             "event queue EOF currently undefined"
         );
         Ok(event)
+    }
+}
+
+const PS_INODE: u64 = 2;
+
+impl SchemeSync for ProcScheme<'_> {
+    fn fsize(&mut self, id: usize, _ctx: &CallerCtx) -> Result<u64> {
+        match self.handles.get(id).ok_or(Error::new(EBADF))? {
+            Handle::Ps(data) => Ok(data.len() as u64),
+            Handle::Directory => Ok(0),
+            _ => Err(Error::new(EOPNOTSUPP)),
+        }
+    }
+
+    fn fstat(&mut self, id: usize, stat: &mut syscall::Stat, ctx: &CallerCtx) -> Result<()> {
+        let (inode, mode) = match self.handles.get(id).ok_or(Error::new(EBADF))? {
+            Handle::Directory => (1, syscall::MODE_DIR | 0o555),
+            Handle::Ps(_) => (PS_INODE, syscall::MODE_FILE | 0o444),
+            _ => return Err(Error::new(EOPNOTSUPP)),
+        };
+        *stat = syscall::Stat {
+            st_ino: inode,
+            st_mode: mode,
+            st_nlink: 1,
+            st_size: self.fsize(id, ctx)?,
+            ..Default::default()
+        };
+        Ok(())
+    }
+
+    fn getdents<'buf>(
+        &mut self,
+        id: usize,
+        mut buf: DirentBuf<&'buf mut [u8]>,
+        offset: u64,
+    ) -> Result<DirentBuf<&'buf mut [u8]>> {
+        if !matches!(self.handles.get(id), Some(Handle::Directory)) {
+            return Err(Error::new(syscall::ENOTDIR));
+        }
+        if offset == 0 {
+            buf.entry(DirEntry {
+                inode: PS_INODE,
+                next_opaque_id: 1,
+                kind: DirentKind::Regular,
+                name: "ps",
+            })?;
+        }
+        Ok(buf)
     }
 }
 
@@ -1314,17 +1369,30 @@ impl<'a> ProcScheme<'a> {
         awoken: &mut VecDeque<VirtualId>,
     ) -> Result<OpenResult> {
         match self.handles[fd] {
-            Handle::SchemeRoot => {
+            Handle::SchemeRoot | Handle::Directory => {
                 let path = path.trim_start_matches('/');
                 match path {
-                    "ps" => {
-                        let data = self.ps_data(ctx)?;
+                    "" | "." | "ps" => {
+                        if matches!(flags & O_ACCMODE, syscall::O_WRONLY | syscall::O_RDWR)
+                            || flags & (O_CREAT | syscall::O_TRUNC) != 0
+                        {
+                            return Err(Error::new(syscall::EROFS));
+                        }
+                        let handle = if path != "ps" {
+                            Handle::Directory
+                        } else if flags & syscall::O_DIRECTORY != 0 {
+                            return Err(Error::new(syscall::ENOTDIR));
+                        } else if flags & syscall::O_STAT != 0 {
+                            Handle::Ps(Vec::new())
+                        } else {
+                            Handle::Ps(self.ps_data(ctx)?)
+                        };
                         Ok(OpenResult::ThisScheme {
-                            number: self.handles.insert(Handle::Ps(data)),
+                            number: self.handles.insert(handle),
                             flags: NewFdFlags::POSITIONED,
                         })
                     }
-                    "proc-creds-capability" => {
+                    "proc-creds-capability" if matches!(self.handles[fd], Handle::SchemeRoot) => {
                         if ctx.uid != 0 {
                             return Err(Error::new(EACCES));
                         }
@@ -1594,6 +1662,7 @@ impl<'a> ProcScheme<'a> {
     fn on_read(&mut self, id: usize, offset: u64, buf: &mut [u8]) -> Result<usize> {
         match self.handles[id] {
             Handle::Proc(pid) => self.read_process_metadata(pid, buf),
+            Handle::Directory => Err(Error::new(syscall::EISDIR)),
             Handle::Ps(ref src_buf) => {
                 let src_buf = usize::try_from(offset)
                     .ok()
@@ -1717,6 +1786,7 @@ impl<'a> ProcScheme<'a> {
             Handle::Init
             | Handle::InitCapability
             | Handle::Ps(_)
+            | Handle::Directory
             | Handle::ProcCredsCapability
             | Handle::SchemeRoot
             | Handle::PtyAuthority
@@ -2077,6 +2147,7 @@ impl<'a> ProcScheme<'a> {
                 }
             }
             Handle::SchemeRoot
+            | Handle::Directory
             | Handle::InitCapability
             | Handle::PtyAuthority
             | Handle::PtyAccessCheck => Response::ready_err(EBADF, op),
