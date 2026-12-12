@@ -70,6 +70,7 @@ pub fn map_flags(page_flags: PageFlags<RmmA>) -> MapFlags {
 }
 
 pub const MAX_UNMAP_DEFERRED: usize = 4096;
+static RELEASE_LIST_LEAKS: AtomicUsize = AtomicUsize::new(0);
 const MAX_UNMAP_VERIFY_PAGES: usize = 64;
 
 pub struct ExternalUnpin {
@@ -101,12 +102,16 @@ impl UnmapResult {
     }
 
     pub fn unmap(self, token: &mut CleanLockToken) -> Result<()> {
-        self.unmap_inner(None, token)
+        let mut released = Vec::new();
+        let res = self.unmap_inner(None, &mut released, token);
+        drop_released(released, token);
+        res
     }
 
     fn unmap_inner(
         mut self,
         mut dropping: Option<&mut PendingCloseAcks>,
+        released: &mut Vec<AddrSpace>,
         token: &mut CleanLockToken,
     ) -> Result<()> {
         if let Some(ExternalUnpin {
@@ -125,6 +130,18 @@ impl UnmapResult {
                     *pin_refcount = pin_refcount
                         .checked_sub(1)
                         .expect("fmap pinning code is wrong");
+                }
+            }
+            drop(guard);
+            if let Some(address_space) = Arc::into_inner(address_space) {
+                let address_space = address_space.inner.into_inner();
+                if released.try_reserve(1).is_ok() {
+                    released.push(address_space);
+                } else {
+                    if RELEASE_LIST_LEAKS.fetch_add(1, Ordering::Relaxed) == 0 {
+                        warn!("address_space_release_list_alloc_failed");
+                    }
+                    core::mem::forget(address_space);
                 }
             }
         }
@@ -900,8 +917,14 @@ impl AddrSpace {
     }
 
     pub fn into_drop(self, token: &mut CleanLockToken) {
+        let mut released = Vec::new();
+        self.drop_into(&mut released, token);
+        drop_released(released, token);
+    }
+
+    fn drop_into(self, released: &mut Vec<AddrSpace>, token: &mut CleanLockToken) {
         let mut this = ManuallyDrop::new(self);
-        this.inner_drop(token);
+        this.inner_drop(released, token);
         unsafe {
             core::ptr::drop_in_place(&mut this.grants);
             core::ptr::drop_in_place(&mut this.pending_close_acks);
@@ -909,14 +932,14 @@ impl AddrSpace {
         }
     }
 
-    fn inner_drop(&mut self, token: &mut CleanLockToken) {
+    fn inner_drop(&mut self, released: &mut Vec<AddrSpace>, token: &mut CleanLockToken) {
         let mut grants = core::mem::take(&mut self.grants);
         if grants.dma_exposed_grant_count != 0 {
             for (base, info) in grants.inner.extract_if(.., |_, info| !info.dma_exposed) {
                 let mut grant = Grant { base, info };
                 grant.info.unpin();
                 let res = grant.unmap(&mut self.table.utable, &mut NopFlusher);
-                let _ = res.unmap_inner(Some(&mut self.pending_close_acks), token);
+                let _ = res.unmap_inner(Some(&mut self.pending_close_acks), released, token);
             }
             assert_eq!(grants.inner.len(), grants.dma_exposed_grant_count);
             let mut needs_quarantine = self.pending_close_acks.is_pending();
@@ -934,7 +957,7 @@ impl AddrSpace {
                 for mut grant in grants.into_iter() {
                     grant.info.unpin();
                     let res = grant.unmap(&mut self.table.utable, &mut frames);
-                    let _ = res.unmap_inner(Some(&mut self.pending_close_acks), token);
+                    let _ = res.unmap_inner(Some(&mut self.pending_close_acks), released, token);
                 }
                 self.pending_close_acks.hold(frames);
                 return;
@@ -953,8 +976,14 @@ impl AddrSpace {
             // the underlying pages (and send some funmaps).
             let res = { grant.unmap(&mut self.table.utable, &mut NopFlusher) };
 
-            let _ = res.unmap_inner(Some(&mut self.pending_close_acks), token);
+            let _ = res.unmap_inner(Some(&mut self.pending_close_acks), released, token);
         }
+    }
+}
+
+fn drop_released(mut released: Vec<AddrSpace>, token: &mut CleanLockToken) {
+    while let Some(address_space) = released.pop() {
+        address_space.drop_into(&mut released, token);
     }
 }
 
@@ -2893,7 +2922,9 @@ pub struct Table {
 impl Drop for AddrSpace {
     fn drop(&mut self) {
         let mut token = unsafe { CleanLockToken::new() };
-        self.inner_drop(&mut token);
+        let mut released = Vec::new();
+        self.inner_drop(&mut released, &mut token);
+        drop_released(released, &mut token);
         #[cfg(feature = "drop_panic")]
         {
             panic!("AddrSpace dropped");
