@@ -2,7 +2,7 @@ use crate::{
     context::{
         self,
         context::{AccessStop, FdTbl, HardBlockedReason, LockedFdTbl, SignalState},
-        file::{FdTblLease, FileDescription, InternalFlags, KernelSchemeRef},
+        file::{ConsumedFile, FdTblLease, FileDescLease, InternalFlags, KernelSchemeRef},
         memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, UnmapVec},
         unblock_context, wakeup_context, Context, ContextLock, Status,
     },
@@ -896,18 +896,20 @@ impl ProcScheme {
                     _ => return Err(Error::new(ENOENT)),
                 };
 
-                let (hopefully_this_scheme, number) = extract_scheme_number(auth_fd, token)?;
-                verify_scheme(hopefully_this_scheme)?;
-                if !matches!(
-                    HANDLES
-                        .read(token.token())
-                        .get(&number)
-                        .ok_or(Error::new(ENOENT))?
-                        .kind,
-                    ContextHandle::Authority
-                ) {
-                    return Err(Error::new(ENOENT));
-                }
+                with_scheme_number(auth_fd, token, |hopefully_this_scheme, number, token| {
+                    verify_scheme(hopefully_this_scheme)?;
+                    if !matches!(
+                        HANDLES
+                            .read(token.token())
+                            .get(&number)
+                            .ok_or(Error::new(ENOENT))?
+                            .kind,
+                        ContextHandle::Authority
+                    ) {
+                        return Err(Error::new(ENOENT));
+                    }
+                    Ok(())
+                })?;
 
                 (handle, false)
             }
@@ -1035,10 +1037,10 @@ impl ProcScheme {
         payload: UserSliceRw,
         flags: CallFlags,
         metadata: &[u64],
-        consumed: Option<FileDescription>,
+        consumed: ConsumedFile,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
-        Self::kcall_inner(fds, payload, flags, metadata, consumed, token)
+        Self::kcall_inner(fds, payload, flags, metadata, Some(consumed), token)
     }
 
     fn kcall_inner(
@@ -1046,12 +1048,12 @@ impl ProcScheme {
         payload: UserSliceRw,
         flags: CallFlags,
         metadata: &[u64],
-        consumed: Option<FileDescription>,
+        consumed: Option<ConsumedFile>,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         if fds.len() != 1 {
-            if let Some(desc) = consumed {
-                let _ = desc.try_close(token);
+            if let Some(consumed) = consumed {
+                consumed.finish(token);
             }
             return Err(Error::new(EINVAL));
         }
@@ -1062,15 +1064,15 @@ impl ProcScheme {
                 Ok(Some(handle)) => handle,
                 Ok(None) => {
                     drop(handles);
-                    if let Some(desc) = consumed {
-                        let _ = desc.try_close(token);
+                    if let Some(consumed) = consumed {
+                        consumed.finish(token);
                     }
                     return Err(Error::new(EBADF));
                 }
                 Err(err) => {
                     drop(handles);
-                    if let Some(desc) = consumed {
-                        let _ = desc.try_close(token);
+                    if let Some(consumed) = consumed {
+                        consumed.finish(token);
                     }
                     return Err(err);
                 }
@@ -1634,16 +1636,27 @@ impl KernelScheme for ProcScheme {
         }
     }
 }
-fn extract_scheme_number(fd: usize, token: &mut CleanLockToken) -> Result<(KernelSchemes, usize)> {
-    let current_lock = context::current();
-    let mut current = current_lock.read(token.token());
-    let (context, mut token) = current.token_split();
-    let file_descriptor = context
-        .get_file(FileHandle::from(fd), &mut token)
-        .ok_or(Error::new(EBADF))?;
+fn with_scheme_number<R>(
+    fd: usize,
+    token: &mut CleanLockToken,
+    f: impl FnOnce(KernelSchemes, usize, &mut CleanLockToken) -> Result<R>,
+) -> Result<R> {
+    let file_descriptor = {
+        let current_lock = context::current();
+        let mut current = current_lock.read(token.token());
+        let (context, mut token) = current.token_split();
+        context
+            .get_file(FileHandle::from(fd), &mut token)
+            .ok_or(Error::new(EBADF))?
+    };
 
-    let desc = file_descriptor.description.read(token.token());
-    Ok((desc.scheme_ref.upgrade()?, desc.number))
+    FileDescLease::with_lease(file_descriptor, token, |desc_arc, token| {
+        let (scheme, number) = {
+            let desc = desc_arc.read(token.token());
+            (desc.scheme_ref.upgrade()?, desc.number)
+        };
+        f(scheme, number, token)
+    })
 }
 fn verify_scheme(scheme: KernelSchemes) -> Result<()> {
     if !matches!(scheme, KernelSchemes::Global(GlobalSchemes::Proc)) {
@@ -1702,23 +1715,20 @@ impl TransientContextHandle {
                                 token,
                             );
                         } else {
-                            let (scheme, number) = extract_scheme_number(fd, token)?;
-
-                            // ADDRSPACE_OP_MMAP and ADDRSPACE_OP_TRANSFER return the target address
-                            // rather than the amount of written bytes.
-                            // FIXME maybe make all these operations calls rather than writes?
-                            return scheme.kfmap(
-                                number,
-                                &addrspace,
-                                &Map {
-                                    offset,
-                                    size: page_span.count * PAGE_SIZE,
-                                    address: page_span.base.start_address().data(),
-                                    flags,
-                                },
-                                op == ADDRSPACE_OP_TRANSFER,
-                                token,
-                            );
+                            return with_scheme_number(fd, token, |scheme, number, token| {
+                                scheme.kfmap(
+                                    number,
+                                    &addrspace,
+                                    &Map {
+                                        offset,
+                                        size: page_span.count * PAGE_SIZE,
+                                        address: page_span.base.start_address().data(),
+                                        flags,
+                                    },
+                                    op == ADDRSPACE_OP_TRANSFER,
+                                    token,
+                                )
+                            });
                         }
                     }
                     ADDRSPACE_OP_MUNMAP => {
@@ -1880,20 +1890,25 @@ impl TransientContextHandle {
 
             Self::CurrentFiletable => {
                 let filetable_fd = buf.read_usize()?;
-                let (hopefully_this_scheme, number) = extract_scheme_number(filetable_fd, token)?;
-                verify_scheme(hopefully_this_scheme)?;
+                with_scheme_number(
+                    filetable_fd,
+                    token,
+                    |hopefully_this_scheme, number, token| {
+                        verify_scheme(hopefully_this_scheme)?;
 
-                let switch_res = HANDLES
-                    .write(token.token())
-                    .install_filetable_switch(id, number, context);
-                if let Err((err, lease)) = switch_res {
-                    if let Some(lease) = lease {
-                        lease.release(token);
-                    }
-                    return Err(err);
-                }
+                        let switch_res = HANDLES
+                            .write(token.token())
+                            .install_filetable_switch(id, number, context);
+                        if let Err((err, lease)) = switch_res {
+                            if let Some(lease) = lease {
+                                lease.release(token);
+                            }
+                            return Err(err);
+                        }
 
-                Ok(size_of::<usize>())
+                        Ok(size_of::<usize>())
+                    },
+                )
             }
             Self::CurrentAddrSpace => {
                 let mut iter = buf.usizes();
@@ -1902,40 +1917,45 @@ impl TransientContextHandle {
                 let ip = iter.next().ok_or(Error::new(EINVAL))??;
                 let arg1 = iter.next().transpose()?;
 
-                let (hopefully_this_scheme, number) = extract_scheme_number(addrspace_fd, token)?;
-                verify_scheme(hopefully_this_scheme)?;
+                with_scheme_number(
+                    addrspace_fd,
+                    token,
+                    |hopefully_this_scheme, number, token| {
+                        verify_scheme(hopefully_this_scheme)?;
 
-                let mut handles = HANDLES.write(token.token());
-                let addrspace = match handles.get(&number).ok_or(Error::new(EBADF))? {
-                    Handle {
-                        kind: ContextHandle::AddrSpace { addrspace },
-                        ..
-                    } => Arc::clone(addrspace),
-                    _ => return Err(Error::new(EBADF)),
-                };
+                        let mut handles = HANDLES.write(token.token());
+                        let addrspace = match handles.get(&number).ok_or(Error::new(EBADF))? {
+                            Handle {
+                                kind: ContextHandle::AddrSpace { addrspace },
+                                ..
+                            } => Arc::clone(addrspace),
+                            _ => return Err(Error::new(EBADF)),
+                        };
 
-                handles
-                    .replace(
-                        id,
-                        Handle {
-                            context,
-                            kind: ContextHandle::AwaitingAddrSpaceChange {
-                                new: addrspace,
-                                new_sp: sp,
-                                new_ip: ip,
-                                arg1,
-                            },
-                        },
-                    )
-                    .ok_or(Error::new(EBADF))?;
+                        handles
+                            .replace(
+                                id,
+                                Handle {
+                                    context,
+                                    kind: ContextHandle::AwaitingAddrSpaceChange {
+                                        new: addrspace,
+                                        new_sp: sp,
+                                        new_ip: ip,
+                                        arg1,
+                                    },
+                                },
+                            )
+                            .ok_or(Error::new(EBADF))?;
 
-                let written = if arg1.is_some() {
-                    4 * size_of::<usize>()
-                } else {
-                    3 * size_of::<usize>()
-                };
+                        let written = if arg1.is_some() {
+                            4 * size_of::<usize>()
+                        } else {
+                            3 * size_of::<usize>()
+                        };
 
-                Ok(written)
+                        Ok(written)
+                    },
+                )
             }
             Self::MmapMinAddr(ref addrspace) => {
                 let val = buf.read_usize()?;
@@ -2269,7 +2289,7 @@ impl TransientContextHandle {
         flags: CallFlags,
         metadata: &[u64],
         context: Arc<ContextLock>,
-        consumed: Option<FileDescription>,
+        consumed: Option<ConsumedFile>,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         if let Self::Status { .. } = self {
@@ -2297,14 +2317,14 @@ impl TransientContextHandle {
             match outcome {
                 Ok(None) => forcekill_self_exit(id, context, flags, consumed, token),
                 Ok(Some(n)) => {
-                    if let Some(desc) = consumed {
-                        let _ = desc.try_close(token);
+                    if let Some(consumed) = consumed {
+                        consumed.finish(token);
                     }
                     return Ok(n);
                 }
                 Err(err) => {
-                    if let Some(desc) = consumed {
-                        let _ = desc.try_close(token);
+                    if let Some(consumed) = consumed {
+                        consumed.finish(token);
                     }
                     return Err(err);
                 }
@@ -2312,7 +2332,7 @@ impl TransientContextHandle {
         }
 
         let res = match self {
-            Self::OpenViaDup => {
+            Self::OpenViaDup => (|| -> Result<usize> {
                 let verb: u8 = (*metadata.first().ok_or(Error::new(EINVAL))?)
                     .try_into()
                     .map_err(|_| Error::new(EINVAL))?;
@@ -2325,7 +2345,7 @@ impl TransientContextHandle {
                     ProcSchemeVerb::Iopl => EPERM,
                     _ => EINVAL,
                 }))
-            }
+            })(),
             Self::Filetable {
                 filetable,
                 binary_format,
@@ -2515,8 +2535,8 @@ impl TransientContextHandle {
             _ => Err(Error::new(EBADF)),
         };
 
-        if let Some(desc) = consumed {
-            let _ = desc.try_close(token);
+        if let Some(consumed) = consumed {
+            consumed.finish(token);
         }
         res
     }
@@ -2548,19 +2568,38 @@ fn forcekill_self_exit(
     id: usize,
     context: Arc<ContextLock>,
     flags: CallFlags,
-    consumed: Option<FileDescription>,
+    consumed: Option<ConsumedFile>,
     token: &mut CleanLockToken,
 ) -> ! {
-    if let Some(desc) = consumed {
-        assert!(flags.contains(CallFlags::CONSUME));
-        assert!(desc.number == id);
-        assert!(matches!(
-            desc.scheme_ref,
-            KernelSchemeRef::Global(GlobalSchemes::Proc)
-        ));
-        let close_res = desc.try_close(token);
-        assert!(close_res.is_ok());
-        assert!(HANDLES.read(token.token()).get(&id).is_none());
+    match consumed {
+        Some(ConsumedFile::Last(desc)) => {
+            assert!(flags.contains(CallFlags::CONSUME));
+            assert!(desc.number == id);
+            assert!(matches!(
+                desc.scheme_ref,
+                KernelSchemeRef::Global(GlobalSchemes::Proc)
+            ));
+            let close_res = desc.try_close(token);
+            assert!(close_res.is_ok());
+            assert!(HANDLES.read(token.token()).get(&id).is_none());
+        }
+        Some(ConsumedFile::Lease(lease)) => {
+            assert!(!flags.contains(CallFlags::CONSUME));
+            {
+                let desc = lease.description().read(token.token());
+                assert!(desc.number == id);
+                assert!(matches!(
+                    desc.scheme_ref,
+                    KernelSchemeRef::Global(GlobalSchemes::Proc)
+                ));
+            }
+            let was_last = Arc::strong_count(lease.description()) == 1;
+            lease.release(token);
+            if was_last {
+                assert!(HANDLES.read(token.token()).get(&id).is_none());
+            }
+        }
+        None => {}
     }
     drop(context);
     crate::syscall::exit_this_context(None, token);

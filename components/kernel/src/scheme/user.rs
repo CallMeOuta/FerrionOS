@@ -1407,70 +1407,91 @@ impl UserInner {
             return Err(Error::new(EBUSY));
         }
 
-        let (ctx, desc) = {
+        let (ctx, file_desc) = {
             let current_lock = context::current();
             let mut current = current_lock.read(token.token());
             let (context, mut token) = current.token_split();
             let mut files = context.files.read(token.token());
             let (files, mut token) = files.token_split();
-            let desc = files.find_by_scheme(self.scheme_id, file, &mut token)?;
-            (context.caller_ctx(), desc.description)
+            let file_desc = files.find_by_scheme(self.scheme_id, file, &mut token)?;
+            (context.caller_ctx(), file_desc)
         };
 
-        let response = self.call(
-            ctx,
-            Vec::new(),
-            Opcode::MmapPrep,
-            [
-                file as u64,
-                unaligned_size as u64,
-                map.flags.bits() as u64,
-                map.offset as u64,
-            ],
-            &mut PageSpan::empty(),
-            token,
-            DEF_ALLOW_DIRECT_SWITCH,
-        )?;
+        crate::context::file::FileDescLease::with_lease(file_desc, token, |desc_arc, token| {
+            let response = self.call(
+                ctx,
+                Vec::new(),
+                Opcode::MmapPrep,
+                [
+                    file as u64,
+                    unaligned_size as u64,
+                    map.flags.bits() as u64,
+                    map.offset as u64,
+                ],
+                &mut PageSpan::empty(),
+                token,
+                DEF_ALLOW_DIRECT_SWITCH,
+            )?;
 
-        // TODO: I've previously tested that this works, but because the scheme trait all of
-        // Redox's schemes currently rely on doesn't allow one-way messages, there's no current
-        // code using it.
+            // TODO: I've previously tested that this works, but because the scheme trait all of
+            // Redox's schemes currently rely on doesn't allow one-way messages, there's no current
+            // code using it.
 
-        //let mapping_is_lazy = map.flags.contains(MapFlags::MAP_LAZY);
-        let mapping_is_lazy = false;
+            //let mapping_is_lazy = map.flags.contains(MapFlags::MAP_LAZY);
+            let mapping_is_lazy = false;
 
-        let base_page_opt = (!mapping_is_lazy).then_some(response.into_regular()?);
+            let base_page_opt = (!mapping_is_lazy).then_some(response.into_regular()?);
 
-        let file_ref = GrantFileRef {
-            description: desc,
-            base_offset: map.offset,
-        };
+            let file_ref = GrantFileRef {
+                description: Arc::clone(desc_arc),
+                base_offset: map.offset,
+            };
 
-        let page_count_nz = NonZeroUsize::new(page_count).expect("already validated map.size != 0");
-        let mut notify_files = UnmapVec::new();
-        let dst_base = {
-            let mut lock_token = token.token();
-            match base_page_opt {
-                Some(base_addr) => {
-                    if base_addr % PAGE_SIZE != 0 {
-                        return Err(Error::new(EINVAL));
+            let page_count_nz =
+                NonZeroUsize::new(page_count).expect("already validated map.size != 0");
+            let mut notify_files = UnmapVec::new();
+            let dst_base = {
+                let mut lock_token = token.token();
+                match base_page_opt {
+                    Some(base_addr) => {
+                        if base_addr % PAGE_SIZE != 0 {
+                            return Err(Error::new(EINVAL));
+                        }
+                        let (src_guard, mut dst_guard) = AddrSpaceWrapper::acquire_write_pair(
+                            &src_address_space,
+                            &dst_addr_space,
+                            lock_token.downgrade(),
+                        )?;
+                        let src = Some(BorrowedFmapSource {
+                            src_base: Page::containing_address(VirtualAddress::new(base_addr)),
+                            addr_space_lock: &src_address_space,
+                            addr_space_guard: src_guard,
+                            mode: if map.flags.contains(MapFlags::MAP_SHARED) {
+                                MmapMode::Shared
+                            } else {
+                                MmapMode::Cow
+                            },
+                        });
+                        dst_guard.mmap(
+                            &dst_addr_space,
+                            dst_base,
+                            page_count_nz,
+                            map.flags,
+                            &mut notify_files,
+                            |dst_base, flags, mapper, flusher| {
+                                Grant::borrow_fmap(
+                                    PageSpan::new(dst_base, page_count),
+                                    flags,
+                                    file_ref,
+                                    src,
+                                    &dst_addr_space,
+                                    mapper,
+                                    flusher,
+                                )
+                            },
+                        )
                     }
-                    let (src_guard, mut dst_guard) = AddrSpaceWrapper::acquire_write_pair(
-                        &src_address_space,
-                        &dst_addr_space,
-                        lock_token.downgrade(),
-                    )?;
-                    let src = Some(BorrowedFmapSource {
-                        src_base: Page::containing_address(VirtualAddress::new(base_addr)),
-                        addr_space_lock: &src_address_space,
-                        addr_space_guard: src_guard,
-                        mode: if map.flags.contains(MapFlags::MAP_SHARED) {
-                            MmapMode::Shared
-                        } else {
-                            MmapMode::Cow
-                        },
-                    });
-                    dst_guard.mmap(
+                    None => dst_addr_space.acquire_write(lock_token.downgrade()).mmap(
                         &dst_addr_space,
                         dst_base,
                         page_count_nz,
@@ -1481,38 +1502,20 @@ impl UserInner {
                                 PageSpan::new(dst_base, page_count),
                                 flags,
                                 file_ref,
-                                src,
+                                None,
                                 &dst_addr_space,
                                 mapper,
                                 flusher,
                             )
                         },
-                    )
+                    ),
                 }
-                None => dst_addr_space.acquire_write(lock_token.downgrade()).mmap(
-                    &dst_addr_space,
-                    dst_base,
-                    page_count_nz,
-                    map.flags,
-                    &mut notify_files,
-                    |dst_base, flags, mapper, flusher| {
-                        Grant::borrow_fmap(
-                            PageSpan::new(dst_base, page_count),
-                            flags,
-                            file_ref,
-                            None,
-                            &dst_addr_space,
-                            mapper,
-                            flusher,
-                        )
-                    },
-                ),
-            }
-        };
+            };
 
-        handle_notify_files(notify_files, token);
+            handle_notify_files(notify_files, token);
 
-        Ok(dst_base?.start_address().data())
+            Ok(dst_base?.start_address().data())
+        })
     }
 
     pub fn call_fdwrite(
@@ -2363,7 +2366,7 @@ impl KernelScheme for UserScheme {
         &self,
         fds: &[usize],
         _kind: StdFsCallKind,
-        desc: Arc<LockedFileDescription>,
+        desc: &LockedFileDescription,
         payload: UserSliceRw,
         flags: CallFlags,
         metadata: StdFsCallMeta,
@@ -2495,7 +2498,7 @@ impl KernelScheme for UserScheme {
     fn translate_std_fs_call(
         &self,
         fds: &[usize],
-        desc: Arc<LockedFileDescription>,
+        desc: &LockedFileDescription,
         payload: UserSliceRw,
         flags: CallFlags,
         metadata: &[u64],

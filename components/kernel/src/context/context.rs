@@ -857,7 +857,7 @@ impl FdTbl {
         }
     }
 
-    fn validate_handles(&self, handles: &[FileHandle]) -> Result<()> {
+    pub(crate) fn validate_handles(&self, handles: &[FileHandle]) -> Result<()> {
         let mut checked_handles = BTreeSet::new();
         for i in handles {
             let index = i.get();

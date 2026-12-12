@@ -116,6 +116,8 @@ pub enum CloseItem {
     Filetable { table: FdTbl, detach: bool },
 }
 
+const _: () = assert!(core::mem::size_of::<CloseItem>() <= 64);
+
 pub type LockedFileDescription = RwLock<L6, FileDescription>;
 
 #[derive(Clone, Debug)]
@@ -410,6 +412,13 @@ impl FileDescriptor {
         Arc::into_inner(self.description).map(RwLock::into_inner)
     }
 
+    pub(crate) fn into_last_or_lease(self) -> core::result::Result<FileDescription, FileDescLease> {
+        match Arc::try_unwrap(self.description) {
+            Ok(locked) => Ok(locked.into_inner()),
+            Err(description) => Err(FileDescLease::from_description(description)),
+        }
+    }
+
     pub(crate) fn detach_and_take_last(
         self,
         token: &mut CleanLockToken,
@@ -488,6 +497,17 @@ impl FileDescLease {
             .description
     }
 
+    pub fn with_lease<R>(
+        file: FileDescriptor,
+        token: &mut CleanLockToken,
+        f: impl FnOnce(&Arc<LockedFileDescription>, &mut CleanLockToken) -> R,
+    ) -> R {
+        let lease = Self::new(file);
+        let res = f(lease.description(), token);
+        lease.release(token);
+        res
+    }
+
     pub fn release(mut self, token: &mut CleanLockToken) {
         if let Some(file) = self.file.take() {
             file.close_in_flight(token);
@@ -502,6 +522,24 @@ impl Drop for FileDescLease {
             {
                 panic!("FileDescLease dropped without release");
             }
+        }
+    }
+}
+
+#[derive(Debug)]
+#[must_use = "ConsumedFile must be finished with a lock token"]
+pub enum ConsumedFile {
+    Last(FileDescription),
+    Lease(FileDescLease),
+}
+
+impl ConsumedFile {
+    pub fn finish(self, token: &mut CleanLockToken) {
+        match self {
+            Self::Last(desc) => {
+                let _ = desc.try_close(token);
+            }
+            Self::Lease(lease) => lease.release(token),
         }
     }
 }

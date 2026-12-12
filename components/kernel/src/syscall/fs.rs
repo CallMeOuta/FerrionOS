@@ -9,7 +9,8 @@ use crate::{
         self,
         file::{
             release_user_detach_slot, reserve_user_close_slot, reserve_user_detach_slot,
-            FileDescription, FileDescriptionSnapshot, FileDescriptor, InternalFlags,
+            ConsumedFile, FileDescLease, FileDescription, FileDescriptionSnapshot, FileDescriptor,
+            InternalFlags,
             LockedFileDescription,
         },
         memory::{
@@ -51,21 +52,21 @@ pub fn file_op_generic_ext<T>(
     token: &mut CleanLockToken,
     op: impl FnOnce(
         &dyn KernelScheme,
-        Arc<LockedFileDescription>,
+        &LockedFileDescription,
         FileDescriptionSnapshot,
         &mut CleanLockToken,
     ) -> Result<T>,
 ) -> Result<T> {
     let (file, desc) = with_current_ctx(token, |context, token| {
         let file = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
-        // TODO: potential unnecessary clone
         let desc = file.description.read(token.token()).snapshot();
         Ok((file, desc))
     })?;
 
-    let scheme = desc.scheme_ref.upgrade()?;
-
-    op(&*scheme, file.description, desc, token)
+    FileDescLease::with_lease(file, token, |desc_arc, token| {
+        let scheme = desc.scheme_ref.upgrade()?;
+        op(&*scheme, desc_arc, desc, token)
+    })
 }
 pub fn copy_path_to_buf(raw_path: UserSliceRo, max_len: usize) -> Result<String> {
     let raw_len = raw_path.len();
@@ -126,16 +127,16 @@ pub fn openat_into(
 ) -> Result<FileHandle> {
     let path_buf = copy_path_to_buf(raw_path, PATH_MAX)?;
 
-    let (caller_ctx, scheme, number) = with_current_ctx(token, |context, token| {
+    let (caller_ctx, pipe, number) = with_current_ctx(token, |context, token| {
         let caller_ctx = context.caller_ctx();
         let pipe = context.get_file(fh, token).ok_or(Error::new(EBADF))?;
-        let desc = pipe.description.read(token.token());
-        Ok((caller_ctx, desc.scheme_ref.upgrade()?, desc.number))
+        let number = pipe.description.read(token.token()).number;
+        Ok((caller_ctx, pipe, number))
     })?;
 
-    let close_slot = reserve_user_close_slot(&scheme, &mut token.token().downgrade())?;
-
-    let new_description = {
+    let new_description = FileDescLease::with_lease(pipe, token, |pipe_desc, token| {
+        let scheme = { pipe_desc.read(token.token()).scheme_ref.upgrade()? };
+        let close_slot = reserve_user_close_slot(&scheme, &mut token.token().downgrade())?;
         let res = scheme.kopenat(
             number,
             StrOrBytes::from_str(&path_buf),
@@ -153,10 +154,10 @@ pub fn openat_into(
                 internal_flags,
                 close_slot,
                 token,
-            )?,
-            OpenResult::External(desc) => desc,
+            ),
+            OpenResult::External(desc) => Ok(desc),
         }
-    };
+    })?;
 
     let detach_slot = match reserve_user_detach_slot(&new_description, &mut token.token().downgrade()) {
         Ok(slot) => slot,
@@ -194,19 +195,18 @@ pub fn close(fd: FileHandle, token: &mut CleanLockToken) -> Result<()> {
 }
 
 fn duplicate_file(
-    file: FileDescriptor,
+    file: &Arc<LockedFileDescription>,
     user_buf: UserSliceRo,
     caller_ctx: CallerCtx,
     token: &mut CleanLockToken,
 ) -> Result<FileDescriptor> {
     if user_buf.is_empty() {
         return Ok(FileDescriptor {
-            description: Arc::clone(&file.description),
+            description: Arc::clone(file),
         });
     }
 
-    // TODO: potential unnecessary clone
-    let description = { file.description.read(token.token()).snapshot() };
+    let description = { file.read(token.token()).snapshot() };
     let scheme = description.scheme_ref.upgrade()?;
 
     let close_slot = reserve_user_close_slot(&scheme, &mut token.token().downgrade())?;
@@ -239,7 +239,9 @@ pub fn dup_into(
         let file = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
         Ok((context.caller_ctx(), file))
     })?;
-    let new_file = duplicate_file(file, buf, caller_ctx, token)?;
+    let new_file = FileDescLease::with_lease(file, token, |desc_arc, token| {
+        duplicate_file(desc_arc, buf, caller_ctx, token)
+    })?;
     let detach_slot =
         match reserve_user_detach_slot(&new_file.description, &mut token.token().downgrade()) {
             Ok(slot) => slot,
@@ -333,20 +335,23 @@ fn call_normal(
         })?;
 
         release_user_detach_slot(&target_file.description, &mut token.token().downgrade());
-        let last = target_file.take_last();
-        let call_flags = if last.is_some() {
+        let consumed = match target_file.into_last_or_lease() {
+            Ok(desc) => ConsumedFile::Last(desc),
+            Err(lease) => ConsumedFile::Lease(lease),
+        };
+        let call_flags = if matches!(consumed, ConsumedFile::Last(_)) {
             flags
         } else {
             flags - CallFlags::CONSUME
         };
         let nums = [number];
         if let KernelSchemes::Global(GlobalSchemes::Proc) = scheme {
-            return ProcScheme::kcall_consumed(&nums, payload, call_flags, metadata, last, token);
+            return ProcScheme::kcall_consumed(
+                &nums, payload, call_flags, metadata, consumed, token,
+            );
         }
         let res = scheme.kcall(&nums, payload, call_flags, metadata, token);
-        if let Some(desc) = last {
-            let _ = desc.try_close(token);
-        }
+        consumed.finish(token);
         return res;
     }
 
@@ -354,42 +359,52 @@ fn call_normal(
     let mut fds = fds.iter();
 
     let fd = FileHandle::from(fds.next().copied().unwrap());
-    let (target_file, scheme) = with_current_ctx(token, |context, token| {
-        let file = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
-
-        let desc = file.description.read(token.token());
-        let scheme = desc.scheme_ref.upgrade()?;
-        nums.push(desc.number);
-        drop(desc);
-        Ok((file, scheme))
+    let target_file = with_current_ctx(token, |context, token| {
+        context.get_file(fd, token).ok_or(Error::new(EBADF))
     })?;
 
-    for &fd in fds {
-        let fd = FileHandle::from(fd);
-        with_current_ctx(token, |context, token| {
-            let file = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
-
-            let desc = file.description.read(token.token());
-            if !desc.scheme_ref.same_ref_as(&scheme) {
-                return Err(Error::new(EXDEV));
-            }
+    FileDescLease::with_lease(target_file, token, |target_desc, token| {
+        let scheme = {
+            let desc = target_desc.read(token.token());
+            let scheme = desc.scheme_ref.upgrade()?;
             nums.push(desc.number);
-            Ok(())
-        })?;
-    }
+            scheme
+        };
 
-    if flags.contains(CallFlags::STD_FS) {
-        scheme.translate_std_fs_call(
-            &nums,
-            target_file.description,
-            payload,
-            flags,
-            metadata,
-            token,
-        )
-    } else {
-        scheme.kcall(&nums, payload, flags, metadata, token)
-    }
+        let second_file = match fds.next() {
+            Some(&second_fd) => {
+                let second_fd = FileHandle::from(second_fd);
+                Some(with_current_ctx(token, |context, token| {
+                    context.get_file(second_fd, token).ok_or(Error::new(EBADF))
+                })?)
+            }
+            None => None,
+        };
+        assert!(fds.next().is_none());
+
+        let run_call = |nums: &[usize], token: &mut CleanLockToken| {
+            if flags.contains(CallFlags::STD_FS) {
+                scheme.translate_std_fs_call(nums, target_desc, payload, flags, metadata, token)
+            } else {
+                scheme.kcall(nums, payload, flags, metadata, token)
+            }
+        };
+
+        if let Some(second_file) = second_file {
+            FileDescLease::with_lease(second_file, token, |second_desc, token| {
+                {
+                    let desc = second_desc.read(token.token());
+                    if !desc.scheme_ref.same_ref_as(&scheme) {
+                        return Err(Error::new(EXDEV));
+                    }
+                    nums.push(desc.number);
+                }
+                run_call(&nums, token)
+            })
+        } else {
+            run_call(&nums, token)
+        }
+    })
 }
 
 fn call_fdwrite(
@@ -421,95 +436,101 @@ fn call_fdwrite(
         CallFlags::empty()
     };
 
-    let (scheme, number) = with_current_ctx(token, |context, token| {
-        let file_descriptor = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
-        let desc = file_descriptor.description.read(token.token());
-        Ok((desc.scheme_ref.upgrade()?, desc.number))
+    let file_descriptor = with_current_ctx(token, |context, token| {
+        context.get_file(fd, token).ok_or(Error::new(EBADF))
     })?;
 
-    let mut descs_to_send: Vec<Arc<LockedFileDescription>> = Vec::new();
-    crate::percpu::user_charged(|| descs_to_send.try_reserve_exact(fds.len()))
-        .map_err(|_| Error::new(ENOMEM))?;
-    let mut sent_user_schemes: Vec<Option<alloc::sync::Weak<crate::scheme::user::UserInner>>> =
-        Vec::new();
-    if !is_clone {
-        crate::percpu::user_charged(|| sent_user_schemes.try_reserve_exact(fds.len()))
-            .map_err(|_| Error::new(ENOMEM))?;
-    }
-    with_current_ctx(token, |context, token| {
-        let files = if is_clone {
-            if is_exclusive && !fds.is_empty() {
-                let _ = context.bulk_get_files(&fds, token)?;
-                return Err(Error::new(EBUSY));
-            }
-            context.bulk_get_files(&fds, token)?
-        } else {
-            context
-                .files
-                .write(token.token())
-                .bulk_remove_files_checked(&fds, is_exclusive)?
+    FileDescLease::with_lease(file_descriptor, token, |target_desc, token| {
+        let (scheme, number) = {
+            let desc = target_desc.read(token.token());
+            (desc.scheme_ref.upgrade()?, desc.number)
         };
-        assert!(descs_to_send.capacity() >= files.len());
+
+        let mut descs_to_send: Vec<Arc<LockedFileDescription>> = Vec::new();
+        crate::percpu::user_charged(|| descs_to_send.try_reserve_exact(fds.len()))
+            .map_err(|_| Error::new(ENOMEM))?;
+        let mut sent_user_schemes: Vec<Option<alloc::sync::Weak<crate::scheme::user::UserInner>>> =
+            Vec::new();
         if !is_clone {
-            for f in &files {
-                let weak = match f.description.read(token.token()).scheme_ref {
-                    crate::context::file::KernelSchemeRef::User(ref w) => Some(w.clone()),
-                    _ => None,
-                };
-                sent_user_schemes.push(weak);
-            }
+            crate::percpu::user_charged(|| sent_user_schemes.try_reserve_exact(fds.len()))
+                .map_err(|_| Error::new(ENOMEM))?;
         }
-        descs_to_send.extend(files.into_iter().map(|f| f.description));
-        Ok(())
-    })?;
-
-    let res = scheme.kfdwrite(number, &mut descs_to_send, flags_to_scheme, metadata, token);
-
-    if !is_clone {
-        let sent_count = fds.len() - descs_to_send.len();
-        for weak in sent_user_schemes.into_iter().take(sent_count).flatten() {
-            if let Some(user) = weak.upgrade() {
-                user.release_reserved_slots(1);
-            }
-        }
-    }
-
-    if !descs_to_send.is_empty() {
-        assert!(descs_to_send.len() <= fds.len());
-        if is_clone {
-            crate::context::file::close_items(
-                descs_to_send.into_iter().map(|description| {
-                    crate::context::file::CloseItem::Descriptor {
-                        file: FileDescriptor { description },
-                        detach: false,
-                    }
-                }),
-                token,
-            );
-        } else {
-            let start = fds.len() - descs_to_send.len();
-            let mut to_close = Vec::new();
-            let _ = with_current_ctx(token, |context, token| {
-                let mut files = context.files.write(token.token());
-                for (&old_fd, description) in fds[start..].iter().zip(descs_to_send.into_iter()) {
-                    if let Err(unrestored) =
-                        files.try_insert_free_file(old_fd, FileDescriptor { description })
-                    {
-                        to_close.push(crate::context::file::CloseItem::Descriptor {
-                            file: unrestored,
-                            detach: true,
-                        });
-                    }
+        with_current_ctx(token, |context, token| {
+            let files = if is_clone {
+                if is_exclusive && !fds.is_empty() {
+                    context.files.read(token.token()).validate_handles(&fds)?;
+                    return Err(Error::new(EBUSY));
                 }
-                Ok(())
-            });
-            if !to_close.is_empty() {
-                crate::context::file::close_items(to_close, token);
+                context.bulk_get_files(&fds, token)?
+            } else {
+                context
+                    .files
+                    .write(token.token())
+                    .bulk_remove_files_checked(&fds, is_exclusive)?
+            };
+            assert!(descs_to_send.capacity() >= files.len());
+            if !is_clone {
+                for f in &files {
+                    let weak = match f.description.read(token.token()).scheme_ref {
+                        crate::context::file::KernelSchemeRef::User(ref w) => Some(w.clone()),
+                        _ => None,
+                    };
+                    sent_user_schemes.push(weak);
+                }
+            }
+            descs_to_send.extend(files.into_iter().map(|f| f.description));
+            Ok(())
+        })?;
+
+        let res = scheme.kfdwrite(number, &mut descs_to_send, flags_to_scheme, metadata, token);
+
+        if !is_clone {
+            let sent_count = fds.len() - descs_to_send.len();
+            for weak in sent_user_schemes.into_iter().take(sent_count).flatten() {
+                if let Some(user) = weak.upgrade() {
+                    user.release_reserved_slots(1);
+                }
             }
         }
-    }
 
-    res
+        if !descs_to_send.is_empty() {
+            assert!(descs_to_send.len() <= fds.len());
+            if is_clone {
+                crate::context::file::close_items(
+                    descs_to_send.into_iter().map(|description| {
+                        crate::context::file::CloseItem::Descriptor {
+                            file: FileDescriptor { description },
+                            detach: false,
+                        }
+                    }),
+                    token,
+                );
+            } else {
+                let start = fds.len() - descs_to_send.len();
+                let mut to_close = Vec::new();
+                let _ = with_current_ctx(token, |context, token| {
+                    let mut files = context.files.write(token.token());
+                    for (&old_fd, description) in fds[start..].iter().zip(descs_to_send.into_iter())
+                    {
+                        if let Err(unrestored) =
+                            files.try_insert_free_file(old_fd, FileDescriptor { description })
+                        {
+                            to_close.push(crate::context::file::CloseItem::Descriptor {
+                                file: unrestored,
+                                detach: true,
+                            });
+                        }
+                    }
+                    Ok(())
+                });
+                if !to_close.is_empty() {
+                    crate::context::file::close_items(to_close, token);
+                }
+            }
+        }
+
+        res
+    })
 }
 
 fn call_fdread(
@@ -519,13 +540,17 @@ fn call_fdread(
     metadata: &[u64],
     token: &mut CleanLockToken,
 ) -> Result<usize> {
-    let (scheme, number) = with_current_ctx(token, |context, token| {
-        let file_descriptor = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
-        let desc = file_descriptor.description.read(token.token());
-        Ok((desc.scheme_ref.upgrade()?, desc.number))
+    let file_descriptor = with_current_ctx(token, |context, token| {
+        context.get_file(fd, token).ok_or(Error::new(EBADF))
     })?;
 
-    scheme.kfdread(number, payload, flags, metadata, token)
+    FileDescLease::with_lease(file_descriptor, token, |desc_arc, token| {
+        let (scheme, number) = {
+            let desc = desc_arc.read(token.token());
+            (desc.scheme_ref.upgrade()?, desc.number)
+        };
+        scheme.kfdread(number, payload, flags, metadata, token)
+    })
 }
 
 /// File descriptor controls
@@ -534,39 +559,40 @@ pub fn fcntl(fd: FileHandle, cmd: usize, arg: usize, token: &mut CleanLockToken)
         context.get_file(fd, token).ok_or(Error::new(EBADF))
     })?;
 
-    let (scheme, number, flags) = {
-        let desc = file.description.read(token.token());
-        (desc.scheme_ref.upgrade()?, desc.number, desc.flags)
-    };
+    FileDescLease::with_lease(file, token, |desc_arc, token| {
+        let (scheme, number, flags) = {
+            let desc = desc_arc.read(token.token());
+            (desc.scheme_ref.upgrade()?, desc.number, desc.flags)
+        };
 
-    // Communicate fcntl with scheme
-    if cmd != F_GET_SCHEMEID {
-        scheme.fcntl(number, cmd, arg, token)?;
-    }
-
-    // Perform kernel operation if scheme agrees
-    with_current_ctx(token, |context, token| {
-        let mut files = context.files.write(token.token());
-        let (files, mut token) = files.token_split();
-        match files.get_file_mut(fd) {
-            Some(ref mut file) => match cmd {
-                F_GETFL => Ok(flags as usize),
-                F_SETFL => {
-                    let new_flags = (flags & O_ACCMODE as u32) | (arg as u32 & !O_ACCMODE as u32);
-                    file.description.write(token.token()).flags = new_flags;
-                    Ok(0)
-                }
-                F_GET_SCHEMEID => Ok(file
-                    .description
-                    .read(token.token())
-                    .scheme_ref
-                    .upgrade()?
-                    .scheme_id()
-                    .get()),
-                _ => Err(Error::new(EINVAL)),
-            },
-            None => Err(Error::new(EBADF)),
+        if cmd != F_GET_SCHEMEID {
+            scheme.fcntl(number, cmd, arg, token)?;
         }
+
+        with_current_ctx(token, |context, token| {
+            let mut files = context.files.write(token.token());
+            let (files, mut token) = files.token_split();
+            match files.get_file_mut(fd) {
+                Some(ref mut slot) if Arc::ptr_eq(&slot.description, desc_arc) => match cmd {
+                    F_GETFL => Ok(flags as usize),
+                    F_SETFL => {
+                        let new_flags =
+                            (flags & O_ACCMODE as u32) | (arg as u32 & !O_ACCMODE as u32);
+                        slot.description.write(token.token()).flags = new_flags;
+                        Ok(0)
+                    }
+                    F_GET_SCHEMEID => Ok(slot
+                        .description
+                        .read(token.token())
+                        .scheme_ref
+                        .upgrade()?
+                        .scheme_id()
+                        .get()),
+                    _ => Err(Error::new(EINVAL)),
+                },
+                _ => Err(Error::new(EBADF)),
+            }
+        })
     })
 }
 
@@ -696,67 +722,59 @@ pub fn mremap(
 }
 
 pub fn lseek(fd: FileHandle, pos: i64, whence: usize, token: &mut CleanLockToken) -> Result<usize> {
-    let (fsize, desc) = file_op_generic_ext(fd, token, |scheme, desc_arc, desc, token| {
-        Ok(if whence == SEEK_END {
-            (Some(scheme.fsize(desc.number, token)?), desc_arc)
+    file_op_generic_ext(fd, token, |scheme, desc_lock, desc, token| {
+        let fsize = if whence == SEEK_END {
+            Some(scheme.fsize(desc.number, token)?)
         } else {
-            (None, desc_arc)
-        })
-    })?;
+            None
+        };
 
-    let mut guard = desc.write(token.token());
+        let mut guard = desc_lock.write(token.token());
 
-    let new_pos = match whence {
-        SEEK_SET => pos,
-        SEEK_CUR => pos
-            .checked_add_unsigned(guard.offset)
-            .ok_or(Error::new(EOVERFLOW))?,
-        SEEK_END => pos
-            .checked_add_unsigned(fsize.expect("fsize not None as whence is SEEK_END"))
-            .ok_or(Error::new(EOVERFLOW))?,
-        _ => return Err(Error::new(EINVAL)),
-    };
-    guard.offset = new_pos.try_into().map_err(|_| Error::new(EINVAL))?;
+        let new_pos = match whence {
+            SEEK_SET => pos,
+            SEEK_CUR => pos
+                .checked_add_unsigned(guard.offset)
+                .ok_or(Error::new(EOVERFLOW))?,
+            SEEK_END => pos
+                .checked_add_unsigned(fsize.expect("fsize not None as whence is SEEK_END"))
+                .ok_or(Error::new(EOVERFLOW))?,
+            _ => return Err(Error::new(EINVAL)),
+        };
+        guard.offset = new_pos.try_into().map_err(|_| Error::new(EINVAL))?;
 
-    Ok(guard.offset as usize)
+        Ok(guard.offset as usize)
+    })
 }
 pub fn sys_read(fd: FileHandle, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<usize> {
-    let (bytes_read, desc_arc, desc) =
-        file_op_generic_ext(fd, token, |scheme, desc_arc, desc, token| {
-            let offset = if desc.internal_flags.contains(InternalFlags::POSITIONED) {
-                desc.offset
-            } else {
-                u64::MAX
-            };
-            Ok((
-                scheme.kreadoff(desc.number, buf, offset, desc.flags, desc.flags, token)?,
-                desc_arc,
-                desc,
-            ))
-        })?;
-    if desc.internal_flags.contains(InternalFlags::POSITIONED) {
-        let offset = &mut desc_arc.write(token.token()).offset;
-        *offset = offset.saturating_add(bytes_read as u64)
-    }
-    Ok(bytes_read)
+    file_op_generic_ext(fd, token, |scheme, desc_lock, desc, token| {
+        let offset = if desc.internal_flags.contains(InternalFlags::POSITIONED) {
+            desc.offset
+        } else {
+            u64::MAX
+        };
+        let bytes_read =
+            scheme.kreadoff(desc.number, buf, offset, desc.flags, desc.flags, token)?;
+        if desc.internal_flags.contains(InternalFlags::POSITIONED) {
+            let offset = &mut desc_lock.write(token.token()).offset;
+            *offset = offset.saturating_add(bytes_read as u64);
+        }
+        Ok(bytes_read)
+    })
 }
 pub fn sys_write(fd: FileHandle, buf: UserSliceRo, token: &mut CleanLockToken) -> Result<usize> {
-    let (bytes_written, desc_arc, desc) =
-        file_op_generic_ext(fd, token, |scheme, desc_arc, desc, token| {
-            let offset = if desc.internal_flags.contains(InternalFlags::POSITIONED) {
-                desc.offset
-            } else {
-                u64::MAX
-            };
-            Ok((
-                scheme.kwriteoff(desc.number, buf, offset, desc.flags, desc.flags, token)?,
-                desc_arc,
-                desc,
-            ))
-        })?;
-    if desc.internal_flags.contains(InternalFlags::POSITIONED) {
-        let offset = &mut desc_arc.write(token.token()).offset;
-        *offset = offset.saturating_add(bytes_written as u64)
-    }
-    Ok(bytes_written)
+    file_op_generic_ext(fd, token, |scheme, desc_lock, desc, token| {
+        let offset = if desc.internal_flags.contains(InternalFlags::POSITIONED) {
+            desc.offset
+        } else {
+            u64::MAX
+        };
+        let bytes_written =
+            scheme.kwriteoff(desc.number, buf, offset, desc.flags, desc.flags, token)?;
+        if desc.internal_flags.contains(InternalFlags::POSITIONED) {
+            let offset = &mut desc_lock.write(token.token()).offset;
+            *offset = offset.saturating_add(bytes_written as u64);
+        }
+        Ok(bytes_written)
+    })
 }

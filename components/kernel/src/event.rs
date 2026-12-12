@@ -463,81 +463,81 @@ impl EventQueue {
                     .ok_or(Error::new(EBADF))?
             };
 
-            let (scheme, number) = {
-                let description = file.description.read(token.token());
-                // TODO: possibly slower than needed
-                (
-                    description.scheme_ref.upgrade()?.scheme_id(),
-                    description.number,
-                )
-            };
+            crate::context::file::FileDescLease::with_lease(file, token, |desc_arc, token| {
+                let (scheme, number) = {
+                    let description = desc_arc.read(token.token());
+                    (
+                        description.scheme_ref.upgrade()?.scheme_id(),
+                        description.number,
+                    )
+                };
 
-            if scheme == GlobalSchemes::Event.scheme_id() && number == self.id.into() {
-                // Do not allow recursively registering the same event queue
-                //TODO: should we also disallow event queues that contain this event queue?
-                return Err(Error::new(EBADF));
-            }
+                if scheme == GlobalSchemes::Event.scheme_id() && number == self.id.into() {
+                    return Err(Error::new(EBADF));
+                }
 
-            let queue_key = QueueKey {
-                queue: self.id,
-                id: event.id,
-            };
-            let reg_val = RegValue {
-                flags: event.flags,
-                data: event.data,
-            };
-            if !event.flags.is_empty() {
-                self.queue
-                    .reserve_for_registration(self.reg_count.load(Ordering::Acquire), token)?;
-            }
-            let prev = register(
-                RegKey { scheme, number },
-                queue_key,
-                reg_val,
-                &self.reg_count,
-                token,
-            )?;
+                let queue_key = QueueKey {
+                    queue: self.id,
+                    id: event.id,
+                };
+                let reg_val = RegValue {
+                    flags: event.flags,
+                    data: event.data,
+                };
+                if !event.flags.is_empty() {
+                    self.queue
+                        .reserve_for_registration(self.reg_count.load(Ordering::Acquire), token)?;
+                }
+                let prev = register(
+                    RegKey { scheme, number },
+                    queue_key,
+                    reg_val,
+                    &self.reg_count,
+                    token,
+                )?;
 
-            let flags = match sync(RegKey { scheme, number }, token) {
-                Ok(flags) => flags,
-                Err(err) => {
-                    if event.flags.is_empty() {
-                        self.queue.purge_id(event.id, token);
-                    } else {
-                        restore_registration(
-                            &RegKey { scheme, number },
-                            &queue_key,
-                            reg_val,
-                            prev,
+                let flags = match sync(RegKey { scheme, number }, token) {
+                    Ok(flags) => flags,
+                    Err(err) => {
+                        if event.flags.is_empty() {
+                            self.queue.purge_id(event.id, token);
+                        } else {
+                            restore_registration(
+                                &RegKey { scheme, number },
+                                &queue_key,
+                                reg_val,
+                                prev,
+                                token,
+                            );
+                        }
+                        return Err(err);
+                    }
+                };
+                if event.flags.is_empty() || prev.is_some() {
+                    self.queue.purge_id(event.id, token);
+                }
+                if !event.flags.is_empty() {
+                    let always_deliver = EventFlags::EVENT_HUP | EventFlags::EVENT_ERR;
+                    let common_flags = flags & (event.flags | always_deliver);
+                    if !common_flags.is_empty() {
+                        let _ = self.queue.send_coalesced_locked(
+                            Event {
+                                id: event.id,
+                                flags: common_flags,
+                                data: event.data,
+                            },
+                            token.token().downgrade(),
+                        );
+                        trigger(
+                            GlobalSchemes::Event.scheme_id(),
+                            self.id.into(),
+                            EventFlags::EVENT_READ,
                             token,
                         );
                     }
-                    return Err(err);
                 }
-            };
-            if event.flags.is_empty() || prev.is_some() {
-                self.queue.purge_id(event.id, token);
-            }
-            if !event.flags.is_empty() {
-                let always_deliver = EventFlags::EVENT_HUP | EventFlags::EVENT_ERR;
-                let common_flags = flags & (event.flags | always_deliver);
-                if !common_flags.is_empty() {
-                    let _ = self.queue.send_coalesced_locked(
-                        Event {
-                            id: event.id,
-                            flags: common_flags,
-                            data: event.data,
-                        },
-                        token.token().downgrade(),
-                    );
-                    trigger(
-                        GlobalSchemes::Event.scheme_id(),
-                        self.id.into(),
-                        EventFlags::EVENT_READ,
-                        token,
-                    );
-                }
-            }
+                Ok(())
+            })?;
         }
 
         Ok(events.len())

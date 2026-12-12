@@ -813,7 +813,7 @@ pub trait KernelScheme: Send + Sync + 'static {
         &self,
         fds: &[usize],
         kind: StdFsCallKind,
-        desc: Arc<LockedFileDescription>,
+        desc: &LockedFileDescription,
         payload: UserSliceRw,
         flags: CallFlags,
         metadata: StdFsCallMeta,
@@ -845,7 +845,7 @@ pub trait KernelScheme: Send + Sync + 'static {
     fn translate_std_fs_call(
         &self,
         fds: &[usize],
-        desc: Arc<LockedFileDescription>,
+        desc: &LockedFileDescription,
         payload: UserSliceRw,
         flags: CallFlags,
         metadata: &[u64],
