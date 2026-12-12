@@ -1221,25 +1221,32 @@ impl<'a> ProcScheme<'a> {
         }
 
         let ctxt_fd = self.auth.dup(b"new-context")?;
-
-        // TODO: sync_kernel_attrs?
-        let attr_fd =
-            ctxt_fd.dup(alloc::format!("auth-{}-attrs", self.auth.as_raw_fd()).as_bytes())?;
-        attr_fd.write(&ProcSchemeAttrs {
-            pid: pid.0 as u32,
-            euid: proc.euid,
-            egid: proc.egid,
-            prio: proc.prio,
-            debug_name: arraystring_to_bytes(proc.name),
-        })?;
-        redox_rt::sys::sys_call(
-            attr_fd.as_raw_fd(),
-            CallFlags::empty(),
-            &[ATTR_CALL_SET_RUID, u64::from(proc.ruid)],
-        )?;
-
         let status_hndl =
             ctxt_fd.dup(alloc::format!("auth-{}-status", self.auth.as_raw_fd()).as_bytes())?;
+
+        // TODO: sync_kernel_attrs?
+        let sync_res = (|| -> Result<()> {
+            let attr_fd =
+                ctxt_fd.dup(alloc::format!("auth-{}-attrs", self.auth.as_raw_fd()).as_bytes())?;
+            attr_fd.write(&ProcSchemeAttrs {
+                pid: pid.0 as u32,
+                euid: proc.euid,
+                egid: proc.egid,
+                prio: proc.prio,
+                debug_name: arraystring_to_bytes(proc.name),
+            })?;
+            redox_rt::sys::sys_call(
+                attr_fd.as_raw_fd(),
+                CallFlags::empty(),
+                &[ATTR_CALL_SET_RUID, u64::from(proc.ruid)],
+            )?;
+            Ok(())
+        })();
+        if let Err(err) = sync_res {
+            log::warn!("Failed to set kernel attrs when creating thread: {err}");
+            let _ = status_hndl.write(&(ContextVerb::ForceKill as usize).to_ne_bytes());
+            return Err(err);
+        }
 
         let ident = ctxt_fd.as_raw_fd();
         self.queue
