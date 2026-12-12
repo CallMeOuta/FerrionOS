@@ -4168,6 +4168,10 @@ impl<'a> ProcScheme<'a> {
             return Err(Error::new(EPERM));
         }
 
+        if caller_euid != 0 && new_prio < target.prio {
+            return Err(Error::new(EACCES));
+        }
+
         target.prio = new_prio;
 
         if let Err(err) = target.sync_kernel_attrs(&self.auth) {
