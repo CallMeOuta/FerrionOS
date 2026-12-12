@@ -175,11 +175,18 @@ endif
 # QEMU (kernel-irqchip=split). caching-mode=on makes the guest report every change of its
 # translation tables to the device, which a device passed through from the host would need.
 # iommu=test adds QEMU's test devices behind the same IOMMU: iommu-testdev, which writes a
-# pattern by DMA where it is told, and edu, which raises an interrupt on request.
+# pattern by DMA where it is told, and edu, which raises an interrupt on request. iommu=test-nocm
+# turns caching-mode off; iommu=test-off attaches the test devices with no IOMMU.
 ifeq ($(iommu),yes)
 	QEMUFLAGS+=-machine $(QEMU_MACHINE),kernel-irqchip=split -device intel-iommu,intremap=on,caching-mode=on
 else ifeq ($(iommu),test)
 	QEMUFLAGS+=-machine $(QEMU_MACHINE),kernel-irqchip=split -device intel-iommu,intremap=on,caching-mode=on
+	QEMUFLAGS+=-device iommu-testdev -device edu
+else ifeq ($(iommu),test-nocm)
+	QEMUFLAGS+=-machine $(QEMU_MACHINE),kernel-irqchip=split -device intel-iommu,intremap=on,caching-mode=off
+	QEMUFLAGS+=-device iommu-testdev -device edu
+else ifeq ($(iommu),test-off)
+	QEMUFLAGS+=-machine $(QEMU_MACHINE)
 	QEMUFLAGS+=-device iommu-testdev -device edu
 else
 	QEMUFLAGS+=-machine $(QEMU_MACHINE)

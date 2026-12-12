@@ -76,6 +76,7 @@ struct Pin {
 
 struct Handle {
     rid: RequesterId,
+    generation: u64,
     pins: Vec<Pin>,
     reserved: usize,
     pages: usize,
@@ -107,6 +108,7 @@ struct State {
     faults: u64,
     overflows: u64,
     pinned_forever: usize,
+    next_generation: u64,
     handles: [Option<Handle>; MAX_HANDLES],
 }
 
@@ -118,6 +120,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     faults: 0,
     overflows: 0,
     pinned_forever: 0,
+    next_generation: 1,
     handles: [const { None }; MAX_HANDLES],
 });
 
@@ -230,6 +233,8 @@ impl State {
                 });
                 let outside = if owner.is_some() {
                     "outside the device's DMA handle"
+                } else if fault.blocked {
+                    "device blocked from memory after its DMA handle closed"
                 } else {
                     "outside the one-to-one map"
                 };
@@ -290,22 +295,36 @@ pub fn open(rid: RequesterId) -> Result<usize> {
         .iter()
         .position(Option::is_none)
         .ok_or(Error::new(ENFILE))?;
+    let mut pins = Vec::new();
+    pins.try_reserve_exact(MAX_PINS_PER_HANDLE)
+        .map_err(|_| Error::new(ENOMEM))?;
     #[cfg(target_arch = "x86_64")]
     let domain = match state.unit.as_mut() {
         Some(unit) if state.mode != Mode::Off && unit.segment == rid.segment => {
             let id = FIRST_HANDLE_DOMAIN + slot as u16;
+            let was_blocked = unit.is_blocked(rid.source_id());
             let domain = unit.attach(rid.source_id(), id).map_err(|err| {
                 error!("iommu: no domain for {rid}: {err}");
                 errno(&err)
             })?;
-            info!("iommu: {rid} left the one-to-one map for domain {id}, empty");
+            info!(
+                "iommu: {rid} left {} for domain {id}, empty",
+                if was_blocked {
+                    "the blocked state"
+                } else {
+                    "the one-to-one map"
+                }
+            );
             Some(domain)
         }
         _ => None,
     };
+    let generation = state.next_generation;
+    state.next_generation = state.next_generation.wrapping_add(1).max(1);
     state.handles[slot] = Some(Handle {
         rid,
-        pins: Vec::with_capacity(MAX_PINS_PER_HANDLE),
+        generation,
+        pins,
         reserved: 0,
         pages: 0,
         faults: 0,
@@ -315,23 +334,36 @@ pub fn open(rid: RequesterId) -> Result<usize> {
     Ok(slot)
 }
 
-pub fn reserve(slot: usize) -> Result<()> {
+pub fn reserve(slot: usize) -> Result<u64> {
     let mut state = STATE.lock();
     let handle = state.handle_mut(slot)?;
     if handle.pins.len() + handle.reserved >= MAX_PINS_PER_HANDLE {
         return Err(Error::new(ENOSPC));
     }
     handle.reserved += 1;
-    Ok(())
+    Ok(handle.generation)
 }
 
-pub fn unreserve(slot: usize) {
+pub fn unreserve(slot: usize, generation: u64) {
     if let Ok(handle) = STATE.lock().handle_mut(slot) {
-        handle.reserved = handle.reserved.saturating_sub(1);
+        if handle.generation == generation && handle.reserved > 0 {
+            handle.reserved -= 1;
+        }
     }
 }
 
-pub fn map(slot: usize, base: Frame, count: usize) -> Result<u64> {
+pub(crate) enum MapFailure {
+    Unmapped(Error),
+    #[cfg(target_arch = "x86_64")]
+    Retained(Error),
+}
+
+pub(crate) fn map(
+    slot: usize,
+    generation: u64,
+    base: Frame,
+    count: usize,
+) -> core::result::Result<u64, MapFailure> {
     assert!(count > 0 && count <= MAX_PIN_PAGES);
     let mut guard = STATE.lock();
     let state = &mut *guard;
@@ -339,19 +371,32 @@ pub fn map(slot: usize, base: Frame, count: usize) -> Result<u64> {
         .handles
         .get_mut(slot)
         .and_then(Option::as_mut)
-        .ok_or(Error::new(EBADF))?;
-    assert!(handle.reserved > 0, "map without a reservation");
+        .ok_or(MapFailure::Unmapped(Error::new(EBADF)))?;
+    if handle.generation != generation || handle.reserved == 0 {
+        return Err(MapFailure::Unmapped(Error::new(EBADF)));
+    }
     handle.reserved -= 1;
     let address = base.base().data() as u64;
     #[cfg(target_arch = "x86_64")]
     if let (Some(unit), Some(domain)) = (state.unit.as_mut(), handle.domain.as_ref()) {
-        unit.map_pages(domain, address, count).map_err(|err| {
-            error!(
-                "iommu: mapping {count} pages for {} failed: {err}",
-                handle.rid
-            );
-            errno(&err)
-        })?;
+        match unit.map_pages(domain, address, count) {
+            Ok(()) => {}
+            Err(vtd::MapPagesError::Unmapped(err)) => {
+                error!(
+                    "iommu: mapping {count} pages for {} failed: {err}",
+                    handle.rid
+                );
+                return Err(MapFailure::Unmapped(errno(&err)));
+            }
+            Err(vtd::MapPagesError::Retained(err)) => {
+                error!(
+                    "iommu: mapping {count} pages for {} failed, they stay pinned: {err}",
+                    handle.rid
+                );
+                state.pinned_forever += count;
+                return Err(MapFailure::Retained(errno(&err)));
+            }
+        }
     }
     assert!(handle.pins.len() < MAX_PINS_PER_HANDLE);
     handle.pins.push(Pin { base, count });
@@ -422,17 +467,17 @@ pub fn close(slot: usize) {
             .unit
             .as_mut()
             .expect("a handle with a domain has a unit");
-        match unit.detach(handle.rid.source_id(), domain) {
+        match unit.block(handle.rid.source_id(), domain) {
             Ok(tables) => {
                 info!(
-                    "iommu: {} back in the one-to-one map, domain {id} and its {tables} tables freed",
-                    handle.rid
+                    "iommu: {} blocked from memory, invalidation complete, domain {id} and its {tables} tables freed, unpinning {} pages",
+                    handle.rid, handle.pages
                 );
             }
             Err(err) => {
                 error!(
-                    "iommu: detaching {} failed, its {} pages stay pinned: {err}",
-                    handle.rid, handle.pages
+                    "iommu: blocking {} from memory failed, {} tables and {} pages stay pinned: {}",
+                    handle.rid, err.leaked_tables, handle.pages, err.error
                 );
                 state.pinned_forever += handle.pages;
                 return;
@@ -490,6 +535,9 @@ pub fn status() -> Vec<u8> {
             unit.cap,
             unit.ecap
         );
+        if unit.is_broken() {
+            let _ = writeln!(out, "unit-broken: yes");
+        }
     }
     let _ = writeln!(out, "faults: {}", state.faults);
     if state.overflows > 0 {

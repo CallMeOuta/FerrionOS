@@ -118,6 +118,17 @@ pub struct Fault {
     pub address: u64,
     pub write: bool,
     pub reason: u8,
+    pub blocked: bool,
+}
+
+pub enum MapPagesError {
+    Unmapped(Error),
+    Retained(Error),
+}
+
+pub struct BlockError {
+    pub error: Error,
+    pub leaked_tables: usize,
 }
 
 struct Registers {
@@ -393,6 +404,18 @@ impl Unit {
         1u32 << (4 + 2 * (self.cap & 0x7) as u32)
     }
 
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    pub fn is_blocked(&self, source: u16) -> bool {
+        let Some(context) = self.bus_context[usize::from(source >> 8)] else {
+            return false;
+        };
+        let index = usize::from(source & 0xFF) * 2;
+        read_word(context, index) & ENTRY_PRESENT == 0
+    }
+
     pub fn attach(&mut self, source: u16, id: u16) -> Result<Domain, Error> {
         if self.broken {
             return Err(Error::Broken);
@@ -411,20 +434,35 @@ impl Unit {
                 return Err(err);
             }
         };
-        self.replace_context(context, source, IDENTITY_DOMAIN, id, top)?;
+        let index = usize::from(source & 0xFF) * 2;
+        let low = read_word(context, index);
+        if low & ENTRY_PRESENT != 0 {
+            let high = read_word(context, index + 1);
+            let old = ((high >> 8) & 0xFFFF) as u16;
+            if old != IDENTITY_DOMAIN {
+                self.broken = true;
+                unsafe { deallocate_frame(top) };
+                return Err(Error::Broken);
+            }
+            if let Err(err) = self.clear_context(context, source, IDENTITY_DOMAIN) {
+                unsafe { deallocate_frame(top) };
+                return Err(err);
+            }
+        }
+        self.install_context(context, source, id, top)?;
         Ok(Domain { id, top })
     }
 
-    pub fn detach(&mut self, source: u16, domain: Domain) -> Result<usize, Error> {
+    pub fn block(&mut self, source: u16, domain: Domain) -> Result<usize, BlockError> {
         let context = self.bus_context[usize::from(source >> 8)]
             .expect("a device with its own domain has its own context table");
-        self.replace_context(
-            context,
-            source,
-            domain.id,
-            IDENTITY_DOMAIN,
-            self.identity.top,
-        )?;
+        if let Err(error) = self.clear_context(context, source, domain.id) {
+            let leaked_tables = self.count_domain_tables(&domain);
+            return Err(BlockError {
+                error,
+                leaked_tables,
+            });
+        }
         Ok(self.free_domain(domain))
     }
 
@@ -452,14 +490,7 @@ impl Unit {
         Ok(context)
     }
 
-    fn replace_context(
-        &mut self,
-        context: Frame,
-        source: u16,
-        old: u16,
-        new: u16,
-        top: Frame,
-    ) -> Result<(), Error> {
+    fn clear_context(&mut self, context: Frame, source: u16, old: u16) -> Result<(), Error> {
         let index = usize::from(source & 0xFF) * 2;
         let device = u64::from(source) << 32;
         write_word(context, index, 0);
@@ -473,7 +504,18 @@ impl Unit {
                 DESC_IOTLB | DESC_DOMAIN | self.drain | (u64::from(old) << 16),
                 0,
             ),
-        ])?;
+        ])
+    }
+
+    fn install_context(
+        &mut self,
+        context: Frame,
+        source: u16,
+        new: u16,
+        top: Frame,
+    ) -> Result<(), Error> {
+        let index = usize::from(source & 0xFF) * 2;
+        let device = u64::from(source) << 32;
         let (low, high) = self.context_words(new, top);
         write_word(context, index + 1, high);
         self.flush_word(context, index + 1);
@@ -490,26 +532,38 @@ impl Unit {
         ])
     }
 
-    pub fn map_pages(&mut self, domain: &Domain, base: u64, count: usize) -> Result<(), Error> {
+    pub fn map_pages(
+        &mut self,
+        domain: &Domain,
+        base: u64,
+        count: usize,
+    ) -> Result<(), MapPagesError> {
         if self.broken {
-            return Err(Error::Broken);
+            return Err(MapPagesError::Unmapped(Error::Broken));
         }
         let end = base.saturating_add(count as u64 * PAGE_4K);
         if end > self.address_limit() {
-            return Err(Error::AddressTooWide(end));
+            return Err(MapPagesError::Unmapped(Error::AddressTooWide(end)));
         }
         for page in 0..count {
             let address = base + page as u64 * PAGE_4K;
             if let Err(err) = self.map_page(domain.top, address) {
+                if page == 0 {
+                    return Err(MapPagesError::Unmapped(err));
+                }
                 for undo in 0..page {
                     self.clear_page(domain.top, base + undo as u64 * PAGE_4K);
                 }
-                self.invalidate_domain(domain.id)?;
-                return Err(err);
+                return match self.invalidate_domain(domain.id) {
+                    Ok(()) => Err(MapPagesError::Unmapped(err)),
+                    Err(inv_err) => Err(MapPagesError::Retained(inv_err)),
+                };
             }
         }
         if self.caching_mode {
-            self.invalidate_domain(domain.id)?;
+            if let Err(err) = self.invalidate_domain(domain.id) {
+                return Err(MapPagesError::Retained(err));
+            }
         }
         Ok(())
     }
@@ -597,6 +651,28 @@ impl Unit {
             current -= 1;
         }
         unreachable!("page-table walk ran past level 1");
+    }
+
+    fn count_domain_tables(&self, domain: &Domain) -> usize {
+        let mut stack: ArrayVec<(Frame, u8, usize), 4> = ArrayVec::new();
+        stack.push((domain.top, self.levels, 0));
+        let mut count = 0;
+        while let Some(last) = stack.last_mut() {
+            let (table, level, index) = *last;
+            if index == TABLE_ENTRIES {
+                stack.pop();
+                count += 1;
+                continue;
+            }
+            last.2 += 1;
+            if level > 1 {
+                let entry = read_word(table, index);
+                if entry & (PTE_READ | PTE_WRITE) != 0 && entry & PTE_LARGE == 0 {
+                    stack.push((frame_of(entry), level - 1, 0));
+                }
+            }
+        }
+        count
     }
 
     fn free_domain(&mut self, domain: Domain) -> usize {
@@ -768,11 +844,14 @@ impl Unit {
                     break;
                 }
                 let low = self.registers.read64(offset);
+                let source = (high & 0xFFFF) as u16;
+                let blocked = self.is_blocked(source);
                 record(Fault {
-                    source: (high & 0xFFFF) as u16,
+                    source,
                     address: low & !0xFFF,
                     write: high & (1 << 62) == 0,
                     reason: ((high >> 32) & 0xFF) as u8,
+                    blocked,
                 });
                 self.registers.write32(offset + 12, FRCD_FAULT);
                 index = (index + 1) % self.fault_records;

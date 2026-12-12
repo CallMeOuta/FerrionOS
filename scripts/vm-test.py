@@ -15018,12 +15018,15 @@ def pci_config_command(vm, bdf, expected_ids):
 
 
 def test_driver_exit_quiet(vm, args):
-    """After iommu-probe exits on --config iommu-test with iommu=test, iommu-testdev has bus mastering cleared and /scheme/sys/stat reports quarantined_dma_frames and dma_quarantine_overflow_frames as 0."""
+    """After iommu-probe is told to skip its close suite and exits on --config iommu-test with iommu=test, iommu-testdev has bus mastering cleared and /scheme/sys/stat reports quarantined_dma_frames and dma_quarantine_overflow_frames as 0."""
     found = vm.wait_serial(r"iommu-probe: granted: (\w+), not granted: (\w+)", args.timeout)
     if not found:
         return False, f"iommu-probe printed no verdict within {args.timeout}s; see {vm.out / 'serial.log'}"
     if not root_shell(vm, args.timeout):
         return False, f"no root shell within {args.timeout}s; see {vm.out / 'serial.log'}"
+    ans = run_status(vm, "printf skip > /tmp/iommu-close.skip", 30)
+    if not hasattr(ans, "status") or ans.status != 0:
+        return False, f"could not write close skip file: {ans}"
     gone = False
     for _ in range(20):
         ans = run_status(vm, "ps | awk '/iommu-probe/ {print $1}'", timeout=20)
@@ -15058,6 +15061,222 @@ def test_driver_exit_quiet(vm, args):
         return False, "; ".join(problems) + f"; see {vm.out}"
     return True, (f"testdev {name} command=0x{cmd:04x} (bme=0), "
                   f"quarantined_dma_frames=0, dma_quarantine_overflow_frames=0")
+
+
+def test_iommu_close(vm, args):
+    """Slice 4 close part (image of --config iommu-test, iommu=test or iommu=test-nocm): closing or exiting without release blocks the device from memory before unpinning, neighbours and reopen work, concurrent races stay clean, no frames leak, and handle pin count caps at 256."""
+    found = vm.wait_serial(r"iommu-probe: granted: (\w+), not granted: (\w+)", args.timeout)
+    if not found:
+        return False, f"iommu-probe printed no initial verdict within {args.timeout}s; see {vm.out / 'serial.log'}"
+    if not root_shell(vm, args.timeout):
+        return False, f"no root shell after login; see {vm.out / 'serial.log'}"
+    mark = vm.mark()
+    ans = run_status(vm, "printf go > /tmp/iommu-close.trigger", 30)
+    if not ans or ans[0] != 0:
+        return False, f"could not write close trigger: {ans}"
+    done = vm.wait_serial(r"iommu-probe: close-suite: done", args.timeout, mark)
+    devices = pci_functions(vm)
+    text = vm.text()
+    (vm.out / "iommu-close.txt").write_text("\n".join(line for line in text.splitlines() if "iommu" in line) + "\n")
+    if not done:
+        return False, f"iommu-probe did not finish close-suite within {args.timeout}s; see {vm.out / 'serial.log'}"
+    testdev = devices.get(IOMMU_TESTDEV)
+    if testdev is None:
+        return False, f"QEMU lists no iommu-testdev ({IOMMU_TESTDEV})"
+    sid = testdev[0] << 8 | testdev[1] << 3 | testdev[2]
+    name = f"{testdev[0]:02x}:{testdev[1]:02x}.{testdev[2]}"
+    problems = []
+    if "iommu-probe: close-suite: error:" in text:
+        problems.append("close-suite printed an error")
+    faults = [m for m in (IOMMU_FAULT.search(line) for line in vm.trace("vtd_dmar_fault")) if m]
+    mine = [m for m in faults if int(m.group(1), 16) == sid]
+    if len(faults) != len(mine):
+        problems.append(f"{len(faults) - len(mine)} faults from other devices")
+
+    def check_blocked_fault(label, addr_hex):
+        addr_page = int(addr_hex, 16) & ~0xFFF
+        if not any(int(m.group(3), 16) & ~0xFFF == addr_page and int(m.group(2)) == 2 for m in mine):
+            problems.append(f"{label}: no vtd_dmar_fault(reason=2) for sid {sid:#x} at 0x{addr_hex}")
+        kpat = rf"iommu: refused write by 0000:{re.escape(name)} at 0x{addr_page:x}, device blocked from memory after its DMA handle closed \(reason 0x2\)"
+        if not re.search(kpat, text):
+            problems.append(f"{label}: missing kernel blocked fault line at 0x{addr_page:x} (reason 0x2)")
+
+    m_close = re.search(
+        r"iommu-probe: close-after-close: reclaimed=(\w+) addr=0x([0-9a-f]+) while_open=0x([0-9a-f]+) after=0x([0-9a-f]+) untouched=(\w+) words=0x([0-9a-f]+) 0x([0-9a-f]+)",
+        text,
+    )
+    if not m_close:
+        problems.append("missing close-after-close line")
+    else:
+        c_reclaimed, c_addr, c_open, c_after, c_untouched = m_close.group(1, 2, 3, 4, 5)
+        if c_reclaimed != "true":
+            problems.append("after-close: frame not reclaimed")
+        if int(c_open, 16) != 0:
+            problems.append(f"after-close: while_open=0x{c_open}, expected 0x0")
+        if int(c_after, 16) != 0xDEAD0002 or c_untouched != "true":
+            problems.append(f"after-close: after=0x{c_after} untouched={c_untouched} words=0x{m_close.group(6)} 0x{m_close.group(7)}")
+        check_blocked_fault("after-close", c_addr)
+
+    for tag in ("close-after-exit", "close-after-sigkill"):
+        m_ex = re.search(
+            rf"iommu-probe: {tag}: reclaimed=(\w+) addr=0x([0-9a-f]+) after=0x([0-9a-f]+) untouched=(\w+) words=0x([0-9a-f]+) 0x([0-9a-f]+)",
+            text,
+        )
+        if not m_ex:
+            problems.append(f"missing {tag} line")
+        else:
+            e_reclaimed, e_addr, e_after, e_untouched = m_ex.group(1, 2, 3, 4)
+            if e_reclaimed != "true":
+                problems.append(f"{tag}: frame not reclaimed")
+            if int(e_after, 16) != 0xDEAD0002 or e_untouched != "true":
+                problems.append(f"{tag}: after=0x{e_after} untouched={e_untouched} words=0x{m_ex.group(5)} 0x{m_ex.group(6)}")
+            check_blocked_fault(tag, e_addr)
+
+    m_reopen = re.search(
+        r"iommu-probe: close-reopen: ok=(\w+) result=0x([0-9a-f]+) words=0x([0-9a-f]+) 0x([0-9a-f]+)",
+        text,
+    )
+    if not m_reopen:
+        problems.append("missing close-reopen line")
+    elif m_reopen.group(1) != "true" or int(m_reopen.group(2), 16) != 0:
+        problems.append(f"reopen: ok={m_reopen.group(1)} result=0x{m_reopen.group(2)}")
+
+    m_second = re.search(
+        r"iommu-probe: close-second-handle: busy_errno=(\d+) ebusy=(\d+) reopen_ok=(\w+)",
+        text,
+    )
+    if not m_second:
+        problems.append("missing close-second-handle line")
+    elif int(m_second.group(1)) != int(m_second.group(2)) or m_second.group(3) != "true":
+        problems.append(f"second-handle: busy={m_second.group(1)}/{m_second.group(2)} reopen_ok={m_second.group(3)}")
+
+    m_nb = re.search(
+        r"iommu-probe: close-neighbours: edu=(\S+) id=0x([0-9a-f]+) identity_ok=(\w+) b_ok=(\w+) a_after=0x([0-9a-f]+) a_untouched=(\w+)",
+        text,
+    )
+    if not m_nb:
+        problems.append("missing close-neighbours line")
+    else:
+        if m_nb.group(3) != "true" or m_nb.group(4) != "true" or int(m_nb.group(5), 16) != 0xDEAD0002 or m_nb.group(6) != "true":
+            problems.append(f"neighbours: identity_ok={m_nb.group(3)} b_ok={m_nb.group(4)} a_after=0x{m_nb.group(5)} a_untouched={m_nb.group(6)}")
+
+    for tag in ("close-race-syscall", "close-race-proc"):
+        m_race = re.search(
+            rf"iommu-probe: {tag}: rounds=(\d+) mapped_ok=(\d+) ebadf_hits=(\d+) overlap_hits=(\d+) inflight=(\d+) after=0x([0-9a-f]+) untouched=(\w+) reopen_ok=(\w+)",
+            text,
+        )
+        if not m_race:
+            problems.append(f"missing {tag} line")
+        else:
+            if int(m_race.group(5)) == 0:
+                problems.append(
+                    f"INCONCLUSIVE {tag}: inflight=0 (ebadf_hits={m_race.group(3)} overlap_hits={m_race.group(4)})"
+                )
+            if int(m_race.group(6), 16) != 0xDEAD0002 or m_race.group(7) != "true" or m_race.group(8) != "true":
+                problems.append(
+                    f"{tag}: ebadf={m_race.group(3)} overlap={m_race.group(4)} inflight={m_race.group(5)} after=0x{m_race.group(6)} untouched={m_race.group(7)} reopen_ok={m_race.group(8)}"
+                )
+
+    m_inf = re.search(
+        r"iommu-probe: close-exit-inflight: ready=(\w+) after=0x([0-9a-f]+) untouched=(\w+) reopen_ok=(\w+)",
+        text,
+    )
+    if not m_inf:
+        problems.append("missing close-exit-inflight line")
+    elif m_inf.group(1) != "true" or int(m_inf.group(2), 16) != 0xDEAD0002 or m_inf.group(3) != "true" or m_inf.group(4) != "true":
+        problems.append(f"exit-inflight: ready={m_inf.group(1)} after=0x{m_inf.group(2)} untouched={m_inf.group(3)} reopen_ok={m_inf.group(4)}")
+
+    m_rel = re.search(
+        r"iommu-probe: close-release-race: rounds=(\d+) pages=(\d+) ebadf_hits=(\d+) overlap_hits=(\d+) ctrl_before=(\d+) ctrl_after=(\d+) ctrl_drift=(-?\d+) free_before=(\d+) free_after=(\d+) real_drift=(-?\d+) diff=(-?\d+) tol=(\d+)",
+        text,
+    )
+    if not m_rel:
+        problems.append("missing close-release-race line")
+    else:
+        if int(m_rel.group(4)) == 0:
+            problems.append("INCONCLUSIVE close-release-race: overlap_hits=0")
+        if abs(int(m_rel.group(11))) > int(m_rel.group(12)):
+            problems.append(
+                f"release-race drift |diff={m_rel.group(11)}| > tol={m_rel.group(12)} (ctrl={m_rel.group(7)} real={m_rel.group(10)} overlap={m_rel.group(4)})"
+            )
+
+    m_pins = re.search(
+        r"iommu-probe: close-pin-bound: pinned=(\d+) over_errno=(\d+) enospc=(\d+) ctrl_drift=(-?\d+) free_before=(\d+) free_after=(\d+) real_drift=(-?\d+) diff=(-?\d+) tol=(\d+)",
+        text,
+    )
+    if not m_pins:
+        problems.append("missing close-pin-bound line")
+    else:
+        if int(m_pins.group(1)) != 256 or int(m_pins.group(2)) != int(m_pins.group(3)):
+            problems.append(f"pin-bound: pinned={m_pins.group(1)} over_errno={m_pins.group(2)} enospc={m_pins.group(3)}")
+        if abs(int(m_pins.group(8))) > int(m_pins.group(9)):
+            problems.append(f"pin-bound drift |diff={m_pins.group(8)}| > tol={m_pins.group(9)} (ctrl={m_pins.group(4)} real={m_pins.group(7)})")
+
+    m_leak = re.search(
+        r"iommu-probe: close-suite-leak: informational_not_pass_fail=true threads=(\d+) children=(\d+) ctrl_drift=(-?\d+) free_before=(\d+) free_after=(\d+) real_drift=(-?\d+) diff=(-?\d+)",
+        text,
+    )
+    if not m_leak:
+        problems.append("missing close-suite-leak line")
+
+    final_status = [line for line in text.splitlines() if "iommu-probe: status-final:" in line]
+    if any("pinned-forever:" in line for line in final_status):
+        problems.append("status-final reports pinned-forever")
+    if any("domain " in line for line in final_status):
+        problems.append("status-final still lists an open handle domain")
+
+    if re.search(rf"iommu: 0000:{re.escape(name)} back in the one-to-one map", text):
+        problems.append(f"kernel returned {name} to the one-to-one map on close")
+    blocked_logs = re.findall(rf"iommu: 0000:{re.escape(name)} blocked from memory,.*unpinning \d+ pages", text)
+    if len(blocked_logs) < 3:
+        problems.append(f"expected >=3 block-before-unpin kernel logs for {name}, saw {len(blocked_logs)}")
+    if problems:
+        return False, "; ".join(problems) + f"; see {vm.out}"
+    return True, (
+        f"testdev {name}: after-close/exit/sigkill blocked (reason 0x2), reopen+second-handle+neighbours+races ok, "
+        f"pins {m_pins.group(1)}/ENOSPC (diff={m_pins.group(8)}), release-race diff={m_rel.group(11)}, "
+        f"suite-info diff={m_leak.group(7)} (threads={m_leak.group(1)} children={m_leak.group(2)}), {len(blocked_logs)} block-before-unpin logs"
+    )
+
+
+def test_iommu_close_nodomain(vm, args):
+    """Slice 4 no-domain check (image of --config iommu-test, iommu=test-off): with no IOMMU unit, opening and closing a handle unpins cleanly and leaves no handle or pinned-forever entry."""
+    found = vm.wait_serial(r"iommu-probe: granted: (\w+), not granted: (\w+)", args.timeout)
+    if not found:
+        return False, f"iommu-probe printed no initial verdict within {args.timeout}s; see {vm.out / 'serial.log'}"
+    if not root_shell(vm, args.timeout):
+        return False, f"no root shell after login; see {vm.out / 'serial.log'}"
+    mark = vm.mark()
+    ans = run_status(vm, "printf go > /tmp/iommu-close.trigger", 30)
+    if not ans or ans[0] != 0:
+        return False, f"could not write close trigger: {ans}"
+    done = vm.wait_serial(r"iommu-probe: close-suite: done", args.timeout, mark)
+    text = vm.text()
+    (vm.out / "iommu-close-nodomain.txt").write_text("\n".join(line for line in text.splitlines() if "iommu" in line) + "\n")
+    if not done:
+        return False, f"iommu-probe did not finish nodomain suite within {args.timeout}s; see {vm.out / 'serial.log'}"
+    problems = []
+    m_nd = re.search(
+        r"iommu-probe: nodomain-close: reclaimed=(\w+) tries=(\d+) settle_polls=(\d+) ctrl_drift=(-?\d+) free_before=(\d+) free_after=(\d+) real_drift=(-?\d+) diff=(-?\d+) tol=(\d+)",
+        text,
+    )
+    if not m_nd:
+        problems.append("missing nodomain-close line")
+    else:
+        if m_nd.group(1) != "true":
+            problems.append(f"nodomain: frame not reclaimed on close after {m_nd.group(2)} tries")
+        if abs(int(m_nd.group(8))) > int(m_nd.group(9)):
+            problems.append(f"nodomain drift |diff={m_nd.group(8)}| > tol={m_nd.group(9)} (ctrl={m_nd.group(4)} real={m_nd.group(7)})")
+    st = [line for line in text.splitlines() if "iommu-probe: status-nodomain:" in line]
+    if not any("backend: none" in line for line in st):
+        problems.append("status-nodomain missing backend: none")
+    if any("pinned-forever:" in line for line in st):
+        problems.append("status-nodomain reports pinned-forever")
+    if any("domain " in line for line in st):
+        problems.append("status-nodomain still lists an open handle")
+    if problems:
+        return False, "; ".join(problems) + f"; see {vm.out}"
+    return True, f"nodomain close reclaimed in {m_nd.group(2)} tries (settle={m_nd.group(3)}), diff={m_nd.group(8)} (tol={m_nd.group(9)})"
 
 
 def test_hw_live(args, out):
@@ -17442,6 +17661,8 @@ def test_ifaddrs(vm, args):
 TESTS["ifaddrs"] = test_ifaddrs
 TESTS["dma-outside-grant"] = test_dma_outside_grant
 TESTS["driver-exit-quiet"] = test_driver_exit_quiet
+TESTS["iommu-close"] = test_iommu_close
+TESTS["iommu-close-nodomain"] = test_iommu_close_nodomain
 
 
 def test_media_decode(vm, args):
@@ -18342,10 +18563,16 @@ def main():
             elif name in ("rune-headless", "rune-term", "rune-term-signals"):
                 if not any(assignment.startswith("gpu=") for assignment in args.make):
                     make = ("gpu=no",)
-            elif name in ("iommu", "dma-outside-grant", "driver-exit-quiet"):
+            elif name in ("iommu", "dma-outside-grant", "driver-exit-quiet", "iommu-close", "iommu-close-nodomain"):
                 if not any(assignment.startswith("iommu=") for assignment in args.make):
-                    make = ("iommu=yes",) if name == "iommu" else ("iommu=test",)
-                if name != "driver-exit-quiet":
+                    make = (
+                        ("iommu=yes",)
+                        if name == "iommu"
+                        else ("iommu=test-off",)
+                        if name == "iommu-close-nodomain"
+                        else ("iommu=test",)
+                    )
+                if name not in ("driver-exit-quiet", "iommu-close-nodomain"):
                     run_args = argparse.Namespace(**{**vars(args), "trace": [*args.trace, *IOMMU_TRACE]})
             elif name == "seeded-keys":
                 if not any(assignment.startswith("rng=") for assignment in args.make):

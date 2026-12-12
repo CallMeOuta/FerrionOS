@@ -60,7 +60,7 @@ pub fn fmap(
     let fixed = map.flags.contains(MapFlags::MAP_FIXED)
         || map.flags.contains(MapFlags::MAP_FIXED_NOREPLACE);
 
-    super::reserve(slot)?;
+    let generation = super::reserve(slot)?;
     let mut pinned = None;
     let mut notify_files = UnmapVec::new();
     let mapped = {
@@ -104,15 +104,22 @@ pub fn fmap(
     let page = match mapped {
         Ok(page) => page,
         Err(err) => {
-            super::unreserve(slot);
+            super::unreserve(slot, generation);
             return Err(err);
         }
     };
     let base = pinned.expect("a successful mmap ran the grant closure");
-    match super::map(slot, base, count.get()) {
+    match super::map(slot, generation, base, count.get()) {
         Ok(_) => Ok(page.start_address().data()),
-        Err(err) => {
-            super::unpin(base, count.get());
+        Err(failure) => {
+            let err = match failure {
+                super::MapFailure::Unmapped(err) => {
+                    super::unpin(base, count.get());
+                    err
+                }
+                #[cfg(target_arch = "x86_64")]
+                super::MapFailure::Retained(err) => err,
+            };
             if let Ok(notify) = addr_space.munmap(PageSpan::new(page, count.get()), false, token) {
                 handle_notify_files(notify, token);
             }
