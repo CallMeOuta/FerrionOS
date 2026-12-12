@@ -34,6 +34,7 @@ SKIP_PATHS = {"scripts/naming-check.py", "scripts/naming-check.baseline.jsonl"}
 UPSTREAM_PATHS = [
     r"\.patch$",
     r"(^|/)recipes/.*/source/",
+    r"^bin/config\.sub$",
 ]
 
 LEGAL_LINES = [

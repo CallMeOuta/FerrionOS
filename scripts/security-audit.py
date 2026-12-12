@@ -7,6 +7,7 @@
 # `fail` line is missing from scripts/security-audit.baseline.jsonl. Run from the repository root.
 # Python standard library only.
 
+import hashlib
 import json
 import os
 import re
@@ -326,8 +327,10 @@ def check_sources(closures=(), repo_bin=None):
                 out.append(line("sources", str(cfg), "fail", f"cannot resolve closure: {detail}",
                                 "build the cookbook and check the filesystem config"))
     else:
-        paths = {p for p in recipes.rglob("recipe.toml")
+        recipe_index, all_recipes = discover_recipe_index(include_all=True)
+        paths = {p for p in all_recipes
                  if p.relative_to(recipes).parts[0] != "wip"}
+        paths.update(discover_config_named_wip_recipes(recipe_index))
     seen = set()
     while paths:
         if len(seen) >= MAX_CLOSURE_RECIPES:
@@ -384,11 +387,21 @@ def check_sources(closures=(), repo_bin=None):
                 out.append(line("sources", subject, "fail",
                                 f"path source does not resolve to a directory inside this repository: {source['path']}",
                                 f"point [source] path in {rel(path)} at a directory under this repository"))
-        elif use_closure and "same_as" in source:
-            paths.add(path.parent / source["same_as"] / "recipe.toml")
-            out.append(line("sources", subject, "info", f"shared source {source['same_as']}"))
+        elif "same_as" in source:
+            same_as_path = path.parent / source["same_as"] / "recipe.toml"
+            if use_closure or path.relative_to(recipes).parts[0] == "wip":
+                paths.add(same_as_path)
+            if use_closure:
+                out.append(line("sources", subject, "info", f"shared source {source['same_as']}"))
         elif use_closure:
             out.append(line("sources", subject, "info", "local source; no remote download"))
+        raw_script = "\n".join(
+            s for s in (source.get("script"), build.get("script")) if isinstance(s, str)
+        )
+        if re.search(r"wget\b.*gnu-config", raw_script):
+            out.append(line("sources", f"{subject}: config.sub", "fail",
+                            "recipe wgets config.sub directly instead of using GNU_CONFIG_GET",
+                            f"replace wget with GNU_CONFIG_GET in {rel(path)}"))
         lock_row = check_cargo_lock(path, subject, source, build)
         if lock_row is not None:
             out.append(lock_row)
@@ -414,9 +427,13 @@ def join_continued_lines(text):
     return joined
 
 
-def discover_recipe_index():
+def discover_recipe_index(include_all=False):
     recipe_index = {}
-    walk_q = deque([(ROOT / "recipes", 0)])
+    all_recipes = []
+    recipes_root = ROOT / "recipes"
+    if not recipes_root.is_dir():
+        return ({}, []) if include_all else {}
+    walk_q = deque([(recipes_root, 0)])
     walk_visited = 0
     while walk_q:
         cur, depth = walk_q.popleft()
@@ -426,6 +443,7 @@ def discover_recipe_index():
         rtoml = cur / "recipe.toml"
         if rtoml.is_file():
             recipe_index.setdefault(cur.name, []).append(rtoml)
+            all_recipes.append(rtoml)
             continue
         if depth >= 6:
             continue
@@ -441,9 +459,51 @@ def discover_recipe_index():
             walk_q.append((entry, depth + 1))
     resolved = {}
     for name, paths in recipe_index.items():
-        non_wip = [p for p in paths if p.relative_to(ROOT / "recipes").parts[0] != "wip"]
+        non_wip = [p for p in paths if p.relative_to(recipes_root).parts[0] != "wip"]
         resolved[name] = sorted(non_wip)[0] if non_wip else sorted(paths)[0]
+    if include_all:
+        return resolved, all_recipes
     return resolved
+
+
+def discover_config_named_wip_recipes(recipe_index):
+    cfg_root = ROOT / "config"
+    recipes_root = ROOT / "recipes"
+    if not cfg_root.is_dir():
+        return set()
+    wip_paths = set()
+    walk_q = deque([(cfg_root, 0)])
+    walk_visited = 0
+    while walk_q:
+        cur, depth = walk_q.popleft()
+        walk_visited += 1
+        if walk_visited > MAX_CLOSURE_RECIPES:
+            break
+        try:
+            dir_entries = sorted(cur.iterdir(), key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in dir_entries:
+            if entry.is_symlink():
+                continue
+            if entry.is_dir():
+                if depth < 6:
+                    walk_q.append((entry, depth + 1))
+                continue
+            if entry.suffix != ".toml":
+                continue
+            try:
+                cfg_data = tomllib.loads(entry.read_text())
+            except (OSError, tomllib.TOMLDecodeError):
+                continue
+            for pkg, rule in (cfg_data.get("packages", {}) or {}).items():
+                if rule == "ignore":
+                    continue
+                base = pkg.removeprefix("host:").split(".", 1)[0]
+                target = recipe_index.get(base)
+                if target is not None and target.relative_to(recipes_root).parts[0] == "wip":
+                    wip_paths.add(target)
+    return wip_paths
 
 
 def load_shipped_closure_paths():
@@ -708,8 +768,48 @@ DOWNLOAD_PINS = [
 ]
 
 
+def check_config_sub_pin():
+    script_rel = "src/cook/script.rs"
+    config_sub_rel = "bin/config.sub"
+    script_path = ROOT / script_rel
+    config_sub_path = ROOT / config_sub_rel
+    try:
+        script_text = script_path.read_text()
+    except OSError as err:
+        return line("downloads", "config.sub", "fail",
+                    f"cannot read {script_rel}: {err}",
+                    f"restore GNU_CONFIG_GET in {script_rel}")
+    if re.search(r"wget\b.*gnu-config", script_text):
+        return line("downloads", "config.sub", "fail",
+                    f"GNU_CONFIG_GET wgets gnu-config directly in {script_rel}",
+                    f"copy and verify {config_sub_rel} in {script_rel}")
+    m_fn = re.search(
+        r"function GNU_CONFIG_GET\s*\{(.*?)^\}",
+        script_text,
+        re.DOTALL | re.MULTILINE,
+    )
+    m = re.search(r'expected_sha256="([0-9a-f]{64})"', m_fn.group(1)) if m_fn else None
+    if not m:
+        return line("downloads", "config.sub", "fail",
+                    f"GNU_CONFIG_GET in {script_rel} is missing a 64-hex expected_sha256 pin",
+                    f"pin expected_sha256 in GNU_CONFIG_GET in {script_rel}")
+    expected = m.group(1)
+    if not config_sub_path.is_file():
+        return line("downloads", "config.sub", "fail",
+                    f"{config_sub_rel} is missing",
+                    f"commit pinned {config_sub_rel} matching {script_rel}")
+    actual = hashlib.sha256(config_sub_path.read_bytes()).hexdigest()
+    if actual != expected:
+        return line("downloads", "config.sub", "fail",
+                    f"{config_sub_rel} sha256 {actual} does not match {script_rel} pin {expected}",
+                    f"restore {config_sub_rel} or update expected_sha256 in {script_rel}")
+    return line("downloads", "config.sub", "pass",
+                f"pinned {config_sub_rel} matches sha256 in {script_rel}")
+
+
 def check_downloads():
     out = []
+    out.append(check_config_sub_pin())
     for subject, file, marker, note, fix in DOWNLOADS:
         try:
             text = (ROOT / file).read_text()

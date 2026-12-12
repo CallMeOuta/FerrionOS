@@ -12,7 +12,7 @@ FerrionOS's four core trees (`components/kernel`, `components/relibc`, `componen
 | Prebuilt cross toolchain (`PREFIX_BINARY=1`) | `https://static.redox-os.org/toolchain/` | `mk/prefix.mk` |
 | Prebuilt packages (`REPO_BINARY=1`, rule `binary`) | `https://static.redox-os.org/pkg` | `REMOTE_PKG_SOURCE` in `src/lib.rs` |
 | Layer cache for the Podman image | `docker.io/redoxos/redox-base-<host arch>` | `PODMAN_CACHE_PATH` in `mk/podman.mk` |
-| `config.sub` for autotools ports | `gitlab.redox-os.org/redox-os/gnu-config` | `GNU_CONFIG_GET` in `src/cook/script.rs` |
+| `config.sub` for autotools ports | Tracked at `bin/config.sub` from `gitlab.redox-os.org/redox-os/gnu-config` commit `ff53d915cadc22c1029c93e434c652e19b46355e` (GPL-3.0-or-later with Autoconf exception) | `GNU_CONFIG_GET` in `src/cook/script.rs` |
 | U-Boot images for ARM boards | `gitlab.redox-os.org/Ivan/redox_firmware` | `mk/qemu.mk` |
 | The checkout the bootstrap scripts clone | `gitlab.redox-os.org/redox-os/redox.git` | `boot()` in `native_bootstrap.sh` and `podman_bootstrap.sh` |
 | The `cookbook` package inside an image | The same repository | `recipes/other/cookbook/recipe.toml` |

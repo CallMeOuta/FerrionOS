@@ -82,7 +82,14 @@ function DYNAMIC_STATIC_INIT {
 }
 
 function GNU_CONFIG_GET {
-  wget -O "$1" "https://gitlab.redox-os.org/redox-os/gnu-config/-/raw/master/config.sub?inline=false"
+    local config_sub="${COOKBOOK_ROOT}/bin/config.sub"
+    local expected_sha256="4e2a6b07e5778d5e64745d32c371864e56495a659d114e3b8a2d63dc75b2408f"
+    if [ ! -f "${config_sub}" ]; then
+        echo "GNU_CONFIG_GET: missing ${config_sub}" >&2
+        return 1
+    fi
+    printf '%s  %s\n' "${expected_sha256}" "${config_sub}" | sha256sum --check --quiet || return 1
+    cp "${config_sub}" "$1"
 }
 
 function cookbook_crate_patch {

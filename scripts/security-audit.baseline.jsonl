@@ -224,7 +224,7 @@
 {"check": "sources", "subject": "recipes/demos/winit", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/demos/winit/recipe.toml"}
 {"check": "sources", "subject": "recipes/dev/autoconf", "status": "pass", "note": "tar source pinned by blake3", "fix": ""}
 {"check": "sources", "subject": "recipes/dev/automake", "status": "pass", "note": "tar source pinned by blake3", "fix": ""}
-{"check": "sources", "subject": "recipes/dev/binutils-gdb", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/dev/binutils-gdb/recipe.toml"}
+{"check": "sources", "subject": "recipes/dev/binutils-gdb", "status": "pass", "note": "git source pinned by rev", "fix": ""}
 {"check": "sources", "subject": "recipes/dev/cmake", "status": "pass", "note": "tar source pinned by blake3", "fix": ""}
 {"check": "sources", "subject": "recipes/dev/fontconfig", "status": "pass", "note": "tar source pinned by blake3", "fix": ""}
 {"check": "sources", "subject": "recipes/dev/gcc13", "status": "pass", "note": "git source pinned by rev", "fix": ""}
@@ -236,7 +236,7 @@
 {"check": "sources", "subject": "recipes/dev/hello-world-examples", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/dev/hello-world-examples/recipe.toml"}
 {"check": "sources", "subject": "recipes/dev/jq", "status": "pass", "note": "tar source pinned by blake3", "fix": ""}
 {"check": "sources", "subject": "recipes/dev/lci", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/dev/lci/recipe.toml"}
-{"check": "sources", "subject": "recipes/dev/libtool", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/dev/libtool/recipe.toml"}
+{"check": "sources", "subject": "recipes/dev/libtool", "status": "pass", "note": "git source pinned by rev", "fix": ""}
 {"check": "sources", "subject": "recipes/dev/llvm18", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/dev/llvm18/recipe.toml"}
 {"check": "sources", "subject": "recipes/dev/llvm21", "status": "pass", "note": "git source pinned by rev", "fix": ""}
 {"check": "sources", "subject": "recipes/dev/lua54", "status": "pass", "note": "tar source pinned by blake3", "fix": ""}
@@ -360,7 +360,7 @@
 {"check": "sources", "subject": "recipes/other/website", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/other/website/recipe.toml"}
 {"check": "sources", "subject": "recipes/sound/freepats", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/sound/freepats/recipe.toml"}
 {"check": "sources", "subject": "recipes/sound/rodioplay", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/sound/rodioplay/recipe.toml"}
-{"check": "sources", "subject": "recipes/sound/timidity", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/sound/timidity/recipe.toml"}
+{"check": "sources", "subject": "recipes/sound/timidity", "status": "pass", "note": "git source pinned by rev", "fix": ""}
 {"check": "sources", "subject": "recipes/terminal/bash", "status": "pass", "note": "tar source pinned by blake3", "fix": ""}
 {"check": "sources", "subject": "recipes/terminal/bash-completion", "status": "pass", "note": "tar source pinned by blake3", "fix": ""}
 {"check": "sources", "subject": "recipes/terminal/fish-shell", "status": "pass", "note": "git source pinned by rev", "fix": ""}
@@ -416,6 +416,39 @@
 {"check": "sources", "subject": "recipes/tui/pls", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/tui/pls/recipe.toml"}
 {"check": "sources", "subject": "recipes/tui/zoxide", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/tui/zoxide/recipe.toml"}
 {"check": "sources", "subject": "recipes/video/mpv", "status": "pass", "note": "git source pinned by rev", "fix": ""}
+{"check": "sources", "subject": "recipes/wip/archives/gzip", "status": "fail", "note": "tar source without blake3: any content is accepted", "fix": "add blake3 = \"<64-hex hash>\" to [source] in recipes/wip/archives/gzip/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/cosmic/cosmic-app-library", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/cosmic/cosmic-app-library/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/demos/ferris-says", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/demos/ferris-says/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/demos/mesa-demos", "status": "fail", "note": "tar source without blake3: any content is accepted", "fix": "add blake3 = \"<64-hex hash>\" to [source] in recipes/wip/demos/mesa-demos/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/demos/pipes-rs", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/demos/pipes-rs/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/demos/ratatui", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/demos/ratatui/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/demos/ratzilla", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/demos/ratzilla/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/demos/rsille", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/demos/rsille/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/demos/rust-cairo", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/demos/rust-cairo/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/demos/rust-cairo-demo", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/demos/rust-cairo-demo/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/demos/rusty-rain", "status": "fail", "note": "git source rev is not a full 40-hex commit: dac8154", "fix": "set rev = \"<40-hex commit>\" in [source] in recipes/wip/demos/rusty-rain/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/demos/simdjson-rs", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/demos/simdjson-rs/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/demos/spinners", "status": "fail", "note": "git source rev is not a full 40-hex commit: f4aa1ab", "fix": "set rev = \"<40-hex commit>\" in [source] in recipes/wip/demos/spinners/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/demos/taffy", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/demos/taffy/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/dev/build-system/meson", "status": "fail", "note": "git source rev is not a full 40-hex commit: 1.12.1", "fix": "set rev = \"<40-hex commit>\" in [source] in recipes/wip/dev/build-system/meson/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/dev/git-tools/lazygit", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/dev/git-tools/lazygit/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/dev/lang/go", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/dev/lang/go/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/dev/rust-tools/cbindgen", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/dev/rust-tools/cbindgen/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/dev/rust-tools/scriptisto", "status": "fail", "note": "git source rev is not a full 40-hex commit: 511875fe6", "fix": "set rev = \"<40-hex commit>\" in [source] in recipes/wip/dev/rust-tools/scriptisto/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/doc/mdbook", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/doc/mdbook/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/gnome/gimp", "status": "fail", "note": "tar source without blake3: any content is accepted", "fix": "add blake3 = \"<64-hex hash>\" to [source] in recipes/wip/gnome/gimp/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/libs/media/libavif", "status": "fail", "note": "git source rev is not a full 40-hex commit: v1.4.0", "fix": "set rev = \"<40-hex commit>\" in [source] in recipes/wip/libs/media/libavif/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/monitors/htop", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/monitors/htop/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/net/http/miniserve", "status": "fail", "note": "git source rev is not a full 40-hex commit: v0.35.0", "fix": "set rev = \"<40-hex commit>\" in [source] in recipes/wip/net/http/miniserve/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/net/onion-routing/arti", "status": "fail", "note": "git source rev is not a full 40-hex commit: arti-v2.7.0", "fix": "set rev = \"<40-hex commit>\" in [source] in recipes/wip/net/onion-routing/arti/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/net/security/yadb", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/net/security/yadb/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/vm/qemu", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/vm/qemu/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/wasm/wasmtime", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/wasm/wasmtime/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/wayland/iced-wayland", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/wayland/iced-wayland/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/wayland/libcosmic-wayland", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/wayland/libcosmic-wayland/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/wayland/winit-wayland", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/wayland/winit-wayland/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/web/servo", "status": "fail", "note": "git source without rev: it follows a branch", "fix": "add rev = \"<40-hex commit>\" to [source] in recipes/wip/web/servo/recipe.toml"}
+{"check": "sources", "subject": "recipes/wip/web/zola", "status": "fail", "note": "git source rev is not a full 40-hex commit: ffb8327", "fix": "set rev = \"<40-hex commit>\" in [source] in recipes/wip/web/zola/recipe.toml"}
 {"check": "downloads", "subject": "prebuilt package key", "status": "fail", "note": "the key that verifies prebuilt packages is downloaded with no pinned hash (mk/prefix.mk:187)", "fix": "check the key in to the repository or pin its sha256 with ch_download"}
 {"check": "downloads", "subject": "upstream Rust archives", "status": "fail", "note": "optional upstream compiler archives lack checksums (mk/prefix.mk:397, mk/prefix.mk:406, mk/prefix.mk:416, mk/prefix.mk:428)", "fix": "pin every archive before enabling PREFIX_USE_UPSTREAM_RUST_COMPILER"}
 {"check": "downloads", "subject": "virtiofsd", "status": "fail", "note": "optional host virtiofsd download follows a branch without a checksum (mk/virtiofs.mk:34)", "fix": "use a distribution's virtiofsd or pin the downloaded binary"}

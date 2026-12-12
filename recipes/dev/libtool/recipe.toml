@@ -4,6 +4,7 @@ description = "Tools for working with shared libraries"
 [source]
 git = "https://gitlab.redox-os.org/redox-os/libtool"
 branch = "v2.5.4-redox"
+rev = "95108dbce567d36c2c051fc4861da056b4235bfe"
 shallow_clone = true
 
 [build]

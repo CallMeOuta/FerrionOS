@@ -4,6 +4,7 @@ description = "GNU Binutils version of GDB debugger"
 [source]
 git = "https://gitlab.redox-os.org/redox-os/binutils-gdb"
 branch = "redox-2.43.1"
+rev = "6b9878dc383725297a3ce162f70337c97a457ceb"
 shallow_clone = true
 
 [build]

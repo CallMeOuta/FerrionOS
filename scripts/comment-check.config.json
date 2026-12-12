@@ -1,5 +1,6 @@
 {
   "skip": [
+    "^bin/config\\.sub$",
     "^scripts/virtgpu-layout/linux/",
     "^recipes/.*/source/",
     "^components/relibc/openlibm/",
