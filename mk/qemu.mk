@@ -189,6 +189,7 @@ endif
 else ifneq ($(shell od -An -j40 -N4 -tx1 "$(PFLASH0)" 2>/dev/null | tr -d '[:space:]'),5f465648)
 $(error PFLASH0 must contain UEFI firmware: "$(PFLASH0)")
 endif
+$(if $(PFLASH1),$(if $(filter 8d2bf1ff96768b4ca9852747075b4f50,$(shell od -An -j16 -N16 -tx1 "$(PFLASH1)" 2>/dev/null | tr -d '[:space:]')),,$(error PFLASH1 must be a UEFI variables template: "$(PFLASH1)")))
 endif
 endif
 
