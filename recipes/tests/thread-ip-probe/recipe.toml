@@ -1,0 +1,11 @@
+[package]
+description = "Checks that a thread's saved instruction pointer is validated: an out-of-range value from the register or address-space interface is refused and valid values are accepted"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie \
+    -o "${COOKBOOK_STAGE}/usr/bin/thread-ip-probe" "${COOKBOOK_RECIPE}/thread-ip-probe.c" ${LDFLAGS} -lpthread
+"""

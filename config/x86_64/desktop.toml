@@ -98,6 +98,7 @@ exec-sig-probe = {}
 exec-pending-sig-probe = {}
 pthread-sigmask-probe = {}
 pthread-create-fail-probe = {}
+thread-ip-probe = "source"
 rlimit-nofile-probe = {}
 handle-charge = "source"
 addrspace-release = "source"

@@ -330,6 +330,9 @@ reason = "In-OS test probe for system-call flag-register handling checks."
 [non_app.thread-regs-probe]
 reason = "In-OS test probe for thread register-handle isolation checks."
 
+[non_app.thread-ip-probe]
+reason = "In-OS test probe for thread instruction-pointer validation checks."
+
 [non_app.unhandled-excp-probe]
 reason = "In-OS test probe for unhandled thread exception process termination checks."
 

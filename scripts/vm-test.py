@@ -15895,6 +15895,50 @@ def test_thread_regs(vm, args):
     return True, "the register handle read and wrote only the thread's own user registers; kernel up, nothing on serial"
 
 
+def test_thread_ip(vm, args):
+    """Logs in as `user` and runs thread-ip-probe: a thread's instruction pointer cannot be set outside user space through the register handle or an address-space change, valid pointers are accepted, and a system call made anywhere in user space ends in user mode (use --config desktop)."""
+    start = vm.mark()
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, f"no serial login prompt within {args.timeout}s"
+    vm.type("user\n")
+    time.sleep(3)
+    since = vm.mark()
+    vm.type("bash -c 'thread-ip-probe; echo thread-ip-probe-exit-$?'\n")
+    found = vm.wait_serial(r"(?s)\n(.*?)thread-ip-probe-exit-(\d+)\s", 120, since)
+    output = found.group(1) if found else vm.text(since)
+    status = int(found.group(2)) if found else None
+    log = vm.out / "thread-ip-probe.txt"
+    log.write_text(f"exit {status}\n{output}\n")
+    problems = []
+    if status is None:
+        problems.append("thread-ip-probe did not exit within 120s")
+    elif status != 0:
+        problems.append(f"thread-ip-probe exit {status}")
+    uid = re.search(r"thread-ip-probe: uid=(\d+)", output)
+    if uid is None or int(uid.group(1)) == 0:
+        problems.append(f"uid {uid.group(1) if uid else 'missing'}")
+    cases = ('regs-refused', 'regs-valid', 'addrspace-refused', 'addrspace-valid', 'end')
+    missing = [c for c in cases if not re.search(rf"(?m)^thread-ip-probe: pass {re.escape(c)}\r?$", output)]
+    if missing:
+        problems.append(f"missing pass lines {missing}")
+    if "thread-ip-probe: FAIL" in output:
+        problems.append("FAIL line")
+    if not re.search(r"(?m)^thread-ip-probe: PASS\r?$", output):
+        problems.append("no PASS line")
+    if not problems:
+        mark = vm.mark()
+        vm.type("bash -c 'cat /scheme/sys/uname > /dev/null; echo thread-ip-probe-alive-$?'\n")
+        if not vm.wait_serial(r"thread-ip-probe-alive-0\s", 30, mark):
+            problems.append("no answer from the guest within 30s after the probe")
+    serial = vm.text(start)
+    for line in ("CS:    0000000000000008", "KERNEL PANIC", "Double fault", "OUT OF MEMORY"):
+        if line in serial:
+            problems.append(f"serial: {line}")
+    if problems:
+        return False, f"{'; '.join(problems)}; see {log}"
+    return True, "out-of-range thread instruction pointers were refused and valid ones accepted, and a system call at the top of user space ended in user mode; kernel up"
+
+
 def test_tiocsctty(vm, args):
     """Logs in as `user` and runs tiocsctty-probe through fenced_run: checks forkpty/login_tty (no extra setsid/ioctl in the child) and direct setsid + ioctl(TIOCSCTTY, 0) attach the controlling terminal with tcgetpgrp == pid == sid and ttyname matching ptsname."""
     if not vm.wait_serial(r"login: ", args.timeout):
@@ -16728,6 +16772,7 @@ TESTS["nvme-queue"] = test_nvme_queue
 TESTS["ring-wake"] = test_ring_wake
 TESTS["blocked-wait"] = test_blocked_wait
 TESTS["echo-fence"] = test_echo_fence
+TESTS["thread-ip"] = test_thread_ip
 TESTS["handle-charge"] = test_handle_charge
 TESTS["proc-handle-paths"] = test_proc_handle_paths
 TESTS["addrspace-release"] = test_addrspace_release
