@@ -438,11 +438,13 @@ macro_rules! interrupt {
                 swapgs_iff_ring3_fast!(),
                 "push rax",
                 push_scratch!(),
+                push_preserved!(),
 
                 // Call inner function with pointer to stack
                 "call {inner}",
 
                 // Restore all userspace registers
+                pop_preserved!(),
                 pop_scratch!(),
 
                 swapgs_iff_ring3_fast!(),
