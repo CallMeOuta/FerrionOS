@@ -4,10 +4,6 @@ blake3 = "a15b94fae03e87aba6fc6a27df3c98e610b85b0c7c0fc90248f07fdcb8816860"
 patches = [
     "01_redox.patch"
 ]
-script = """
-DYNAMIC_INIT
-autotools_recursive_regenerate
-"""
 
 [build]
 template = "custom"
@@ -16,6 +12,10 @@ dependencies = [
 ]
 script = """
 DYNAMIC_INIT
+rsync -a --delete "${COOKBOOK_SOURCE}/" source/
+(cd source && autotools_recursive_regenerate)
+COOKBOOK_CONFIGURE="${COOKBOOK_BUILD}/source/configure"
+CPPFLAGS+=" -ffile-prefix-map=${COOKBOOK_BUILD}/source=${COOKBOOK_SOURCE}"
 
 "${COOKBOOK_CONFIGURE}" "${COOKBOOK_CONFIGURE_FLAGS[@]}"
 "${COOKBOOK_MAKE}" -j "${COOKBOOK_MAKE_JOBS}"
