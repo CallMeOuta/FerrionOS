@@ -31,7 +31,129 @@ from loupe_view import (
 )
 
 NEGATIVE_POLL_ITERS = 20
-CONTEXT_SAMPLE_MAX = 12
+CONTEXT_PREFIX = "/tmp/lm-ctx"
+CONTEXT_LIMIT_S = 300
+CONTEXT_MAX_SNAPSHOTS = 400
+CONTEXT_MAX_ROWS = 32
+CONTEXT_INTERVAL_S = "0.2"
+CONTEXT_SAMPLER = r"""d=@PREFIX@
+limit=@LIMIT@
+cap=@CAP@
+rm -f "$d.log" "$d.snap" "$d.done"
+printf 'P %d\n' "$$" > "$d.log"
+chmod 644 "$d.log"
+end=$((SECONDS + limit))
+n=0
+i=0
+prev=-
+why=deadline
+while [ "$SECONDS" -lt "$end" ]; do
+  if [ -e "$d.stop" ]; then why=stop; break; fi
+  if [ "$n" -ge "$cap" ]; then why=cap; break; fi
+  i=$((i + 1))
+  cat /scheme/sys/context > "$d.snap" || { why=read; break; }
+  cur=
+  k=0
+  while read -r pid euid _ stat _ _ _ _ _ _ _ _ name; do
+    case $pid in ''|*[!0-9]*) continue ;; esac
+    case $stat in *Z*) continue ;; esac
+    case $name in *loupe*|*ferrion-run*|*glycin-*) ;; *) continue ;; esac
+    case $cur in *"<$pid>"*) continue ;; esac
+    if [ "$k" -ge @ROWS@ ]; then break; fi
+    k=$((k + 1))
+    cur="$cur<$pid> $euid ${name:0:120}"$'\n'
+  done < "$d.snap"
+  if [ "$cur" != "$prev" ]; then
+    n=$((n + 1))
+    printf 'S %d %d %d\n%s' "$n" "$i" "$SECONDS" "$cur" >> "$d.log"
+    prev=$cur
+  fi
+  sleep @INTERVAL@
+done
+if [ -e "$d.snap" ]; then
+  while read -r pid rest; do
+    if [ "$pid" = "$$" ]; then printf 'C %s\n' "$rest" >> "$d.log"; break; fi
+  done < "$d.snap"
+fi
+rm -f "$d.snap"
+printf 'E %s %d %d %d\n' "$why" "$n" "$i" "$SECONDS" >> "$d.log"
+: > "$d.done"
+"""
+
+
+def context_sampler_script():
+    return (
+        CONTEXT_SAMPLER.replace("@PREFIX@", CONTEXT_PREFIX)
+        .replace("@LIMIT@", str(CONTEXT_LIMIT_S))
+        .replace("@CAP@", str(CONTEXT_MAX_SNAPSHOTS))
+        .replace("@ROWS@", str(CONTEXT_MAX_ROWS))
+        .replace("@INTERVAL@", CONTEXT_INTERVAL_S)
+    )
+
+
+def parse_context_log(text):
+    log = {"pid": None, "snapshots": [], "cpu_row": None, "end": None}
+    for raw in text.splitlines():
+        line = raw.rstrip("\r")
+        m = re.match(r"^P (\d+)$", line)
+        if m:
+            log["pid"] = int(m.group(1))
+            continue
+        m = re.match(r"^S (\d+) (\d+) (\d+)$", line)
+        if m:
+            log["snapshots"].append({"iteration": int(m.group(2)), "second": int(m.group(3)), "rows": []})
+            continue
+        m = re.match(r"^<(\d+)> (\d+) (\S.*)$", line)
+        if m and log["snapshots"]:
+            log["snapshots"][-1]["rows"].append((int(m.group(1)), int(m.group(2)), m.group(3)))
+            continue
+        m = re.match(r"^C (.*)$", line)
+        if m:
+            log["cpu_row"] = m.group(1).strip()
+            continue
+        m = re.match(r"^E (\S+) (\d+) (\d+) (\d+)$", line)
+        if m:
+            log["end"] = {
+                "why": m.group(1),
+                "snapshots": int(m.group(2)),
+                "iterations": int(m.group(3)),
+                "second": int(m.group(4)),
+            }
+    return log
+
+
+def judge_nested(snapshots, uid):
+    obs = {
+        "snapshots": len(snapshots),
+        "saw_ctrl": False,
+        "saw_loupe": False,
+        "max_ferrion_run": 0,
+        "saw_loader": [],
+        "nested_snapshot": None,
+    }
+    for index, snap in enumerate(snapshots, 1):
+        mine = [(pid, name) for pid, euid, name in snap["rows"] if euid == uid]
+        names = [name for _, name in mine]
+        if any("pfr1-loupe-ctrl" in n for n in names):
+            obs["saw_ctrl"] = True
+        loupe_pids = [pid for pid, n in mine if "loupe" in n and "pfr1-loupe-" not in n]
+        run_pids = [pid for pid, n in mine if "ferrion-run" in n]
+        loader_pids = [pid for pid, n in mine if "glycin-" in n]
+        obs["saw_loupe"] = obs["saw_loupe"] or bool(loupe_pids)
+        obs["max_ferrion_run"] = max(obs["max_ferrion_run"], len(run_pids))
+        for n in names:
+            if "glycin-" in n and n not in obs["saw_loader"]:
+                obs["saw_loader"].append(n)
+        nested = any(
+            outer < viewer < inner < loader
+            for outer in run_pids
+            for viewer in loupe_pids
+            for inner in run_pids
+            for loader in loader_pids
+        )
+        if obs["nested_snapshot"] is None and nested:
+            obs["nested_snapshot"] = index
+    return obs
 
 
 def run_loupe_manifest(vm, args, helpers):
@@ -341,33 +463,43 @@ def run_loupe_manifest(vm, args, helpers):
         timeout=15,
     )
 
-    nested_obs = {
-        "saw_ctrl": False,
-        "saw_loupe": False,
-        "max_ferrion_run": 0,
-        "saw_loader": [],
-        "samples": 0,
-    }
+    sampler = {"started": False, "stopped": False, "client_pid": None, "log": None}
 
-    def sample_nested_contexts(tag):
-        if nested_obs["samples"] >= CONTEXT_SAMPLE_MAX:
+    def start_context_sampler():
+        script = base64.b64encode(context_sampler_script().encode("utf-8")).decode("ascii")
+        p = CONTEXT_PREFIX
+        rc_s, _ = run_user(
+            f"rm -f {p}.stop {p}.pid {p}.err && "
+            f"(sudo bash -c \"$(echo {script} | base64 -d)\" </dev/null >/dev/null 2>{p}.err & echo $! > {p}.pid)",
+            timeout=30,
+        )
+        sampler["started"] = rc_s == 0
+        if not sampler["started"]:
+            return False
+        rc_w, _ = run_user(
+            f"deadline=$((SECONDS+60)); until grep -q \"^S \" {p}.log 2>/dev/null || (( SECONDS >= deadline )); "
+            f"do sleep 0.1; done; grep -q \"^S \" {p}.log",
+            timeout=75,
+        )
+        if rc_w != 0:
+            _, err_txt = run_user(f"cat {p}.err 2>/dev/null || true", timeout=15)
+            record["context_sampler_err"] = err_txt
+        return rc_w == 0
+
+    def stop_context_sampler():
+        if not sampler["started"] or sampler["stopped"]:
             return
-        nested_obs["samples"] += 1
-        ctx_res = read_root_contexts(vm, tag, timeout=30)
-        if ctx_res is None:
-            return
-        rows, _ = ctx_res
-        user_rows = [r for r in rows if r.euid == user_uid]
-        if any("pfr1-loupe-ctrl" in r.name for r in user_rows):
-            nested_obs["saw_ctrl"] = True
-        if any("loupe" in r.name and "pfr1-loupe-" not in r.name for r in user_rows):
-            nested_obs["saw_loupe"] = True
-        fr_count = sum(1 for r in user_rows if "ferrion-run" in r.name)
-        if fr_count > nested_obs["max_ferrion_run"]:
-            nested_obs["max_ferrion_run"] = fr_count
-        for r in user_rows:
-            if "glycin-" in r.name and r.name not in nested_obs["saw_loader"]:
-                nested_obs["saw_loader"].append(r.name)
+        sampler["stopped"] = True
+        p = CONTEXT_PREFIX
+        rc_x, out_x = run_user(
+            f": > {p}.stop; deadline=$((SECONDS+30)); "
+            f"until [ -e {p}.done ] || (( SECONDS >= deadline )); do sleep 0.1; done; "
+            f"echo CTXPID=$(cat {p}.pid 2>/dev/null); cat {p}.log; [ -e {p}.done ]",
+            timeout=45,
+        )
+        m_pid = re.search(r"CTXPID=(\d+)", out_x or "")
+        sampler["client_pid"] = int(m_pid.group(1)) if m_pid else None
+        sampler["log"] = parse_context_log(out_x or "") if rc_x == 0 else None
 
     app_home_keyfile = "/home/user/.local/share/ferrion/apps/loupe/home/.config/glib-2.0/settings/keyfile"
     host_keyfile = "/home/user/.config/glib-2.0/settings/keyfile"
@@ -390,8 +522,6 @@ def run_loupe_manifest(vm, args, helpers):
         pixels = 0
         win_title = ""
         for poll in range(WINDOW_POLL_ITERS):
-            if fmt == "svg" and poll in (1, 3) and not nested_obs["saw_loader"]:
-                sample_nested_contexts(f"lm-svg-{poll}")
             wins = query_loupe_windows()
             if wins:
                 win_title = str(wins[0].get("title") or "")
@@ -417,7 +547,6 @@ def run_loupe_manifest(vm, args, helpers):
             record["formats"] = formats_results
             record["album_log"] = log_txt
             record["album_rc"] = rc_txt.strip()
-            record["nested_contexts"] = nested_obs
             save_record()
             return False, (
                 f"Sandboxed Loupe did not render {filename} ({fmt}): pixels={pixels}, "
@@ -446,26 +575,34 @@ def run_loupe_manifest(vm, args, helpers):
     mp24_env = "/tmp/lm-24mp.env"
     mp24_log = "/tmp/lm-24mp.log"
     mp24_rc = "/tmp/lm-24mp.rc"
-    t_mp24 = time.monotonic()
-    spawn_loupe(f"{mp24_dir}/large_24mp.png", mp24_env, mp24_log, mp24_rc)
     mp24_ms = None
     mp24_pixels = 0
-    for poll in range(MP24_POLL_ITERS):
-        if poll in (4, 10, 18, 28, 40) and not (
-            nested_obs["saw_ctrl"]
-            and nested_obs["saw_loupe"]
-            and nested_obs["max_ferrion_run"] >= 2
-            and nested_obs["saw_loader"]
-        ):
-            sample_nested_contexts(f"lm-24mp-{poll}")
-        wins = query_loupe_windows()
-        frame = vm.screenshot()
-        mp24_pixels = count_rgb_box(frame, MP24_RGB)
-        if wins and mp24_pixels >= MIN_IMAGE_PIXELS:
-            mp24_ms = round((time.monotonic() - t_mp24) * 1000, 1)
-            frame.save_png(vm.out / "loupe-24mp.png")
-            break
-        time.sleep(0.1)
+    try:
+        if not start_context_sampler():
+            record["nested_contexts"] = {"sampler": "did not start"}
+            save_record()
+            return False, f"context sampler did not start before the 24 MP spawn; see {vm.out}"
+        t_mp24 = time.monotonic()
+        spawn_loupe(f"{mp24_dir}/large_24mp.png", mp24_env, mp24_log, mp24_rc)
+        for poll in range(MP24_POLL_ITERS):
+            wins = query_loupe_windows()
+            frame = vm.screenshot()
+            mp24_pixels = count_rgb_box(frame, MP24_RGB)
+            if wins and mp24_pixels >= MIN_IMAGE_PIXELS:
+                mp24_ms = round((time.monotonic() - t_mp24) * 1000, 1)
+                frame.save_png(vm.out / "loupe-24mp.png")
+                break
+            time.sleep(0.1)
+    finally:
+        stop_context_sampler()
+    ctx_log = sampler["log"]
+    nested_obs = judge_nested(ctx_log["snapshots"] if ctx_log else [], user_uid)
+    nested_obs["sampler_end"] = ctx_log["end"] if ctx_log else None
+    nested_obs["sampler_cpu_row"] = ctx_log["cpu_row"] if ctx_log else None
+    sampler_pids = {pid for pid in (sampler["client_pid"], ctx_log["pid"] if ctx_log else None) if pid is not None}
+    ctx_after = read_root_contexts(vm, "lm-ctx-end", timeout=30)
+    left = sorted({r.pid for r in ctx_after[0] if r.pid in sampler_pids and "Z" not in r.stat}) if ctx_after else None
+    nested_obs["sampler_left"] = left
     _, mp24_log_txt = run_user(f"cat {mp24_log} 2>/dev/null || true", timeout=15)
     record["mp24"] = {
         "first_frame_ms": mp24_ms,
@@ -481,12 +618,18 @@ def run_loupe_manifest(vm, args, helpers):
         save_record()
         return False, f"Sandboxed Loupe did not close after 24 MP check; see {vm.out}"
 
+    if ctx_log is None or ctx_log["end"] is None or ctx_log["end"]["why"] != "stop":
+        save_record()
+        return False, f"context sampler did not end on its stop file: {nested_obs}; see {vm.out}"
+    if left is None or left:
+        save_record()
+        return False, f"context sampler left a process running or could not be checked (pids {left}): {nested_obs}; see {vm.out}"
     if not nested_obs["saw_ctrl"]:
         save_record()
-        return False, f"independent positive control pfr1-loupe-ctrl not seen in read_root_contexts: {nested_obs}; see {vm.out}"
-    if not nested_obs["saw_loupe"] or nested_obs["max_ferrion_run"] < 2 or not nested_obs["saw_loader"]:
+        return False, f"independent positive control pfr1-loupe-ctrl not seen by the context sampler: {nested_obs}; see {vm.out}"
+    if nested_obs["nested_snapshot"] is None:
         save_record()
-        return False, f"nested glycin loaders were not observed under ferrion-run in read_root_contexts: {nested_obs}; see {vm.out}"
+        return False, f"nested glycin loaders were not observed under ferrion-run by the context sampler: {nested_obs}; see {vm.out}"
 
     run_user(f"rm -f {app_home_keyfile} {host_keyfile}", timeout=15)
     green_env = "/tmp/lm-green.env"
@@ -710,6 +853,7 @@ def run_loupe_manifest(vm, args, helpers):
         f"Loupe under installed manifest (display, files-pictures; GSK_RENDERER=cairo, gpu open gap): "
         f"8/8 formats paged via Right arrow (svg={svg_ms}ms), 24MP={mp24_ms}ms, "
         f"nested loaders observed ({nested_obs['saw_loader']}, ferrion-run={nested_obs['max_ferrion_run']}, "
+        f"snapshot {nested_obs['nested_snapshot']} of {nested_obs['snapshots']}, "
         f"ctrl=ok), show-properties persisted in app home (memory backend did not), "
         f"Documents/secret.png & secret.svg absent, nested ~/Documents 125 wider-than-parent, "
         f"no tcp/audio; see {vm.out}"
