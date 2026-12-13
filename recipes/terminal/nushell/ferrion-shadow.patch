@@ -1,0 +1,10 @@
+--- a/crates/nu-cmd-lang/build.rs
++++ b/crates/nu-cmd-lang/build.rs
+@@ -11,6 +11,7 @@
+     );
+     println!("cargo:rustc-env=NU_COMMIT_HASH={hash}");
+     shadow_rs::ShadowBuilder::builder()
++        .deny_const([shadow_rs::CARGO_METADATA, shadow_rs::CARGO_TREE].into())
+         .build()
+         .expect("shadow builder build should success");
+ }
