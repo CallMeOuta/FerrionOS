@@ -1808,6 +1808,10 @@ impl TransientContextHandle {
                 }
                 RegsKind::Int => {
                     let regs = unsafe { buf.read_exact::<IntRegisters>()? };
+                    #[cfg(target_arch = "x86_64")]
+                    if regs.rip >= crate::USER_END_OFFSET {
+                        return Err(Error::new(EINVAL));
+                    }
 
                     try_stop_context(context, token, |context, _| match context.regs_mut() {
                         None => {
@@ -1959,6 +1963,9 @@ impl TransientContextHandle {
                 let addrspace_fd = iter.next().ok_or(Error::new(EINVAL))??;
                 let sp = iter.next().ok_or(Error::new(EINVAL))??;
                 let ip = iter.next().ok_or(Error::new(EINVAL))??;
+                if ip >= crate::USER_END_OFFSET {
+                    return Err(Error::new(EINVAL));
+                }
                 let arg1 = iter.next().transpose()?;
 
                 with_scheme_number(

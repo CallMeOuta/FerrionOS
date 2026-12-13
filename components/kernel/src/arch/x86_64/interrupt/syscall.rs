@@ -191,6 +191,8 @@ pub unsafe extern "C" fn syscall_instruction() {
     "
     .p2align 4
 2:
+    shl QWORD PTR [rsp], 16
+    sar QWORD PTR [rsp], 16
     xor rcx, rcx
     xor r11, r11
     iretq
