@@ -50,8 +50,11 @@ pub unsafe fn init() {
         // at all in 64-bit mode), RF (not used yet, but DR breakpoints would remain enabled both in
         // user and kernel mode), VM8086 (not used at all), and VIF/VIP (system-level status flags?).
 
-        let mask_critical =
-            RFlags::FLAGS_DF | RFlags::FLAGS_IF | RFlags::FLAGS_TF | RFlags::FLAGS_AC;
+        let mask_critical = RFlags::FLAGS_DF
+            | RFlags::FLAGS_IF
+            | RFlags::FLAGS_TF
+            | RFlags::FLAGS_AC
+            | RFlags::FLAGS_NT;
         let mask_other = RFlags::FLAGS_CF
             | RFlags::FLAGS_PF
             | RFlags::FLAGS_AF
@@ -201,11 +204,6 @@ pub unsafe extern "C" fn syscall_instruction() {
     pop_preserved!(),
     pop_scratch!(),
     "swapgs;",
-    // IRETQ with the nested-task flag set raises #GP in long mode, and FMASK leaves that flag as
-    // the user set it. The frame's RFLAGS still carries it back.
-    "pushfq;",
-    "and QWORD PTR [rsp], ~0x4000;",
-    "popfq;",
     "iretq;",
     "
     .globl __syscall_instruction_end
