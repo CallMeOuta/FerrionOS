@@ -15851,6 +15851,50 @@ def test_syscall_flags(vm, args):
     return True, "a program's own flag settings could not make the kernel fail across system calls; the program kept its flags, kernel up, nothing on serial"
 
 
+def test_thread_regs(vm, args):
+    """Logs in as `user` and runs thread-regs-probe: a thread's register handle reads and writes only that thread's own user registers, whatever stopped the thread (use --config desktop)."""
+    start = vm.mark()
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, f"no serial login prompt within {args.timeout}s"
+    vm.type("user\n")
+    time.sleep(3)
+    since = vm.mark()
+    vm.type("bash -c 'thread-regs-probe; echo thread-regs-probe-exit-$?'\n")
+    found = vm.wait_serial(r"(?s)\n(.*?)thread-regs-probe-exit-(\d+)\s", 120, since)
+    output = found.group(1) if found else vm.text(since)
+    status = int(found.group(2)) if found else None
+    log = vm.out / "thread-regs-probe.txt"
+    log.write_text(f"exit {status}\n{output}\n")
+    problems = []
+    if status is None:
+        problems.append("thread-regs-probe did not exit within 120s")
+    elif status != 0:
+        problems.append(f"thread-regs-probe exit {status}")
+    uid = re.search(r"thread-regs-probe: uid=(\d+)", output)
+    if uid is None or int(uid.group(1)) == 0:
+        problems.append(f"uid {uid.group(1) if uid else 'missing'}")
+    cases = ('read', 'write')
+    missing = [c for c in cases if not re.search(rf"(?m)^thread-regs-probe: pass {re.escape(c)}\r?$", output)]
+    if missing:
+        problems.append(f"missing pass lines {missing}")
+    if "thread-regs-probe: FAIL" in output:
+        problems.append("FAIL line")
+    if not re.search(r"(?m)^thread-regs-probe: PASS\r?$", output):
+        problems.append("no PASS line")
+    if not problems:
+        mark = vm.mark()
+        vm.type("bash -c 'cat /scheme/sys/uname > /dev/null; echo thread-regs-probe-alive-$?'\n")
+        if not vm.wait_serial(r"thread-regs-probe-alive-0\s", 30, mark):
+            problems.append("no answer from the guest within 30s after the probe")
+    serial = vm.text(start)
+    for line in ("CS:    0000000000000008", "KERNEL PANIC", "Double fault", "OUT OF MEMORY", "UNHANDLED EXCEPTION"):
+        if line in serial:
+            problems.append(f"serial: {line}")
+    if problems:
+        return False, f"{'; '.join(problems)}; see {log}"
+    return True, "the register handle read and wrote only the thread's own user registers; kernel up, nothing on serial"
+
+
 def test_tiocsctty(vm, args):
     """Logs in as `user` and runs tiocsctty-probe through fenced_run: checks forkpty/login_tty (no extra setsid/ioctl in the child) and direct setsid + ioctl(TIOCSCTTY, 0) attach the controlling terminal with tcgetpgrp == pid == sid and ttyname matching ptsname."""
     if not vm.wait_serial(r"login: ", args.timeout):
@@ -16690,6 +16734,7 @@ TESTS["addrspace-release"] = test_addrspace_release
 TESTS["init-reap"] = test_init_reap
 TESTS["float-switch"] = test_float_switch
 TESTS["float-control"] = test_float_control
+TESTS["thread-regs"] = test_thread_regs
 TESTS["syscall-flags"] = test_syscall_flags
 
 
