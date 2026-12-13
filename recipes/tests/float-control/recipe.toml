@@ -1,0 +1,11 @@
+[package]
+description = "Checks that regs/float accepts a legitimate MXCSR and refuses one with bits the CPU does not define"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie \
+    -o "${COOKBOOK_STAGE}/usr/bin/float-control" "${COOKBOOK_RECIPE}/float-control.c" ${LDFLAGS}
+"""

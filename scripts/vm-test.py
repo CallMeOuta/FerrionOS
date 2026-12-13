@@ -15788,6 +15788,13 @@ def test_float_switch(vm, args):
     return fp_fault_probe(vm, args, "float-switch", ("control", "switch", "preempt", "exit"))
 
 
+def test_float_control(vm, args):
+    """Checks, as user holding handles only to its own threads, that regs/float accepts and applies
+    a legitimate MXCSR and refuses with EINVAL any MXCSR with bits the CPU does not define, for a
+    thread blocked in a system call and for one stopped while running (use --config desktop)."""
+    return fp_fault_probe(vm, args, "float-control", ("valid", "blocked", "preempted"))
+
+
 def test_init_reap(vm, args):
     """Checks, as user, that init collects exited processes whose parents have exited, whichever of the two exits first, and that a process keeps its own child's exit status when its parent exits (use --config desktop)."""
     ok, note = user_probe(
@@ -16638,6 +16645,7 @@ TESTS["proc-handle-paths"] = test_proc_handle_paths
 TESTS["addrspace-release"] = test_addrspace_release
 TESTS["init-reap"] = test_init_reap
 TESTS["float-switch"] = test_float_switch
+TESTS["float-control"] = test_float_control
 
 
 PASSWD_HASH_MIN_MEM_KIB = 65536
