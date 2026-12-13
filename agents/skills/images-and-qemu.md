@@ -30,7 +30,8 @@ The image is `build/<arch>/<config>/harddrive.img`. `make mount` mounts it at `b
 - `kvm=no`: emulates the CPU instead of using KVM, for a host without `/dev/kvm`.
 - `net=no` removes the network card. `net=redir` forwards host port 8022 to the guest's 22 and 8080 to its 80.
 - `live=yes` boots `redox-live.iso`, which `make live` builds, instead of the hard-drive image.
-- Further QEMU flags go in the `QEMUFLAGS` environment variable. On the make command line, `QEMUFLAGS=` replaces every flag the makefile adds.
+- Use a complete OVMF ROM on x86_64 or a supported UEFI flash image. See [UEFI firmware](../../book/src/running-vm.md#uefi-firmware). Remove the old `uefi` setting. Missing firmware stops the launch.
+- Further QEMU flags go in the `QEMUFLAGS` environment variable. A command-line replacement would suppress the firmware flags, so make refuses it. Check the `firmware` list in each runner result for the paths, digests, machine and accelerator used at each start.
 
 The accounts come from `config/dev-accounts.toml`, which every config meant for QEMU work includes: `user` with an empty password, and `root` with the password `password`.
 

@@ -10,9 +10,11 @@ Status: accepted
 
 ### QEMU defaults
 
-- On aarch64, `uefi` defaults to `yes` with a live image: U-Boot sets up no framebuffer and FerrionOS cannot set one up itself.
+- On x86_64 and aarch64 `virt`, make requires UEFI firmware. A missing ROM and flash fallback must stop the launch because the default PC firmware can silently take a different boot path. AArch64 still defaults to a live image. The Raspberry Pi board keeps its separate first stage.
+- A complete x86_64 OVMF ROM starts with the system NV data volume. Its length gives the start of the code volume, which has an `_FVH` signature at offset 40. Check those fields even for a renamed file. This distinguishes the ROM from either half of a split image. It does not authenticate firmware.
 - When `ARCH` differs from the host's architecture, `kvm` defaults to `no`, unless the caller or an earlier branch set it.
-- `QEMU_ON_WINDOWS=1` is for WSL2: make runs the Windows `qemu.exe`, with the disk at a Windows path and the serial console on standard input and output.
+- Make refuses `QEMU_ON_WINDOWS=1` until the Windows launcher can use verified UEFI paths.
+- A complete ROM needs no writable firmware file. For writable flash, the VM test runner copies the template into each guest's private directory. Its result records the firmware paths, hashes, machine and accelerator per launch.
 - `QEMU_BASE_DIR` is the directory above the QEMU binary on `PATH`, where the firmware files that came with that QEMU are looked up.
 - With `redoxer=yes`, the guest reports its result through the `isa-debug-exit` device: exit code 51 is success and 53 failure.
 - Venus and vhost-user devices need the guest's RAM shared with the host renderer or `virtiofsd`, and the NUMA memory device must be exactly as large as `-m`; one memory backend serves every share.
@@ -42,7 +44,7 @@ Status: accepted
 
 ## Where
 
-- `mk/qemu.mk`: `QEMU_BASE_DIR`, `uefi`, `kvm`, `QEMU_ON_WINDOWS`, `redoxer`, the `share`/Venus memory backend, `net=redir`, `disk=ata`, `rng`
+- `mk/qemu.mk`: `QEMU_BASE_DIR`, `FIRMWARE`, `FW_VARS`, `kvm`, `QEMU_ON_WINDOWS`, `redoxer`, the `share`/Venus memory backend, `net=redir`, `disk=ata`, `rng`
 - `mk/ch.mk`: `CH_VERSION`, `CH_FIRMWARE_VERSION`, `ch_download`, `ch-check`, `ch`, `ch-shutdown`, `CH_TAP`, `CH_PASST_SOCK`
 - `mk/virtiofs.mk`: `VIRTIOFSD`, `VIRTIOFS_RUN`
 - `scripts/virtiofs-run.sh`, `scripts/passt-run.sh`, `scripts/ch-tap-setup.sh`, `scripts/network-boot.sh`

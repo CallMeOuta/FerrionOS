@@ -218,7 +218,6 @@ All recipe targets also support multiple recipe entries by separating each recip
 - `make qemu gpu=virtio` - Start QEMU with the VirtIO GPU driver.
 - `make qemu audio=no` - Start QEMU without a sound device.
 - `make qemu usb=no` - Start QEMU without the xHCI USB controller.
-- `make qemu uefi=no` - Boot without the UEFI firmware, which is the default on x86_64 and aarch64. On x86_64 this is a BIOS boot, which shows the menu of the bootloader.
 - `make qemu live=yes` - Boot the live image `redox-live.iso` instead of `harddrive.img`. The bootloader loads the live image whole into memory.
 - `make qemu disk=nvme` - Boot FerrionOS from a NVMe interface (high-performance SSD emulation). This is the default, except for the `raspi3bp` board.
 - `make qemu disk=usb` - Boot FerrionOS from a virtual USB device.

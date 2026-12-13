@@ -33,7 +33,6 @@ The options of `make qemu` are make variables. `mk/qemu.mk` defines them and is 
 | `gpu=no` | No window. The serial console in the terminal is the only console. |
 | `gpu=virtio` | A VirtIO display device instead of the standard VGA device. `gpu=virtio-gl` adds rendering on the host and needs QEMU's GTK and OpenGL modules. |
 | `kvm=no` | Emulates the CPU instead of using KVM, for a host without `/dev/kvm`. |
-| `uefi=no` | Boots through BIOS instead of UEFI. The boot is then not quiet. |
 | `live=yes` | Boots `redox-live.iso`, which `make live` builds, instead of the hard-drive image. |
 | `disk=virtio` | Attaches the image as a VirtIO disk. The default is NVMe; `ata`, `usb` and `cdrom` exist as well. |
 | `net=no` | No network card. The default is an e1000 card on QEMU's user-mode network; `net=virtio` and `net=rtl8139` choose another card. |
@@ -46,7 +45,7 @@ The options of `make qemu` are make variables. `mk/qemu.mk` defines them and is 
 
 Options can be combined, for example `make qemu gpu=no net=redir`. To set one permanently, put it in the `.config` file ([Configuration Settings](./configuration-settings.md)).
 
-Further QEMU flags go into the `QEMUFLAGS` environment variable. On the make command line, `QEMUFLAGS=` replaces every flag that the makefile adds.
+Put extra QEMU flags in the `QEMUFLAGS` environment variable. The makefile rejects a command-line replacement because it would remove the required firmware flags.
 
 With the image built, `make -n qemu` prints the QEMU command line that `make qemu` would run. Use it to start the image by hand or with another front end.
 
@@ -55,11 +54,14 @@ With the image built, `make -n qemu` prints the QEMU command line that `make qem
 On x86_64, `make qemu` boots through UEFI and looks for the firmware in these places, in this order:
 
 1. `/usr/share/ovmf/OVMF.fd`
-2. `/usr/share/OVMF/OVMF_CODE.fd`
-3. `/usr/share/edk2/x64/OVMF.4m.fd`, where Arch-based distributions install it
-4. `edk2-x86_64-code.fd` in `/usr/share/qemu` or in the `share/qemu` directory beside the QEMU binary
+2. `/usr/share/edk2/x64/OVMF.4m.fd`, where Arch-based distributions install it
+3. `edk2-x86_64-code.fd` as read-only flash in `/usr/share/qemu` or the `share/qemu` directory under the QEMU installation
 
-When it finds none, QEMU boots the image through BIOS without a message. The sign is the bootloader's menu, which then appears on every boot. Install your distribution's UEFI firmware package for QEMU, which is usually named `ovmf` or `edk2-ovmf`, and check that one of these files exists.
+When firmware is missing, `make` stops before starting QEMU. Install your distribution's `ovmf` or `edk2-ovmf` package, or set `FIRMWARE` to a complete OVMF ROM. A code-only flash image cannot serve as that ROM. Remove the old `uefi` setting, including an explicit `yes`. Forwarding QEMU to Windows with `QEMU_ON_WINDOWS=1` is unavailable until UEFI boot there is verified.
+
+Set `PFLASH0`, and `PFLASH1` for variables, to use split OVMF flash instead of the ROM.
+
+For split flash on x86_64 and RISC-V, `FW_VARS` selects the writable copy of the firmware variable store. It defaults to `fw_vars.bin` in the build directory. Use separate paths for concurrent interactive guests. The VM test runner gives each guest a fresh copy.
 
 ## Using the Emulation
 
@@ -85,7 +87,7 @@ See [Trying Out FerrionOS](./trying-out-redox.md) for things to try.
 
 ## VirtualBox Instructions
 
-`make virtualbox` creates a VirtualBox virtual machine named `FerrionOS` from the image and starts it. FerrionOS has not verified this path.
+`make virtualbox` creates a VirtualBox virtual machine named `FerrionOS` from the image and selects 64-bit EFI before starting it. FerrionOS has not verified this path.
 
 The target is defined in `mk/virtualbox.mk`. It deletes an existing virtual machine of that name, then sets up 2048 MB of memory, 32 MB of video memory, nested paging, a PS/2 keyboard and mouse, an Intel HDA audio controller, no USB, an 82540EM network card on NAT, and a SATA controller with the image converted to `harddrive.vdi`.
 

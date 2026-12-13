@@ -120,6 +120,7 @@ import argparse
 import base64
 import contextlib
 import enum
+import hashlib
 import json
 import os
 import re
@@ -268,19 +269,57 @@ def command_output(command):
 SETTING = "vm-test-setting:"
 
 
+@dataclass(frozen=True)
+class Firmware:
+    rom: str
+    code: str
+    template: str
+    machine: str
+    accelerator: str
+
+    def prepare(self, out, scratch):
+        options = [f"FIRMWARE={self.rom}" if self.rom else f"PFLASH0={self.code}"]
+        variables = None
+        if self.template:
+            variables = scratch / "fw_vars.bin"
+            shutil.copyfile(ROOT / self.template, variables)
+            options.extend((f"PFLASH1={self.template}", f"FW_VARS={variables}"))
+        return options, self.record(out, variables)
+
+    def record(self, out, variables=None):
+        entry = {"out": str(out), "machine": self.machine, "accelerator": self.accelerator}
+        for name, path in (("FIRMWARE", self.rom), ("PFLASH0", self.code), ("PFLASH1", self.template),
+                           ("FW_VARS", variables)):
+            if path:
+                digest = hashlib.sha256()
+                with (ROOT / path).open("rb") as source:
+                    while chunk := source.read(1024 * 1024):
+                        digest.update(chunk)
+                entry[name] = {"path": str(path), "sha256": digest.hexdigest()}
+        if variables and entry["PFLASH1"]["sha256"] != entry["FW_VARS"]["sha256"]:
+            raise RuntimeError("UEFI variables differ from the template before launch")
+        return entry
+
+
 def qemu_settings(args, make=()):
     """Ask make so .config, environment and command-line overrides agree with the boot."""
     # Each value carries a prefix, so a line a makefile prints with $(info ...) is never taken for one.
-    rule = (f'vm-test-settings: ; @printf "{SETTING}%s\\n" '
-            '"$(QEMU)" "$(gpu)" "$(QEMU_VK_DRIVER_FILES)" "$(QEMU_RENDER_NODE)"')
+    rule = (f'.PHONY: vm-test-settings\nvm-test-settings: ; @printf "{SETTING}%s\\n" '
+            '"$(QEMU)" "$(gpu)" "$(QEMU_VK_DRIVER_FILES)" "$(QEMU_RENDER_NODE)" '
+            '"$(FIRMWARE)" "$(PFLASH0)" "$(PFLASH1)" "$(qemu_machine)" "$(qemu_accel)"')
     command = ["make", "-s", "--no-print-directory", "--eval", rule, "vm-test-settings",
                f"ARCH={args.arch}", f"CONFIG_NAME={args.config}", *args.make, *make]
     result = subprocess.run(command, cwd=ROOT, env=dict(os.environ, CI="1", COOKBOOK_LOGS="true"),
                             capture_output=True, text=True, timeout=30)
     lines = [line[len(SETTING):] for line in result.stdout.splitlines() if line.startswith(SETTING)]
-    if result.returncode or len(lines) != 4:
+    if result.returncode and "*** UEFI firmware needed but not found." in result.stderr:
+        raise Blocked("UEFI firmware needed but not found")
+    if result.returncode or len(lines) != 9:
         raise RuntimeError(f"cannot read QEMU settings: {result.stdout}{result.stderr}")
-    return shlex.split(lines[0]), lines[1], lines[2], lines[3]
+    firmware = Firmware(*lines[4:])
+    if not (firmware.rom or firmware.code):
+        raise RuntimeError("vm-test requires a UEFI ROM or flash firmware")
+    return shlex.split(lines[0]), lines[1], lines[2], lines[3], firmware
 
 
 def boot_render_node():
@@ -600,7 +639,7 @@ class VM:
             sys.exit(f"vm-test: {mount_dir.relative_to(ROOT)} exists, so the image is mounted or was left "
                      f"mounted; run `make unmount ARCH={args.arch} CONFIG_NAME={args.config}` when it is free")
         self.out = out
-        qemu, gpu, vk_driver_files, render_node = qemu_settings(args, make)
+        qemu, gpu, vk_driver_files, render_node, firmware = qemu_settings(args, make)
         require_3d_host(qemu, gpu, args.arch)
         self.is_3d = gpu in ("venus", "virtio-gl")
         if gpu == "venus":
@@ -653,6 +692,8 @@ class VM:
                 node = render_node or boot_render_node()
                 if node:
                     command.append("QEMU_RENDER_NODE=" + node)
+            options, record = firmware.prepare(out, self.scratch)
+            command.extend(options)
             self.start = time.monotonic()
             self.log = open(out / "serial.log", "wb")
             self._stack.callback(self.log.close)
@@ -666,6 +707,7 @@ class VM:
             self._stack.callback(self._close_sockets)
             self.proc = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=subprocess.STDOUT, start_new_session=True)
+            FIRMWARE_RUNS.append(record)
             self._stack.callback(self._stop_qemu)
             self.reader.start()
             self.monitor = self._connect_monitor()
@@ -2012,6 +2054,7 @@ def test_exec_handles(vm, args):
 
 KERNEL_FAULT_RE = re.compile(r"(?m)^CS:[ \t]+0000000000000008[ \t]*\r?$|KERNEL PANIC: |Double fault[ \t]*\r?$")
 KERNEL_FAULTS = []
+FIRMWARE_RUNS = []
 
 
 def count_kernel_faults(text):
@@ -5281,7 +5324,10 @@ def run_bootloader_edid(args, out):
     """Boots OVMF with UEFI EDID fixtures via uefi-edid-shim and checks vesad framebuffer size on quiet boots."""
     from bootloader_edid import run_bootloader_edid as check
 
-    return check(args, out, ROOT)
+    firmware = qemu_settings(args)[-1]
+    if not firmware.rom:
+        raise RuntimeError("bootloader-edid requires a complete OVMF ROM")
+    return check(args, out, ROOT, Firmware(str(ROOT / firmware.rom), "", "", "q35", "kvm"), FIRMWARE_RUNS)
 
 
 def run_display_connectors(args, out):
@@ -19069,8 +19115,8 @@ def main():
     for assignment in args.make:
         if not re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", assignment):
             parser.error("--make requires VAR=VALUE, not a make target or option")
-        if assignment.split("=", 1)[0] in ("QEMUFLAGS", "QEMU_DISPLAY", "ARCH", "CONFIG_NAME", "BUILD"):
-            parser.error("use --arch, --config and --trace; the harness controls QEMUFLAGS, QEMU_DISPLAY and BUILD")
+        if assignment.split("=", 1)[0] in ("QEMUFLAGS", "QEMU_DISPLAY", "ARCH", "CONFIG_NAME", "BUILD", "FW_VARS"):
+            parser.error("use --arch, --config and --trace. The harness controls QEMUFLAGS, QEMU_DISPLAY, BUILD and FW_VARS")
     out_root = args.out or ROOT / "build" / "vm-test" / args.arch / args.config
     import net_lab
     need_lab = args.lab or any(name in net_lab.LAB_TESTS for name in args.tests)
@@ -19084,7 +19130,7 @@ def main():
                     out.mkdir(parents=True, exist_ok=True)
                     result = {"test": name, "run": run, "verdict": "BLOCKED", "note": str(error), "host": {},
                               "make": list(args.make), "capture_sources": [], "last_capture_source": None,
-                              "trace_events": list(args.trace), "trace_lines": 0}
+                              "trace_events": list(args.trace), "trace_lines": 0, "firmware": []}
                     (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
                     print(f"BLOCKED {name} {run}/{args.repeat}: {error}", flush=True)
             sys.exit(2)
@@ -19114,6 +19160,7 @@ def main():
             make = ()
             run_args = args
             KERNEL_FAULTS.clear()
+            FIRMWARE_RUNS.clear()
             if name in ("gpu-context", "gpu-submit"):
                 if not any(assignment.startswith("gpu=") for assignment in args.make):
                     make = ("gpu=venus",)
@@ -19162,7 +19209,7 @@ def main():
                     make = ("gpu=venus",)
                 run_args = argparse.Namespace(**{**vars(args), "trace": [*args.trace, *GL_EXACT_VENUS_TRACE]})
             try:
-                qemu, gpu, vk_driver_files, render_node = qemu_settings(args, make)
+                qemu, gpu, vk_driver_files, render_node, _ = qemu_settings(args, make)
                 if name == "hw-live":
                     host = {"system": sys.platform, "qemu": command_output([*qemu, "--version"])}
                 else:
@@ -19206,7 +19253,7 @@ def main():
             blocked += verdict == "BLOCKED"
             result = {"test": name, "run": run, "verdict": verdict, "note": note, "host": host,
                       "make": [*args.make, *make], "capture_sources": captures, "last_capture_source": last_capture,
-                      "trace_events": run_args.trace, "trace_lines": trace_lines}
+                      "trace_events": run_args.trace, "trace_lines": trace_lines, "firmware": FIRMWARE_RUNS}
             if interrupted is not None:
                 result["signal"] = interrupted.signum
                 result["signal_name"] = interrupted.signal_name

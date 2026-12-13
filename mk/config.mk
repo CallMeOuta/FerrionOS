@@ -246,6 +246,7 @@ else
 	export GNU_TARGET=$(ARCH)-unknown-redox
 endif
 BUILD=build/$(ARCH)/$(CONFIG_NAME)
+FW_VARS?=$(BUILD)/fw_vars.bin
 MOUNT_DIR=$(BUILD)/filesystem
 FSTOOLS=build/fstools
 INSTALLER=$(FSTOOLS)/bin/redox_installer

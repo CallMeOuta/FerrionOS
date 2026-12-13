@@ -18,7 +18,7 @@ The repository's [`docs/testing.md`](https://github.com/CallMeOuta/FerrionOS/blo
 
 ## Checking a Boot From Outside
 
-`scripts/vm-test.py` boots an image through `make qemu` and checks it the way a person would: it watches the screen, reads the serial console and types on it. Every run boots with QEMU's `-snapshot` option, so the image stays unchanged, and a run never starts a build. Run it from the FerrionOS directory. Without arguments it lists its tests and options.
+`scripts/vm-test.py` boots an image through `make qemu` and checks it the way a person would. It watches the screen, reads the serial console and types on it. The runner asks `make` for the [UEFI firmware](./running-vm.md#uefi-firmware). Normal boots keep QEMU's `-snapshot` option. Checks that need persistent writes use private media, and a run never starts a build. Each guest with writable firmware variables starts with a fresh copy of the template. Run the script from the FerrionOS directory. Without arguments it lists its tests and options.
 
 - `scripts/vm-test.py boot` checks the quiet boot: only the black screen, the splash and the graphical login appear, and the login arrives within the timeout.
 - `scripts/vm-test.py shells` logs in as `user` on the serial console and runs a command in each shell that the x86_64 desktop image offers.
@@ -32,7 +32,7 @@ Useful options:
 | `--timeout <seconds>` | How long a step may take. The default is 60. |
 | `--make VAR=VALUE` | An extra variable for `make qemu`, such as `net=no`. It can be repeated. |
 
-Each run prints one line, `PASS` or `FAIL`, with the screens it saw and their times. The exit code is 1 when a run fails. The screenshots and the serial log of each run are in `build/vm-test/<arch>/<config>/<test>-<run>/`.
+Each run prints a verdict. The exit code is 1 when a run fails, and 2 when the host lacks a prerequisite such as UEFI firmware. The screenshots and serial log are in `build/vm-test/<arch>/<config>/<test>-<run>/`. The `firmware` list in `result.json` records each launch in order, including restarts. Each entry gives the output directory, machine, accelerator and the paths and SHA-256 digests of the selected firmware files. The digest of a writable copy describes its contents before the guest starts.
 
 ## The Security Audit
 

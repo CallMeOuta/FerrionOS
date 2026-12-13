@@ -180,7 +180,6 @@ netboot?=<yes|no>
 kvm?=<yes|no>
 bridge?=<host-bridge>
 gpu?=<no|vga|ramfb|multi|virtio|virtio-sdl|virtio-gl>
-uefi?=<yes|no>
 gdb?=<yes|nonblock|no>
 live?=<yes|no>
 usb?=<yes|no>
@@ -197,7 +196,7 @@ QEMUFLAGS?=<extra-qemu-flags>
 - `net`: `no` removes the network card. `redir` uses the e1000 card and forwards the host ports 8022 and 8080 to the ports 22 and 80 of FerrionOS.
 - `netboot=yes` starts iPXE (`/usr/lib/ipxe/ipxe-amd64.efi` on the host), with the build directory served over TFTP and `redox.ipxe` as the boot file.
 - `bridge` attaches the network card to the host bridge that it names.
-- `uefi=no` boots without the UEFI firmware.
+- QEMU requires [UEFI firmware](./running-vm.md#uefi-firmware). Remove the old `uefi` setting from `.config`.
 - `live=yes` boots `redox-live.iso` instead of `harddrive.img`.
 - `usb=no` leaves out the xHCI USB controller.
 - `serial=no` leaves out the serial port and connects the debug console (I/O port 0x402) to the terminal instead.
@@ -205,7 +204,7 @@ QEMUFLAGS?=<extra-qemu-flags>
 - `iommu=test` is `iommu=yes` with two of QEMU's test devices behind the IOMMU: `iommu-testdev`, which writes a pattern by DMA where it is told, and `edu`. The IOMMU checks of `scripts/vm-test.py` use it.
 - `gdb=yes` starts the GDB server of QEMU and halts the virtual machine until a debugger connects, and `gdb=nonblock` does not halt it.
 - `qemu_serial_logfile` names a file that also receives the serial console.
-- `QEMUFLAGS` holds extra QEMU flags. Set it in `.config` or in the environment: your value replaces the default value, and the makefile appends its own flags to it. On the `make` command line, `QEMUFLAGS=` replaces every flag that the makefile adds.
+- Set `QEMUFLAGS` in `.config` or the environment for extra QEMU options. The makefile appends the required launch flags. It refuses a command-line replacement.
 
 The default values depend on `ARCH`, and `mk/qemu.mk` fixes some options for some CPU architectures.
 

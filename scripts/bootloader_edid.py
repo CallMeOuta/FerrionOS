@@ -12,11 +12,6 @@ import time
 
 EDID_BLOCK_SIZE = 128
 MAX_GPT_ENTRIES = 128
-OVMF_CANDIDATES = (
-    "/usr/share/edk2/x64/OVMF.4m.fd",
-    "/usr/share/ovmf/OVMF.fd",
-    "/usr/share/OVMF/OVMF_CODE.fd",
-)
 VESAD_RE = re.compile(r"vesad:\s+(\d+)x(\d+)\s+stride\s+(\d+)[^\r\n]*\r?\n")
 BOOT_LINE_RE = re.compile(r"Output 0,\s+preferred:.*chosen:.*")
 ESP_TYPE_GUID = bytes([
@@ -130,13 +125,6 @@ def find_esp_offset(image: Path) -> int:
     raise RuntimeError(f"no EFI System Partition found in {image}")
 
 
-def find_ovmf() -> str:
-    for path in OVMF_CANDIDATES:
-        if Path(path).exists():
-            return path
-    raise RuntimeError("OVMF firmware not found")
-
-
 def prepare_image(
     src_image: Path,
     shim_efi: Path,
@@ -166,9 +154,10 @@ def boot_case(
     vgamem_mb: int,
     timeout_s: float,
     serial_out: Path,
+    firmware,
+    runs: list,
     press_key: bool = False,
 ) -> dict:
-    ovmf = find_ovmf()
     cmd = [
         "qemu-system-x86_64",
         "-machine", "q35",
@@ -176,7 +165,7 @@ def boot_case(
         "-cpu", "host",
         "-smp", "4",
         "-m", "2048",
-        "-bios", ovmf,
+        "-bios", firmware.rom,
         "-display", "none",
         "-nic", "none",
         "-vga", "std",
@@ -186,7 +175,9 @@ def boot_case(
         "-serial", "stdio",
         "-monitor", "none",
     ]
+    record = firmware.record(serial_out.parent)
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    runs.append(record)
     deadline = time.monotonic() + timeout_s
     buf = bytearray()
     sent_key = False
@@ -322,7 +313,7 @@ def build_cases(root: Path) -> list[dict]:
     ]
 
 
-def run_bootloader_edid(args, out: Path, root: Path):
+def run_bootloader_edid(args, out: Path, root: Path, firmware, runs: list):
     if args.arch != "x86_64":
         return False, "bootloader-edid requires x86_64"
     shim = root / "build/uefi-edid-shim/uefi-edid-shim.efi"
@@ -347,6 +338,8 @@ def run_bootloader_edid(args, out: Path, root: Path):
                 case["vgamem_mb"],
                 min(float(args.timeout), 45.0),
                 case_dir / "serial.log",
+                firmware,
+                runs,
             )
             img_copy.unlink(missing_ok=True)
             ok = res["vesad"] == case["expected"] and res["quiet_boot_line"]

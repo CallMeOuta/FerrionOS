@@ -20,19 +20,49 @@ VGA_SUPPORTED=no
 QEMU_PATH?=$(shell command -v $(QEMU))
 QEMU_BASE_DIR?=$(shell if [ $(QEMU_PATH) ]; then realpath $$(dirname $(QEMU_PATH))/..; fi)
 
+QEMU_LAUNCH_GOALS := qemu qemu-deps vm-test-settings
+ifneq ($(origin QEMU_LAUNCH_GOALS),file)
+$(error QEMU_LAUNCH_GOALS is internal to make. Remove the override)
+endif
+ifeq ($(filter default undefined,$(origin MAKECMDGOALS)),)
+$(error MAKECMDGOALS is internal to make. Remove the override)
+endif
+override qemu_goals:=$(or $(MAKECMDGOALS),$(.DEFAULT_GOAL))
+ifneq ($(filter $(QEMU_LAUNCH_GOALS) virtualbox ci-os-test,$(qemu_goals)),)
+ifneq ($(origin uefi),undefined)
+$(error The uefi setting was removed. Omit it to boot with UEFI)
+endif
+endif
+ifneq ($(filter $(QEMU_LAUNCH_GOALS),$(qemu_goals)),)
+ifeq ($(QEMU_ON_WINDOWS),1)
+$(error QEMU_ON_WINDOWS=1 is unsupported until Windows UEFI boot is verified)
+endif
+ifneq ($(strip $(filter -bios --bios -pflash --pflash,$(QEMUFLAGS)) $(findstring if=pflash,$(QEMUFLAGS)) $(foreach key,firmware= pflash0= pflash1=,$(findstring $(key),$(QEMUFLAGS) $(QEMU_MACHINE)))),)
+$(error Select UEFI firmware through make instead of QEMUFLAGS or QEMU_MACHINE)
+endif
+ifneq ($(origin FIRMWARE),undefined)
+ifeq ($(strip $(FIRMWARE)),)
+$(error FIRMWARE is empty. Omit it for automatic UEFI selection)
+endif
+endif
+ifneq ($(filter command environment,$(firstword $(origin PFLASH0))),)
+ifeq ($(strip $(PFLASH0)),)
+$(error PFLASH0 is empty. Omit it for automatic UEFI selection)
+endif
+endif
+endif
+
 ifeq ($(ARCH),x86_64)
 	gpu?=vga
-	uefi?=yes
 	VGA_SUPPORTED=yes
 	QEMU_ARCH=x86_64
 	QEMU_MACHINE?=q35
 	QEMU_CPU?=core2duo
 	QEMU_SMP?=4
 	QEMU_MEM?=2048
-	ifeq ($(uefi),yes)
-		FIRMWARE=$(firstword \
+	ifeq ($(origin PFLASH0),undefined)
+		FIRMWARE?=$(firstword \
 			$(wildcard /usr/share/ovmf/OVMF.fd) \
-			$(wildcard /usr/share/OVMF/OVMF_CODE.fd) \
 			$(wildcard /usr/share/edk2/x64/OVMF.4m.fd) \
 		)
 		ifeq ($(FIRMWARE),)
@@ -46,7 +76,6 @@ ifeq ($(ARCH),x86_64)
 		QEMUFLAGS+=-device qemu-xhci
 	endif
 else ifeq ($(ARCH),aarch64)
-	uefi?=yes
 	live?=yes
 	gpu?=ramfb
 	QEMU_ARCH=aarch64
@@ -68,20 +97,15 @@ else ifeq ($(ARCH),aarch64)
 			QEMUFLAGS+=-usb -device usb-kbd -device usb-tablet
 		endif
 	else
-		ifeq ($(uefi),yes)
-			FIRMWARE=$(firstword \
-				$(wildcard /usr/share/AAVMF/AAVMF_CODE.fd) \
-				$(wildcard /usr/share/edk2/aarch64/QEMU_EFI.fd) \
+		FIRMWARE?=$(firstword \
+			$(wildcard /usr/share/AAVMF/AAVMF_CODE.fd) \
+			$(wildcard /usr/share/edk2/aarch64/QEMU_EFI.fd) \
+		)
+		ifeq ($(FIRMWARE),)
+			PFLASH0=$(firstword \
+				$(wildcard /usr/share/qemu/edk2-aarch64-code.fd) \
+				$(wildcard $(QEMU_BASE_DIR)/share/qemu/edk2-aarch64-code.fd) \
 			)
-			ifeq ($(FIRMWARE),)
-				PFLASH0=$(firstword \
-					$(wildcard /usr/share/qemu/edk2-aarch64-code.fd) \
-					$(wildcard $(QEMU_BASE_DIR)/share/qemu/edk2-aarch64-code.fd) \
-				)
-				PFLASH0_NEEDED=yes
-			endif
-		else
-			FIRMWARE=$(BUILD)/qemu_uboot.rom
 		endif
 		ifneq ($(usb),no)
 			QEMUFLAGS+=-device qemu-xhci -device usb-kbd -device usb-tablet
@@ -108,14 +132,12 @@ else ifeq ($(ARCH),riscv64gc)
 		$(wildcard /usr/share/qemu/edk2-riscv-code.fd) \
 		$(wildcard $(QEMU_BASE_DIR)/share/qemu/edk2-riscv-code.fd) \
 	)
-	PFLASH0_NEEDED=yes
 	PFLASH1=$(firstword \
 		$(wildcard /usr/share/qemu-efi-riscv64/RISCV_VIRT_VARS.fd) \
 		$(wildcard /usr/share/edk2/riscv/RISCV_VIRT_VARS.fd) \
 		$(wildcard /usr/share/qemu/edk2-riscv-vars.fd) \
 		$(wildcard $(QEMU_BASE_DIR)/share/qemu/edk2-riscv-vars.fd) \
 	)
-	PFLASH1_NEEDED=yes
 	ifneq ($(usb),no)
 		QEMUFLAGS+=-device qemu-xhci -device usb-kbd -device usb-tablet
 	endif
@@ -124,6 +146,51 @@ $(error Unsupported ARCH for QEMU "$(ARCH)"))
 endif
 
 QEMUFLAGS+=-smp $(QEMU_SMP) -m $(QEMU_MEM)
+
+ifneq ($(filter $(QEMU_LAUNCH_GOALS),$(qemu_goals)),)
+ifneq ($(filter command override,$(origin QEMUFLAGS)),)
+$(error QEMUFLAGS cannot override the UEFI launch flags)
+endif
+ifneq ($(and $(FIRMWARE),$(strip $(PFLASH0) $(PFLASH1))),)
+$(error Cannot combine a UEFI ROM with pflash)
+endif
+ifeq ($(ARCH),riscv64gc)
+ifeq ($(strip $(PFLASH0)),)
+$(error UEFI firmware needed but not found)
+endif
+ifeq ($(strip $(PFLASH1)),)
+$(error UEFI variables needed but not found)
+endif
+else ifeq ($(strip $(FIRMWARE) $(PFLASH0)),)
+ifneq ($(ARCH)/$(BOARD),aarch64/raspi3bp)
+$(error UEFI firmware needed but not found)
+endif
+endif
+ifneq ($(PFLASH1),)
+ifeq ($(strip $(FW_VARS)),)
+$(error FW_VARS must name a writable copy)
+endif
+ifneq ($(shell test "$(FW_VARS)" -ef "$(PFLASH0)" || test "$(FW_VARS)" -ef "$(PFLASH1)" || echo separate),separate)
+$(error FW_VARS must be separate from the firmware and template)
+endif
+endif
+override qemu_check_file = $(if $(shell test -f "$($(1))" && test -s "$($(1))" && test -r "$($(1))" && echo yes),,$(error Missing, empty or unreadable UEFI file $(1)="$($(1))"))
+$(foreach setting,FIRMWARE PFLASH0 PFLASH1,$(if $($(setting)),$(call qemu_check_file,$(setting))))
+ifeq ($(ARCH),x86_64)
+ifneq ($(FIRMWARE),)
+override ovmf_nv_guid:=$(shell od -An -j16 -N16 -tx1 "$(FIRMWARE)" 2>/dev/null | tr -d '[:space:]')
+ifneq ($(ovmf_nv_guid),8d2bf1ff96768b4ca9852747075b4f50)
+$(error FIRMWARE must be a complete OVMF ROM with a variable store: "$(FIRMWARE)")
+endif
+override ovmf_nv_size:=$(shell od -An -j32 -N8 -tu8 "$(FIRMWARE)")
+ifneq ($(shell od -An -j$$(( $(ovmf_nv_size) + 40 )) -N4 -tx1 "$(FIRMWARE)" 2>/dev/null | tr -d '[:space:]'),5f465648)
+$(error FIRMWARE lacks the OVMF code volume: "$(FIRMWARE)")
+endif
+else ifneq ($(shell od -An -j40 -N4 -tx1 "$(PFLASH0)" 2>/dev/null | tr -d '[:space:]'),5f465648)
+$(error PFLASH0 must contain UEFI firmware: "$(PFLASH0)")
+endif
+endif
+endif
 
 ifneq ($(ARCH),$(HOST_ARCH))
 	kvm?=no
@@ -177,19 +244,18 @@ endif
 # iommu=test adds QEMU's test devices behind the same IOMMU: iommu-testdev, which writes a
 # pattern by DMA where it is told, and edu, which raises an interrupt on request. iommu=test-nocm
 # turns caching-mode off; iommu=test-off attaches the test devices with no IOMMU.
+override qemu_machine=$(QEMU_MACHINE)$(if $(filter yes test test-nocm,$(iommu)),$(comma)kernel-irqchip=split)
+QEMUFLAGS+=-machine $(qemu_machine)
 ifeq ($(iommu),yes)
-	QEMUFLAGS+=-machine $(QEMU_MACHINE),kernel-irqchip=split -device intel-iommu,intremap=on,caching-mode=on
+	QEMUFLAGS+=-device intel-iommu,intremap=on,caching-mode=on
 else ifeq ($(iommu),test)
-	QEMUFLAGS+=-machine $(QEMU_MACHINE),kernel-irqchip=split -device intel-iommu,intremap=on,caching-mode=on
+	QEMUFLAGS+=-device intel-iommu,intremap=on,caching-mode=on
 	QEMUFLAGS+=-device iommu-testdev -device edu
 else ifeq ($(iommu),test-nocm)
-	QEMUFLAGS+=-machine $(QEMU_MACHINE),kernel-irqchip=split -device intel-iommu,intremap=on,caching-mode=off
+	QEMUFLAGS+=-device intel-iommu,intremap=on,caching-mode=off
 	QEMUFLAGS+=-device iommu-testdev -device edu
 else ifeq ($(iommu),test-off)
-	QEMUFLAGS+=-machine $(QEMU_MACHINE)
 	QEMUFLAGS+=-device iommu-testdev -device edu
-else
-	QEMUFLAGS+=-machine $(QEMU_MACHINE)
 endif
 
 # virtio-fs shares (share=...): the list is parsed in mk/virtiofs.mk.
@@ -331,11 +397,13 @@ else ifeq ($(gdb),nonblock)
 	QEMUFLAGS+=-d cpu_reset -s
 endif
 
+override qemu_accel=tcg
 ifeq ($(UNAME),Linux)
 	ifneq ($(kvm),no)
 		ifeq ($(QEMU_ON_WINDOWS),1)
 			QEMUFLAGS+=-accel whpx,kernel-irqchip=off -cpu Broadwell,x2apic=off
 		else
+			override qemu_accel=kvm
 			ifeq ($(gpu),venus)
 				ifneq ($(shell grep -m1 -w GenuineIntel /proc/cpuinfo 2>/dev/null),)
 					QEMUFLAGS+=-accel kvm,honor-guest-pat=on -cpu host
@@ -353,6 +421,7 @@ endif
 
 ifeq ($(UNAME),Darwin)
     ifneq ($(kvm),no)
+        override qemu_accel=hvf
         QEMUFLAGS+=-accel hvf -cpu max
     else
         QEMUFLAGS+=-cpu $(QEMU_CPU)
@@ -364,7 +433,7 @@ ifneq ($(PFLASH0),)
 endif
 
 ifneq ($(PFLASH1),)
-	QEMUFLAGS+=-drive if=pflash,format=raw,unit=1,file=$(BUILD)/fw_vars.bin
+	QEMUFLAGS+=-drive if=pflash,format=raw,unit=1,file=$(FW_VARS)
 endif
 
 .PHONY: qemu-deps
@@ -386,17 +455,13 @@ qemu-deps:$(QEMU_KERNEL)
 qemu-deps: $(PFLASH0)
 
 ifneq ($(PFLASH1),)
-qemu-deps: $(BUILD)/fw_vars.bin
+qemu-deps: $(FW_VARS)
 
-.PRECIOUS: $(BUILD)/fw_vars.bin
-$(BUILD)/fw_vars.bin: $(PFLASH1)
+.PRECIOUS: $(FW_VARS)
+$(FW_VARS): $(PFLASH1)
 	cp "$<" "$@"
 	chmod +w "$@"
 endif
-
-qemu-deps:
-	$(if $(PFLASH0_NEEDED),$(if $(PFLASH0),,$(error UEFI firmware needed but not found)),)
-	$(if $(PFLASH1_NEEDED),$(if $(PFLASH1),,$(error UEFI variables needed but not found)),)
 
 $(EXTRA_DISK):
 	truncate -s 1g $@
@@ -408,9 +473,6 @@ $(WINDOWS_DISK): $(BUILD)/harddrive.img
 
 $(BUILD)/raspi3bp_uboot.rom:
 	wget -O $@ https://gitlab.redox-os.org/Ivan/redox_firmware/-/raw/main/platform/raspberry_pi/rpi3/u-boot-rpi-3-b-plus.bin
-
-$(BUILD)/qemu_uboot.rom:
-	wget -O $@ https://gitlab.redox-os.org/Ivan/redox_firmware/-/raw/main/platform/qemu/qemu_arm64/u-boot-qemu-arm64.bin
 
 ifeq ($(gpu),venus)
 QEMU_VENUS_WRAPPER=python3 -I scripts/qemu-venus-icd.py --render-node "$(QEMU_RENDER_NODE)" --vk-driver-files "$(QEMU_VK_DRIVER_FILES)" --display "$(QEMU_DISPLAY)" --

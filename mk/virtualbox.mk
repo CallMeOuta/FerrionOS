@@ -15,7 +15,7 @@ virtualbox: $(BUILD)/harddrive.img
 	echo "Create VM"
 	$(VBM) createvm --name FerrionOS --register
 	echo "Set Configuration"
-	$(VBM) modifyvm FerrionOS --memory 2048
+	$(VBM) modifyvm FerrionOS --memory 2048 --firmware efi64
 	$(VBM) modifyvm FerrionOS --vram 32
 	if [ "$(net)" != "no" ]; \
 	then \
