@@ -11,6 +11,20 @@ use x86::msr;
 
 const ST_RESERVED: u128 = 0xFFFF_FFFF_FFFF_0000_0000_0000_0000_0000;
 
+fn mxcsr_feature_mask() -> u32 {
+    static MASK: Once<u32> = Once::new();
+    *MASK.call_once(|| {
+        #[repr(C, align(16))]
+        struct FxsaveArea([u8; 512]);
+        let mut area = FxsaveArea([0; 512]);
+        unsafe {
+            core::arch::asm!("fxsave64 [{}]", in(reg) area.0.as_mut_ptr());
+        }
+        let mask = u32::from_ne_bytes([area.0[28], area.0[29], area.0[30], area.0[31]]);
+        if mask == 0 { 0xFFBF } else { mask }
+    })
+}
+
 #[cfg(cpu_feature_never = "xsave")]
 pub const KFX_ALIGN: usize = 16;
 
@@ -116,10 +130,14 @@ impl super::Context {
         regs
     }
 
-    pub fn set_fx_regs(&mut self, mut new: FloatRegisters) {
+    pub fn set_fx_regs(&mut self, mut new: FloatRegisters) -> Result<()> {
+        if new.mxcsr & !mxcsr_feature_mask() != 0 {
+            return Err(Error::new(EINVAL));
+        }
         {
             let old = unsafe { &*(self.kfx.as_ptr().cast::<FloatRegisters>()) };
             new._reserved = old._reserved;
+            new.mxcsr_mask = old.mxcsr_mask;
             let old_st = new.st_space;
             let mut new_st = new.st_space;
             for (new_st, old_st) in new_st.iter_mut().zip(&old_st) {
@@ -134,6 +152,7 @@ impl super::Context {
         unsafe {
             self.kfx.as_mut_ptr().cast::<FloatRegisters>().write(new);
         }
+        Ok(())
     }
 
     pub fn set_userspace_io_allowed(&mut self, allowed: bool) {

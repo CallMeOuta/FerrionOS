@@ -1798,6 +1798,9 @@ impl TransientContextHandle {
 
                         // Ignore the rare case of floating point
                         // registers being uninitiated
+                        #[cfg(target_arch = "x86_64")]
+                        context.set_fx_regs(regs)?;
+                        #[cfg(not(target_arch = "x86_64"))]
                         context.set_fx_regs(regs);
 
                         Ok(size_of::<FloatRegisters>())
