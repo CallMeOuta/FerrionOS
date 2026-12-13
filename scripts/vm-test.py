@@ -15723,6 +15723,71 @@ def test_addrspace_release(vm, args):
     return True, "address spaces released in every case as user; kernel up, clean-up counters and free frames restored, nothing on serial"
 
 
+FP_KERNEL_FAULT_RE = re.compile(r"CS:[ \t]+0000000000000008\b|KERNEL PANIC: |Double fault")
+
+
+def fp_fault_probe(vm, args, probe, passes, timeout=180):
+    """Runs a floating-point hardening probe as `user`. Passes when it exits 0, prints
+    `<probe>: pass <name>` for each name in `passes` and `<probe>: PASS`, and the serial log shows
+    no exception taken in kernel mode (a register dump with CS 0x8), kernel panic or double fault
+    while it ran. Exceptions taken in user mode are expected and do not count. When the probe does
+    not finish, a kernel-mode fault line on serial is reported as such; without one the result is
+    inconclusive, with the heartbeat count before and after a further 15 s, so a slow guest that
+    still ticks is told apart from one that stopped."""
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, f"no serial login prompt within {args.timeout}s"
+    vm.type("user\n")
+    time.sleep(3)
+    since = vm.mark()
+    vm.type(f"bash -c '{probe}; echo {probe}-exit-$?'\n")
+    found = vm.wait_serial(rf"(?s)\n(.*?){probe}-exit-(\d+)\s", timeout, since)
+    status = int(found.group(2)) if found else None
+    ticks = (0, 0)
+    if status is None:
+        tick_re = rf"{probe}: tick \d+"
+        before = len(re.findall(tick_re, vm.text(since)))
+        time.sleep(15)
+        ticks = (before, len(re.findall(tick_re, vm.text(since))))
+    serial = vm.text(since)
+    output = found.group(1) if found else serial
+    log = vm.out / f"{probe}.txt"
+    log.write_text(f"exit {status}\n{serial}\n")
+    armed = re.findall(rf"{probe}: arming (\S+)", serial)
+    last_armed = armed[-1] if armed else None
+    fault = FP_KERNEL_FAULT_RE.search(serial)
+    if fault is not None:
+        return False, (
+            f"kernel-mode fault while {probe} ran (serial: {fault.group(0)!r}; "
+            f"last case armed: {last_armed}); see {log}"
+        )
+    if status is None:
+        state = "still advancing, slow guest" if ticks[1] > ticks[0] else "stopped"
+        return False, (
+            f"{probe} did not exit within {timeout}s and no kernel-mode fault was printed; last case "
+            f"armed: {last_armed}; heartbeat {ticks[0]} -> {ticks[1]} ticks over 15 s ({state}); "
+            f"inconclusive; see {log}"
+        )
+    missing = [name for name in passes if f"{probe}: pass {name}" not in output]
+    if (
+        status != 0
+        or f"{probe}: FAIL" in output
+        or f"{probe}: SETUP" in output
+        or missing
+        or not re.search(rf"{probe}: PASS\r?\n", output)
+    ):
+        return False, f"{probe} failed (exit {status}, missing {missing}); see {log}"
+    detail = ", ".join(f"pass {name}" for name in passes)
+    return True, f"{probe} as user: {detail}; no kernel-mode fault on serial"
+
+
+def test_float_switch(vm, args):
+    """Checks, as user with no handles, that floating-point state a program leaves behind is never
+    raised as an exception in kernel mode, across blocking calls, preemption and the end of the
+    program, and that the x87 control word and MXCSR a program sets survive blocking calls
+    (use --config desktop)."""
+    return fp_fault_probe(vm, args, "float-switch", ("control", "switch", "preempt", "exit"))
+
+
 def test_init_reap(vm, args):
     """Checks, as user, that init collects exited processes whose parents have exited, whichever of the two exits first, and that a process keeps its own child's exit status when its parent exits (use --config desktop)."""
     ok, note = user_probe(
@@ -16572,6 +16637,7 @@ TESTS["handle-charge"] = test_handle_charge
 TESTS["proc-handle-paths"] = test_proc_handle_paths
 TESTS["addrspace-release"] = test_addrspace_release
 TESTS["init-reap"] = test_init_reap
+TESTS["float-switch"] = test_float_switch
 
 
 PASSWD_HASH_MIN_MEM_KIB = 65536

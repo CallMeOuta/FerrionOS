@@ -108,6 +108,9 @@ reason = "Base command-line file search utilities."
 [non_app.fish-shell]
 reason = "Command-line shell."
 
+[non_app.float-switch]
+reason = "In-OS test probe that checks floating-point state a program leaves behind never raises an exception in kernel mode."
+
 [non_app.forcekill-wakeup-probe]
 reason = "In-OS test probe for force-kill wake-up checks."
 

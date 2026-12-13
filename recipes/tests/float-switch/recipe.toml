@@ -1,0 +1,11 @@
+[package]
+description = "Checks that floating-point state a program leaves behind never raises an exception in kernel mode, and that the control words a program sets survive system calls"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie \
+    -o "${COOKBOOK_STAGE}/usr/bin/float-switch" "${COOKBOOK_RECIPE}/float-switch.c" ${LDFLAGS}
+"""
