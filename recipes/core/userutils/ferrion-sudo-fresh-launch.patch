@@ -1,0 +1,2582 @@
+FerrionOS change to upstream userutils (MIT license, kept), made against upstream commit 641a5aa81574db79d883151bc3438d3e59f90b88 after the existing recipe patches.
+
+The sudo daemon launches each authorized sudo command in a fresh child process with a fixed PATH, allowlisted environment, close-by-list descriptor hygiene, bounded launch requests, handle and session caps, and signal forwarding.
+
+diff --git a/src/bin/sudo.rs b/src/bin/sudo.rs
+index 96ab288..e9b67f1 100644
+--- a/src/bin/sudo.rs
++++ b/src/bin/sudo.rs
+@@ -2,12 +2,15 @@ use std::collections::HashMap;
+ use std::env;
+ use std::fs::File;
+ use std::io::{self, IsTerminal, Write};
++use std::mem::size_of;
+ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+ use std::os::unix::process::CommandExt;
+ use std::process::{Command, exit};
++use std::sync::atomic::Ordering;
++use std::sync::{Arc, Mutex};
+ 
+ use extra::option::OptionalExt;
+-use libredox::flag::O_CLOEXEC;
++use libredox::flag::{F_SETFD, O_CLOEXEC};
+ use libredox::protocol::ProcCall;
+ use redox_scheme::scheme::{SchemeState, SchemeSync, register_sync_scheme};
+ use redox_scheme::{
+@@ -18,11 +21,17 @@ use syscall::error::*;
+ use syscall::flag::*;
+ use syscall::schemev2::NewFdFlags;
+ use termion::input::TermRead;
++use userutils::elevate::{
++    LaunchRequest, MAX_HANDLES_PER_UID, MAX_HANDLES_TOTAL, REQ_TAG_LAUNCH, RawFdGuard,
++    SessionAccounting, SessionState, SysStdioFds, create_cloexec_pipe, decode_launch_request,
++    decode_signal_msg, fill_closed_stdio, run_sudo_client, spawn_sudo_session,
++};
+ use userutils::unlock::{RewrapError, RewrapResult, WipedString, wipe_bytes};
+ 
+ const MAX_ATTEMPTS: u16 = 3;
+ const MAX_STDIN_PASSWORD_BYTES: usize = 1024;
+ const MAX_EINTR_RETRIES: usize = 16;
++const SIGHUP_NUM: i32 = 1;
+ const _MAN_PAGE: &'static str = /* @MANSTART{sudo} */
+     r#"
+ NAME
+@@ -43,6 +52,22 @@ DESCRIPTION
+     With -S, sudo reads a single password line (at most 1024 bytes) from
+     standard input without requiring a terminal.
+ 
++    The command runs in a fresh process started by the sudo daemon with a
++    fixed PATH (/usr/bin:/bin; bare command names outside those directories
++    are not searched) and an allowlisted environment (variables outside
++    TERM, COLORTERM, LANG, LANGUAGE, LC_* and TZ are not forwarded). The
++    serialized launch
++    request (command, arguments, working directory and allowed environment)
++    is bounded to 65536 bytes; larger requests fail with E2BIG. If sudo
++    itself is terminated while the command is running, the daemon sends
++    SIGHUP to the command's session. A standard input, output or error
++    that is closed when sudo starts reaches the command as /scheme/null.
++
++    When standard input is a terminal, sudo gives the command a terminal
++    of its own and passes what is typed to it while it runs. Input the
++    command has not read when it ends is discarded rather than left for
++    the shell that started sudo.
++
+ EXIT STATUS
+     Upon successful execution of a command, the exit status from sudo will
+     be the exit status of the program that was executed. In case of error
+@@ -57,6 +82,11 @@ fn main() {
+         daemon_main();
+     }
+ 
++    if let Err(err) = fill_closed_stdio(&mut SysStdioFds) {
++        eprintln!("sudo: cannot fill a closed standard descriptor with /scheme/null: {err}");
++        exit(1);
++    }
++
+     let mut args = env::args().skip(1);
+     let mut read_stdin = false;
+     let mut next_arg = args.next();
+@@ -142,26 +172,8 @@ fn main() {
+         }
+     }
+ 
+-    // FIXME move to libredox
+-    unsafe extern "C" {
+-        safe fn redox_cur_procfd_v0() -> usize;
+-    }
+-
+-    // Elevate privileges of our own process with help from the sudo daemon
+-    file.call_wo(
+-        &libredox::call::dup(redox_cur_procfd_v0(), &[])
+-            .unwrap()
+-            .to_ne_bytes(),
+-        syscall::CallFlags::FD,
+-        &[],
+-    )
+-    .unwrap();
+-
+-    // FIXME perhaps keep the original namespace available in a subdirectory of the namespace we switch to?
+-    let ns = file.openat("ns", O_CLOEXEC, 0).unwrap();
+-    libredox::call::setns(ns.into_raw()).unwrap();
+-
+-    run_command_as_root(&cmd, &args.collect());
++    let rest: Vec<String> = args.collect();
++    run_sudo_client(&file, &cmd, &rest);
+ }
+ 
+ /// Hands `password` to the sudo daemon: true when it accepts it, false when it is wrong. Exits
+@@ -286,20 +298,116 @@ fn run_command_as_root(cmd: &str, args: &Vec<String>) -> ! {
+ struct Scheme {
+     next_fd: usize,
+     handles: HashMap<usize, Handle>,
++    handles_by_uid: HashMap<u32, usize>,
++    total_handles: usize,
++    sessions: Arc<Mutex<SessionAccounting>>,
+ }
+ enum Handle {
+-    AwaitingPassword { uid: u32 },
+-    AwaitingRootPassword,
+-    AwaitingContextFd,
+-    AwaitingNamespaceFetch { ns: libredox::Fd },
++    AwaitingPassword {
++        uid: u32,
++    },
++    AwaitingLaunch {
++        caller_uid: u32,
++    },
++    AwaitingStdioFds {
++        caller_uid: u32,
++        req: LaunchRequest,
++    },
++    Running {
++        caller_uid: u32,
++        status_read: Option<RawFdGuard>,
++        session: Arc<SessionState>,
++    },
++    Closed {
++        caller_uid: u32,
++    },
++
++    AwaitingRootPassword {
++        caller_uid: u32,
++    },
++    AwaitingContextFd {
++        caller_uid: u32,
++    },
++    AwaitingNamespaceFetch {
++        caller_uid: u32,
++        ns: libredox::Fd,
++    },
++
++    AwaitingPasswordForPasswd {
++        uid: u32,
++    },
++    AwaitingNewPassword {
++        uid: u32,
++        old: WipedString,
++    },
++    AwaitingDiskPassword {
++        uid: u32,
++        new: WipedString,
++    },
++
++    Placeholder {
++        caller_uid: u32,
++    },
+ 
+-    AwaitingPasswordForPasswd { uid: u32 },
+-    AwaitingNewPassword { uid: u32, old: WipedString },
+-    AwaitingDiskPassword { uid: u32, new: WipedString },
++    SchemeRoot,
++}
+ 
+-    Placeholder,
++impl Handle {
++    fn owner_uid(&self) -> Option<u32> {
++        match self {
++            Handle::AwaitingPassword { uid }
++            | Handle::AwaitingPasswordForPasswd { uid }
++            | Handle::AwaitingNewPassword { uid, .. }
++            | Handle::AwaitingDiskPassword { uid, .. } => Some(*uid),
++            Handle::AwaitingLaunch { caller_uid }
++            | Handle::AwaitingStdioFds { caller_uid, .. }
++            | Handle::Running { caller_uid, .. }
++            | Handle::Closed { caller_uid }
++            | Handle::AwaitingRootPassword { caller_uid }
++            | Handle::AwaitingContextFd { caller_uid }
++            | Handle::AwaitingNamespaceFetch { caller_uid, .. }
++            | Handle::Placeholder { caller_uid } => Some(*caller_uid),
++            Handle::SchemeRoot => None,
++        }
++    }
++}
+ 
+-    SchemeRoot,
++impl Scheme {
++    fn try_insert_user_handle(&mut self, uid: u32, handle: Handle) -> Result<usize> {
++        if self.total_handles >= MAX_HANDLES_TOTAL {
++            return Err(Error::new(EMFILE));
++        }
++        let per_uid = self.handles_by_uid.get(&uid).copied().unwrap_or(0);
++        if per_uid >= MAX_HANDLES_PER_UID {
++            return Err(Error::new(EMFILE));
++        }
++        let fd = self.next_fd;
++        self.next_fd = self.next_fd.checked_add(1).ok_or(Error::new(EMFILE))?;
++        self.handles.insert(fd, handle);
++        self.total_handles += 1;
++        *self.handles_by_uid.entry(uid).or_insert(0) += 1;
++        assert!(self.total_handles <= MAX_HANDLES_TOTAL);
++        Ok(fd)
++    }
++
++    fn obtain_fds_cloexec(
++        socket: &Socket,
++        req: &SendFdRequest,
++        dst_fds: &mut [usize],
++    ) -> Result<()> {
++        req.obtain_fd(socket, FobtainFdFlags::empty(), dst_fds)?;
++        for &fd in dst_fds.iter() {
++            if let Err(err) = libredox::call::fcntl(fd, F_SETFD as usize, O_CLOEXEC as usize) {
++                for &open_fd in dst_fds.iter() {
++                    if open_fd != usize::MAX {
++                        let _ = libredox::call::close(open_fd);
++                    }
++                }
++                return Err(Error::new(err.errno()));
++            }
++        }
++        Ok(())
++    }
+ }
+ 
+ impl SchemeSync for Scheme {
+@@ -320,16 +428,30 @@ impl SchemeSync for Scheme {
+         let handle = match self.handles.get_mut(&dirfd).ok_or(Error::new(EBADF))? {
+             Handle::SchemeRoot => match path {
+                 "" => Handle::AwaitingPassword { uid: ctx.uid },
+-                "su" => Handle::AwaitingRootPassword,
++                "su" => Handle::AwaitingRootPassword {
++                    caller_uid: ctx.uid,
++                },
+                 "passwd" => Handle::AwaitingPasswordForPasswd { uid: ctx.uid },
+                 _ => return Err(Error::new(ENOENT)),
+             },
+-            Handle::AwaitingNamespaceFetch { .. } => {
++            Handle::Running { status_read, .. } => {
++                if path != "status" {
++                    return Err(Error::new(ENOENT));
++                }
++                let fd = status_read.take().ok_or(Error::new(ENOENT))?;
++                return Ok(OpenResult::OtherScheme { fd: fd.into_raw() });
++            }
++            Handle::AwaitingNamespaceFetch { caller_uid, .. } => {
+                 if path != "ns" {
+                     return Err(Error::new(ENOENT));
+                 }
+-                let ns = match self.handles.insert(dirfd, Handle::Placeholder).unwrap() {
+-                    Handle::AwaitingNamespaceFetch { ns } => ns,
++                let owner = *caller_uid;
++                let ns = match self
++                    .handles
++                    .insert(dirfd, Handle::Placeholder { caller_uid: owner })
++                    .unwrap()
++                {
++                    Handle::AwaitingNamespaceFetch { ns, .. } => ns,
+                     _ => unreachable!(),
+                 };
+                 return Ok(OpenResult::OtherScheme { fd: ns.into_raw() });
+@@ -337,9 +459,7 @@ impl SchemeSync for Scheme {
+             _ => return Err(Error::new(EINVAL)),
+         };
+ 
+-        let fd = self.next_fd;
+-        self.next_fd = self.next_fd.checked_add(1).ok_or(Error::new(EMFILE))?;
+-        self.handles.insert(fd, handle);
++        let fd = self.try_insert_user_handle(ctx.uid, handle)?;
+ 
+         Ok(OpenResult::ThisScheme {
+             number: fd,
+@@ -356,10 +476,16 @@ impl SchemeSync for Scheme {
+         _ctx: &CallerCtx,
+     ) -> Result<usize> {
+         let handle = self.handles.get_mut(&id).ok_or(Error::new(EBADF))?;
++        let owner_uid = handle.owner_uid().unwrap_or(0);
+ 
+         let validate_utf8 = |buf| std::str::from_utf8(buf).map_err(|_| Error::new(EINVAL));
+ 
+-        match std::mem::replace(handle, Handle::Placeholder) {
++        match std::mem::replace(
++            handle,
++            Handle::Placeholder {
++                caller_uid: owner_uid,
++            },
++        ) {
+             Handle::AwaitingPassword { uid } => {
+                 let users = AllUsers::authenticator(Config::default()).unwrap_or_exit(1);
+                 let user = users.get_by_id(uid as usize).unwrap_or_exit(1);
+@@ -379,7 +505,7 @@ impl SchemeSync for Scheme {
+                             return Err(Error::new(EPERM));
+                         }
+                         if user.verify_passwd(&password) {
+-                            *handle = Handle::AwaitingContextFd
++                            *handle = Handle::AwaitingLaunch { caller_uid: uid };
+                         } else {
+                             *handle = Handle::AwaitingPassword { uid };
+                             return Err(Error::new(EPERM));
+@@ -387,20 +513,64 @@ impl SchemeSync for Scheme {
+                     }
+                 }
+             }
+-            Handle::AwaitingRootPassword => {
++            Handle::AwaitingLaunch { caller_uid } => match decode_launch_request(buf, true) {
++                Ok(req) => {
++                    if req.target_user != "root" {
++                        *handle = Handle::Closed { caller_uid };
++                        return Err(Error::new(EPERM));
++                    }
++                    *handle = Handle::AwaitingStdioFds { caller_uid, req };
++                }
++                Err(err) => {
++                    *handle = Handle::Closed { caller_uid };
++                    return Err(err);
++                }
++            },
++            Handle::AwaitingStdioFds { caller_uid, req } => {
++                *handle = Handle::AwaitingStdioFds { caller_uid, req };
++                return Err(Error::new(EBADFD));
++            }
++            Handle::Running {
++                caller_uid,
++                status_read,
++                session,
++            } => {
++                let sig_res = if buf.first() == Some(&REQ_TAG_LAUNCH) {
++                    Err(Error::new(EBADFD))
++                } else {
++                    match decode_signal_msg(buf) {
++                        Ok(sig) => session.send_signal(sig),
++                        Err(err) => Err(err),
++                    }
++                };
++                *handle = Handle::Running {
++                    caller_uid,
++                    status_read,
++                    session,
++                };
++                sig_res?;
++            }
++            Handle::Closed { caller_uid } => {
++                *handle = Handle::Closed { caller_uid };
++                return Err(Error::new(EBADFD));
++            }
++            Handle::AwaitingRootPassword { caller_uid } => {
+                 let users = AllUsers::authenticator(Config::default()).unwrap_or_exit(1);
+                 let user = users.get_by_id(0).unwrap_or_exit(1);
+ 
+                 let password = validate_utf8(buf)?;
+                 if user.verify_passwd(&password) {
+-                    *handle = Handle::AwaitingContextFd
++                    *handle = Handle::AwaitingContextFd { caller_uid };
+                 } else {
+-                    *handle = Handle::AwaitingRootPassword;
++                    *handle = Handle::AwaitingRootPassword { caller_uid };
+                     return Err(Error::new(EPERM));
+                 }
+             }
+-            Handle::AwaitingContextFd => {
+-                *handle = Handle::AwaitingContextFd;
++            Handle::AwaitingContextFd { caller_uid } => {
++                *handle = Handle::AwaitingContextFd { caller_uid };
++                if buf.first() == Some(&REQ_TAG_LAUNCH) {
++                    return Err(Error::new(EBADFD));
++                }
+                 return Err(Error::new(EINVAL));
+             }
+ 
+@@ -433,32 +603,35 @@ impl SchemeSync for Scheme {
+                     *handle = Handle::AwaitingNewPassword { uid, old };
+                     return Err(Error::new(EPERM));
+                 }
+-                let rewrapped =
+-                    match userutils::unlock::rewrap_account_slot(&account, &old.0, new_password) {
+-                        Ok(RewrapResult::NoSlot) => false,
+-                        Ok(RewrapResult::Changed) => true,
+-                        Ok(RewrapResult::ChangedPartial(msg)) => {
+-                            eprintln!(
+-                                "sudo: passwd for '{account}': disk slot changed with incomplete ring roll: {msg}"
+-                            );
+-                            true
+-                        }
+-                        Err(RewrapError::IncorrectPassphrase) => {
+-                            *handle = Handle::AwaitingDiskPassword {
+-                                uid,
+-                                new: WipedString(new_password.to_string()),
+-                            };
+-                            return Err(Error::new(ENOKEY));
+-                        }
+-                        Err(RewrapError::Unchanged(err)) => {
+-                            eprintln!("sudo: passwd for '{account}': {err}");
+-                            return Err(Error::new(EIO));
+-                        }
+-                        Err(RewrapError::Unknown(err)) => {
+-                            eprintln!("sudo: passwd for '{account}': {err}");
+-                            return Err(Error::new(EAGAIN));
+-                        }
+-                    };
++                let rewrapped = match userutils::unlock::rewrap_account_slot(
++                    &account,
++                    &old.0,
++                    new_password,
++                ) {
++                    Ok(RewrapResult::NoSlot) => false,
++                    Ok(RewrapResult::Changed) => true,
++                    Ok(RewrapResult::ChangedPartial(msg)) => {
++                        eprintln!(
++                            "sudo: passwd for '{account}': disk slot changed with incomplete ring roll: {msg}"
++                        );
++                        true
++                    }
++                    Err(RewrapError::IncorrectPassphrase) => {
++                        *handle = Handle::AwaitingDiskPassword {
++                            uid,
++                            new: WipedString(new_password.to_string()),
++                        };
++                        return Err(Error::new(ENOKEY));
++                    }
++                    Err(RewrapError::Unchanged(err)) => {
++                        eprintln!("sudo: passwd for '{account}': {err}");
++                        return Err(Error::new(EIO));
++                    }
++                    Err(RewrapError::Unknown(err)) => {
++                        eprintln!("sudo: passwd for '{account}': {err}");
++                        return Err(Error::new(EAGAIN));
++                    }
++                };
+                 if users.save().is_err() {
+                     if rewrapped {
+                         if let Err(err) =
+@@ -477,7 +650,7 @@ impl SchemeSync for Scheme {
+                     }
+                     return Err(Error::new(ENOLCK));
+                 }
+-                *handle = Handle::Placeholder
++                *handle = Handle::Placeholder { caller_uid: uid }
+             }
+             Handle::AwaitingDiskPassword { uid, new } => {
+                 let mut users = AllUsers::authenticator(Config::default().writeable(true))
+@@ -491,28 +664,31 @@ impl SchemeSync for Scheme {
+                 if user.set_passwd(&new.0).is_err() {
+                     return Err(Error::new(EPERM));
+                 }
+-                let rewrapped =
+-                    match userutils::unlock::rewrap_account_slot(&account, disk_password, &new.0) {
+-                        Ok(RewrapResult::NoSlot) => false,
+-                        Ok(RewrapResult::Changed) => true,
+-                        Ok(RewrapResult::ChangedPartial(msg)) => {
+-                            eprintln!(
+-                                "sudo: passwd for '{account}': disk slot changed with incomplete ring roll: {msg}"
+-                            );
+-                            true
+-                        }
+-                        Err(RewrapError::IncorrectPassphrase) => {
+-                            return Err(Error::new(ENOKEY));
+-                        }
+-                        Err(RewrapError::Unchanged(err)) => {
+-                            eprintln!("sudo: passwd for '{account}': {err}");
+-                            return Err(Error::new(EIO));
+-                        }
+-                        Err(RewrapError::Unknown(err)) => {
+-                            eprintln!("sudo: passwd for '{account}': {err}");
+-                            return Err(Error::new(EAGAIN));
+-                        }
+-                    };
++                let rewrapped = match userutils::unlock::rewrap_account_slot(
++                    &account,
++                    disk_password,
++                    &new.0,
++                ) {
++                    Ok(RewrapResult::NoSlot) => false,
++                    Ok(RewrapResult::Changed) => true,
++                    Ok(RewrapResult::ChangedPartial(msg)) => {
++                        eprintln!(
++                            "sudo: passwd for '{account}': disk slot changed with incomplete ring roll: {msg}"
++                        );
++                        true
++                    }
++                    Err(RewrapError::IncorrectPassphrase) => {
++                        return Err(Error::new(ENOKEY));
++                    }
++                    Err(RewrapError::Unchanged(err)) => {
++                        eprintln!("sudo: passwd for '{account}': {err}");
++                        return Err(Error::new(EIO));
++                    }
++                    Err(RewrapError::Unknown(err)) => {
++                        eprintln!("sudo: passwd for '{account}': {err}");
++                        return Err(Error::new(EAGAIN));
++                    }
++                };
+                 if users.save().is_err() {
+                     if rewrapped {
+                         if let Err(err) =
+@@ -531,20 +707,23 @@ impl SchemeSync for Scheme {
+                     }
+                     return Err(Error::new(ENOLCK));
+                 }
+-                *handle = Handle::Placeholder
++                *handle = Handle::Placeholder { caller_uid: uid }
+             }
+ 
+-            Handle::AwaitingNamespaceFetch { .. } => {
++            Handle::AwaitingNamespaceFetch { caller_uid, ns } => {
++                *handle = Handle::AwaitingNamespaceFetch { caller_uid, ns };
+                 eprintln!("sudo: found namespace fetch handle with ID {id}");
+                 return Err(Error::new(EBADFD));
+             }
+ 
+-            Handle::Placeholder => {
++            Handle::Placeholder { caller_uid } => {
++                *handle = Handle::Placeholder { caller_uid };
+                 eprintln!("sudo: found placeholder handle with ID {id}");
+                 return Err(Error::new(EBADFD));
+             }
+ 
+             Handle::SchemeRoot => {
++                *handle = Handle::SchemeRoot;
+                 eprintln!("sudo: found Scheme root handle with ID {id}");
+                 return Err(Error::new(EBADFD));
+             }
+@@ -554,24 +733,103 @@ impl SchemeSync for Scheme {
+ }
+ impl Scheme {
+     fn on_close(&mut self, id: usize) {
+-        self.handles.remove(&id);
++        if let Some(removed) = self.handles.remove(&id) {
++            if let Some(uid) = removed.owner_uid() {
++                if self.total_handles > 0 {
++                    self.total_handles -= 1;
++                }
++                if let Some(count) = self.handles_by_uid.get_mut(&uid) {
++                    if *count <= 1 {
++                        self.handles_by_uid.remove(&uid);
++                    } else {
++                        *count -= 1;
++                    }
++                }
++            }
++            if let Handle::Running { session, .. } = removed {
++                if session.running.load(Ordering::Acquire) {
++                    let _ = session.send_signal(SIGHUP_NUM);
++                }
++                session.mark_handle_closed();
++            }
++        }
+     }
+ 
+     fn on_sendfd(&mut self, socket: &Socket, req: &SendFdRequest) -> Result<usize> {
+         let handle = self.handles.get_mut(&req.id()).ok_or(Error::new(EBADF))?;
+-        match std::mem::replace(handle, Handle::Placeholder) {
+-            Handle::AwaitingContextFd => {
++        let owner_uid = handle.owner_uid().unwrap_or(0);
++        match std::mem::replace(
++            handle,
++            Handle::Placeholder {
++                caller_uid: owner_uid,
++            },
++        ) {
++            Handle::AwaitingStdioFds {
++                caller_uid,
++                req: launch_req,
++            } => {
++                if req.num_fds() != 3 {
++                    *handle = Handle::Closed { caller_uid };
++                    return Err(Error::new(EINVAL));
++                }
++                let mut raw_fds = [usize::MAX; 3];
++                if let Err(err) = Self::obtain_fds_cloexec(socket, req, &mut raw_fds) {
++                    *handle = Handle::Closed { caller_uid };
++                    return Err(err);
++                }
++                let stdio_fds = [
++                    RawFdGuard::new(raw_fds[0]),
++                    RawFdGuard::new(raw_fds[1]),
++                    RawFdGuard::new(raw_fds[2]),
++                ];
++
++                {
++                    let mut acc = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
++                    if let Err(err) = acc.try_reserve(caller_uid) {
++                        *handle = Handle::Closed { caller_uid };
++                        return Err(err);
++                    }
++                }
++
++                let (status_read, status_write) = match create_cloexec_pipe() {
++                    Ok(pair) => pair,
++                    Err(err) => {
++                        let mut acc = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
++                        acc.release(caller_uid);
++                        *handle = Handle::Closed { caller_uid };
++                        return Err(err);
++                    }
++                };
++
++                let session = SessionState::new(caller_uid, Arc::clone(&self.sessions));
++                if let Err(err) =
++                    spawn_sudo_session(launch_req, stdio_fds, status_write, Arc::clone(&session))
++                {
++                    let mut acc = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
++                    acc.release(caller_uid);
++                    *handle = Handle::Closed { caller_uid };
++                    return Err(err);
++                }
++
++                *handle = Handle::Running {
++                    caller_uid,
++                    status_read: Some(status_read),
++                    session,
++                };
++            }
++            Handle::AwaitingContextFd { caller_uid } => {
++                if req.num_fds() != 1 {
++                    return Err(Error::new(EINVAL));
++                }
+                 let mut proc_fd = usize::MAX;
+-                req.obtain_fd(
+-                    socket,
+-                    FobtainFdFlags::empty(),
+-                    std::slice::from_mut(&mut proc_fd),
+-                )?;
++                Self::obtain_fds_cloexec(socket, req, std::slice::from_mut(&mut proc_fd))?;
+                 let proc_fd = unsafe { OwnedFd::from_raw_fd(proc_fd as RawFd) };
+                 let cur_ns = libredox::call::getns().map_err(|err| Error::new(err.errno()))?;
+-                let ns = libredox::Fd::new(
+-                    libredox::call::dup(cur_ns, b"").map_err(|err| Error::new(err.errno()))?,
+-                );
++                let ns_raw =
++                    libredox::call::dup(cur_ns, b"").map_err(|err| Error::new(err.errno()))?;
++                let ns = libredox::Fd::new(ns_raw);
++                libredox::call::fcntl(ns.raw(), F_SETFD as usize, O_CLOEXEC as usize)
++                    .map_err(|err| Error::new(err.errno()))?;
+ 
+                 let [ruid, euid, suid] = [0, 0, 0];
+                 let [rgid, egid, sgid] = [0, 0, 0];
+@@ -590,7 +848,7 @@ impl Scheme {
+                     return Err(Error::new(err.errno()));
+                 }
+ 
+-                *handle = Handle::AwaitingNamespaceFetch { ns };
++                *handle = Handle::AwaitingNamespaceFetch { caller_uid, ns };
+             }
+             old => {
+                 *handle = old;
+@@ -600,7 +858,6 @@ impl Scheme {
+         Ok(0)
+     }
+ }
+-
+ fn daemon_main() -> ! {
+     // TODO: Linux kernel audit-like logging?
+     let socket = Socket::create().expect("failed to open scheme socket");
+@@ -609,6 +866,9 @@ fn daemon_main() -> ! {
+     let mut scheme = Scheme {
+         next_fd: 1,
+         handles: HashMap::new(),
++        handles_by_uid: HashMap::new(),
++        total_handles: 0,
++        sessions: Arc::new(Mutex::new(SessionAccounting::new())),
+     };
+ 
+     register_sync_scheme(&socket, "sudo", &mut scheme)
+diff --git a/src/elevate.rs b/src/elevate.rs
+new file mode 100644
+index 0000000..c028816
+--- /dev/null
++++ b/src/elevate.rs
+@@ -0,0 +1,1894 @@
++use std::collections::HashMap;
++use std::env;
++use std::ffi::{CString, c_char, c_int, c_short, c_uint, c_ulong, c_ushort, c_void};
++use std::fs;
++use std::io::Write;
++use std::mem::size_of;
++use std::os::unix::fs::MetadataExt;
++use std::process::exit;
++use std::ptr;
++use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
++use std::sync::{Arc, Mutex};
++use std::thread;
++
++use libredox::flag::{F_GETFD, F_SETFD, O_CLOEXEC, O_NONBLOCK, O_RDWR};
++use libredox::protocol::ProcMeta;
++use redox_users::{All, AllGroups, AllUsers, Config};
++use syscall::error::*;
++use syscall::flag::{CallFlags, F_GETFL, F_SETFL};
++
++pub const PROTOCOL_VERSION: u8 = 1;
++pub const REQ_TAG_LAUNCH: u8 = 0x4C;
++pub const REQ_TAG_SIGNAL: u8 = 0x53;
++
++pub const TAG_EXIT_STATUS: u8 = 1;
++pub const TAG_EXEC_ERR: u8 = 2;
++
++pub const MAX_REQUEST_BYTES: usize = 65_536;
++pub const MAX_ARGS: usize = 256;
++pub const MAX_ARG_BYTES: usize = 4_096;
++pub const MAX_ENVS: usize = 32;
++pub const MAX_ENV_KEY_BYTES: usize = 64;
++pub const MAX_ENV_VAL_BYTES: usize = 256;
++pub const MAX_TARGET_USER_BYTES: usize = 64;
++pub const MAX_CWD_BYTES: usize = 4_096;
++pub const MAX_HANDLES_PER_UID: usize = 32;
++pub const MAX_HANDLES_TOTAL: usize = 256;
++pub const MAX_SESSIONS_PER_UID: usize = 16;
++pub const MAX_ACTIVE_SESSIONS: usize = 64;
++pub const MAX_TABLE_BYTES: usize = 16_384;
++pub const MAX_TABLE_ENTRIES: usize = MAX_TABLE_BYTES / 8;
++pub const MAX_FPATH_BYTES: usize = 4_096;
++pub const MAX_RELAY_BUF: usize = 4_096;
++pub const MAX_FINAL_DRAIN_BYTES: usize = 16 << 20;
++pub const MAX_SIGNAL_DRAIN: usize = 64;
++pub const MAX_EINTR_RETRIES: usize = 16;
++pub const PTY_PACKET_SYNC: u8 = 1;
++
++pub const FIXED_SYSTEM_PATH: &str = "/usr/bin:/bin";
++
++const SIGHUP_NUM: c_int = 1;
++const SIGINT_NUM: c_int = 2;
++const SIGQUIT_NUM: c_int = 3;
++const SIGKILL_NUM: c_int = 9;
++const SIGTERM_NUM: c_int = 15;
++const SIGCONT_NUM: c_int = 18;
++const SIGSTOP_NUM: c_int = 19;
++const SIGTSTP_NUM: c_int = 20;
++const SIGWINCH_NUM: c_int = 28;
++const SIG_SETMASK: c_int = 2;
++const SA_RESTART: c_int = 0x0800_0000;
++
++const TIOCSCTTY: c_ulong = 0x540E;
++const TIOCGWINSZ: c_ulong = 0x5413;
++const TIOCSWINSZ: c_ulong = 0x5414;
++const TCSANOW: c_int = 0;
++const TCIFLUSH: c_int = 0;
++const PENDING_RETRY_MS: c_int = 20;
++
++const POLLIN: c_short = 0x001;
++const POLLERR: c_short = 0x008;
++const POLLHUP: c_short = 0x010;
++const NCCS: usize = 32;
++
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct Winsize {
++    ws_row: c_ushort,
++    ws_col: c_ushort,
++    ws_xpixel: c_ushort,
++    ws_ypixel: c_ushort,
++}
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct RedoxTermios {
++    c_iflag: c_uint,
++    c_oflag: c_uint,
++    c_cflag: c_uint,
++    c_lflag: c_uint,
++    c_cc: [u8; NCCS],
++}
++
++impl Default for RedoxTermios {
++    fn default() -> Self {
++        Self {
++            c_iflag: 0,
++            c_oflag: 0,
++            c_cflag: 0,
++            c_lflag: 0,
++            c_cc: [0; NCCS],
++        }
++    }
++}
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct PollFd {
++    fd: c_int,
++    events: c_short,
++    revents: c_short,
++}
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct SigAction {
++    sa_handler: usize,
++    sa_flags: c_int,
++    sa_restorer: usize,
++    sa_mask: u64,
++}
++
++unsafe extern "C" {
++    fn redox_cur_procfd_v0() -> usize;
++    fn redox_cur_thrfd_v0() -> usize;
++    fn __errno_location() -> *mut c_int;
++    fn _exit(status: c_int) -> !;
++    fn fork() -> c_int;
++    fn setsid() -> c_int;
++    fn setresgid(rgid: u32, egid: u32, sgid: u32) -> c_int;
++    fn setresuid(ruid: u32, euid: u32, suid: u32) -> c_int;
++    fn chdir(path: *const c_char) -> c_int;
++    fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
++    fn execve(path: *const c_char, argv: *const *mut c_char, envp: *const *mut c_char) -> c_int;
++    fn umask(mask: u32) -> u32;
++    fn isatty(fd: c_int) -> c_int;
++    fn kill(pid: c_int, sig: c_int) -> c_int;
++    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
++    fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
++    fn openpty(
++        amaster: *mut c_int,
++        aslave: *mut c_int,
++        namep: *mut c_char,
++        termp: *const RedoxTermios,
++        winp: *const Winsize,
++    ) -> c_int;
++    fn ioctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int;
++    fn tcgetattr(fd: c_int, termios_p: *mut RedoxTermios) -> c_int;
++    fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const RedoxTermios) -> c_int;
++    fn tcflush(fd: c_int, queue_selector: c_int) -> c_int;
++    fn cfmakeraw(termios_p: *mut RedoxTermios);
++    fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
++    fn sigemptyset(set: *mut u64) -> c_int;
++    fn sigprocmask(how: c_int, set: *const u64, oldset: *mut u64) -> c_int;
++    fn sigaction(sig: c_int, act: *const SigAction, oldact: *mut SigAction) -> c_int;
++    fn getpid() -> c_int;
++}
++
++fn last_c_errno() -> c_int {
++    unsafe { *__errno_location() }
++}
++
++pub struct RawFdGuard(Option<usize>);
++
++impl RawFdGuard {
++    pub fn new(fd: usize) -> Self {
++        Self(Some(fd))
++    }
++
++    pub fn raw(&self) -> usize {
++        self.0.expect("fd already taken")
++    }
++
++    pub fn into_raw(mut self) -> usize {
++        self.0.take().expect("fd already taken")
++    }
++}
++
++impl Drop for RawFdGuard {
++    fn drop(&mut self) {
++        if let Some(fd) = self.0.take() {
++            let _ = libredox::call::close(fd);
++        }
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct LaunchRequest {
++    pub target_user: String,
++    pub cwd: String,
++    pub argv: Vec<String>,
++    pub env: Vec<(String, String)>,
++    pub pty_mask: u8,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum StatusEvent {
++    ExitStatus(i32),
++    ExecError(i32),
++}
++
++pub fn encode_status_event(event: StatusEvent) -> [u8; 8] {
++    let mut out = [0u8; 8];
++    match event {
++        StatusEvent::ExitStatus(code) => {
++            out[0] = TAG_EXIT_STATUS;
++            out[4..8].copy_from_slice(&code.to_ne_bytes());
++        }
++        StatusEvent::ExecError(errno) => {
++            out[0] = TAG_EXEC_ERR;
++            out[4..8].copy_from_slice(&errno.to_ne_bytes());
++        }
++    }
++    out
++}
++
++pub fn decode_status_event(bytes: &[u8; 8]) -> Result<StatusEvent> {
++    let val = i32::from_ne_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
++    match bytes[0] {
++        TAG_EXIT_STATUS => Ok(StatusEvent::ExitStatus(val)),
++        TAG_EXEC_ERR => Ok(StatusEvent::ExecError(val)),
++        _ => Err(Error::new(EINVAL)),
++    }
++}
++
++pub fn is_allowed_signal(sig: c_int) -> bool {
++    matches!(sig, SIGHUP_NUM | SIGINT_NUM | SIGQUIT_NUM | SIGTERM_NUM)
++}
++
++pub fn encode_signal_msg(sig: c_int) -> Result<[u8; 4]> {
++    if !is_allowed_signal(sig) {
++        return Err(Error::new(EINVAL));
++    }
++    Ok([REQ_TAG_SIGNAL, PROTOCOL_VERSION, sig as u8, 0])
++}
++
++pub fn decode_signal_msg(buf: &[u8]) -> Result<c_int> {
++    if buf.len() != 4 || buf[0] != REQ_TAG_SIGNAL || buf[1] != PROTOCOL_VERSION || buf[3] != 0 {
++        return Err(Error::new(EINVAL));
++    }
++    let sig = buf[2] as c_int;
++    if !is_allowed_signal(sig) {
++        return Err(Error::new(EINVAL));
++    }
++    Ok(sig)
++}
++
++fn push_str(out: &mut Vec<u8>, s: &str, max_len: usize) -> Result<()> {
++    if s.len() > max_len || s.as_bytes().contains(&0) {
++        return Err(Error::new(E2BIG));
++    }
++    let len = u16::try_from(s.len()).map_err(|_| Error::new(E2BIG))?;
++    if out.len().saturating_add(2).saturating_add(s.len()) > MAX_REQUEST_BYTES {
++        return Err(Error::new(E2BIG));
++    }
++    out.extend_from_slice(&len.to_le_bytes());
++    out.extend_from_slice(s.as_bytes());
++    Ok(())
++}
++
++pub fn encode_launch_request(req: &LaunchRequest) -> Result<Vec<u8>> {
++    if req.pty_mask & !0x07 != 0 {
++        return Err(Error::new(EINVAL));
++    }
++    if req.target_user.is_empty() || req.cwd.is_empty() || !req.cwd.starts_with('/') {
++        return Err(Error::new(EINVAL));
++    }
++    if req.argv.len() > MAX_ARGS || req.env.len() > MAX_ENVS {
++        return Err(Error::new(E2BIG));
++    }
++    let mut out = Vec::with_capacity(256);
++    out.extend_from_slice(&[REQ_TAG_LAUNCH, PROTOCOL_VERSION, req.pty_mask, 0]);
++    push_str(&mut out, &req.target_user, MAX_TARGET_USER_BYTES)?;
++    push_str(&mut out, &req.cwd, MAX_CWD_BYTES)?;
++    let argc = u16::try_from(req.argv.len()).map_err(|_| Error::new(E2BIG))?;
++    out.extend_from_slice(&argc.to_le_bytes());
++    for arg in &req.argv {
++        push_str(&mut out, arg, MAX_ARG_BYTES)?;
++    }
++    let envc = u16::try_from(req.env.len()).map_err(|_| Error::new(E2BIG))?;
++    if out.len().saturating_add(2) > MAX_REQUEST_BYTES {
++        return Err(Error::new(E2BIG));
++    }
++    out.extend_from_slice(&envc.to_le_bytes());
++    for (k, v) in &req.env {
++        push_str(&mut out, k, MAX_ENV_KEY_BYTES)?;
++        push_str(&mut out, v, MAX_ENV_VAL_BYTES)?;
++    }
++    assert!(out.len() <= MAX_REQUEST_BYTES);
++    Ok(out)
++}
++
++fn read_u16(buf: &[u8], pos: &mut usize) -> Result<u16> {
++    let slice = buf
++        .get(*pos..pos.saturating_add(2))
++        .ok_or(Error::new(EINVAL))?;
++    *pos += 2;
++    Ok(u16::from_le_bytes([slice[0], slice[1]]))
++}
++
++fn read_str(buf: &[u8], pos: &mut usize, max_len: usize) -> Result<String> {
++    let len = read_u16(buf, pos)? as usize;
++    if len > max_len {
++        return Err(Error::new(E2BIG));
++    }
++    let bytes = buf
++        .get(*pos..pos.saturating_add(len))
++        .ok_or(Error::new(EINVAL))?;
++    *pos += len;
++    if bytes.contains(&0) {
++        return Err(Error::new(EINVAL));
++    }
++    let s = std::str::from_utf8(bytes).map_err(|_| Error::new(EINVAL))?;
++    Ok(s.to_string())
++}
++
++pub fn decode_launch_request(buf: &[u8], require_argv: bool) -> Result<LaunchRequest> {
++    if buf.len() > MAX_REQUEST_BYTES {
++        return Err(Error::new(E2BIG));
++    }
++    if buf.len() < 4 {
++        return Err(Error::new(EINVAL));
++    }
++    if buf[0] != REQ_TAG_LAUNCH || buf[1] != PROTOCOL_VERSION || buf[3] != 0 {
++        return Err(Error::new(EINVAL));
++    }
++    let pty_mask = buf[2];
++    if pty_mask & !0x07 != 0 {
++        return Err(Error::new(EINVAL));
++    }
++    let mut pos = 4;
++    let target_user = read_str(buf, &mut pos, MAX_TARGET_USER_BYTES)?;
++    if target_user.is_empty() {
++        return Err(Error::new(EINVAL));
++    }
++    let cwd = read_str(buf, &mut pos, MAX_CWD_BYTES)?;
++    if cwd.is_empty() || !cwd.starts_with('/') {
++        return Err(Error::new(EINVAL));
++    }
++    let argc = read_u16(buf, &mut pos)? as usize;
++    if argc > MAX_ARGS {
++        return Err(Error::new(E2BIG));
++    }
++    if require_argv && argc == 0 {
++        return Err(Error::new(EINVAL));
++    }
++    let mut argv = Vec::with_capacity(argc);
++    for _ in 0..argc {
++        argv.push(read_str(buf, &mut pos, MAX_ARG_BYTES)?);
++    }
++    if require_argv && argv[0].is_empty() {
++        return Err(Error::new(EINVAL));
++    }
++    let envc = read_u16(buf, &mut pos)? as usize;
++    if envc > MAX_ENVS {
++        return Err(Error::new(E2BIG));
++    }
++    let mut env = Vec::with_capacity(envc);
++    for _ in 0..envc {
++        let k = read_str(buf, &mut pos, MAX_ENV_KEY_BYTES)?;
++        let v = read_str(buf, &mut pos, MAX_ENV_VAL_BYTES)?;
++        env.push((k, v));
++    }
++    if pos != buf.len() {
++        return Err(Error::new(EINVAL));
++    }
++    Ok(LaunchRequest {
++        target_user,
++        cwd,
++        argv,
++        env,
++        pty_mask,
++    })
++}
++
++pub fn is_allowed_env_key(key: &str) -> bool {
++    if matches!(key, "TERM" | "COLORTERM" | "LANG" | "LANGUAGE" | "TZ") {
++        return true;
++    }
++    if let Some(rest) = key.strip_prefix("LC_") {
++        return !rest.is_empty()
++            && rest.len() <= MAX_ENV_KEY_BYTES - 3
++            && rest
++                .bytes()
++                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
++    }
++    false
++}
++
++pub fn is_allowed_env_val(key: &str, val: &str) -> bool {
++    if val.len() > MAX_ENV_VAL_BYTES || val.as_bytes().contains(&0) {
++        return false;
++    }
++    if val.contains('%') || val.contains("..") {
++        return false;
++    }
++    if key == "TZ" {
++        return !val.starts_with('/');
++    }
++    !val.contains('/')
++}
++
++pub fn is_allowed_env(key: &str, val: &str) -> bool {
++    is_allowed_env_key(key) && is_allowed_env_val(key, val)
++}
++
++pub fn build_target_env(
++    client_env: &[(String, String)],
++    user: &str,
++    uid: u32,
++    groups: &str,
++    home: &str,
++    shell: &str,
++) -> Vec<(String, String)> {
++    let mut out: Vec<(String, String)> = Vec::with_capacity(7 + MAX_ENVS);
++    out.push(("PATH".to_string(), FIXED_SYSTEM_PATH.to_string()));
++    out.push(("HOME".to_string(), home.to_string()));
++    out.push(("SHELL".to_string(), shell.to_string()));
++    out.push(("USER".to_string(), user.to_string()));
++    out.push(("LOGNAME".to_string(), user.to_string()));
++    out.push(("UID".to_string(), uid.to_string()));
++    out.push(("GROUPS".to_string(), groups.to_string()));
++
++    let mut seen: Vec<&str> = Vec::with_capacity(MAX_ENVS);
++    for (k, v) in client_env.iter().take(MAX_ENVS) {
++        if !is_allowed_env(k, v) {
++            continue;
++        }
++        if seen.contains(&k.as_str()) {
++            if let Some(slot) = out.iter_mut().find(|(ek, _)| ek == k) {
++                slot.1 = v.clone();
++            }
++        } else {
++            seen.push(k.as_str());
++            out.push((k.clone(), v.clone()));
++        }
++    }
++    out
++}
++
++pub fn resolve_exec_in_fixed_path<F>(cmd: &str, mut is_executable: F) -> Result<String>
++where
++    F: FnMut(&str) -> bool,
++{
++    if cmd.is_empty() || cmd.as_bytes().contains(&0) {
++        return Err(Error::new(EINVAL));
++    }
++    if cmd.contains('/') {
++        return Ok(cmd.to_string());
++    }
++    for dir in FIXED_SYSTEM_PATH.split(':') {
++        let candidate = format!("{dir}/{cmd}");
++        if is_executable(&candidate) {
++            return Ok(candidate);
++        }
++    }
++    Err(Error::new(ENOENT))
++}
++
++pub fn resolve_exec_path(cmd: &str) -> Result<String> {
++    resolve_exec_in_fixed_path(cmd, |path| match fs::metadata(path) {
++        Ok(meta) => meta.is_file() && (meta.mode() & 0o111) != 0,
++        Err(_) => false,
++    })
++}
++
++pub fn is_forbidden_stdio_path(path: &[u8]) -> bool {
++    path == b"/scheme/kernel.proc"
++        || path.starts_with(b"/scheme/kernel.proc/")
++        || path == b"/scheme/proc"
++        || path.starts_with(b"/scheme/proc/")
++}
++
++pub fn parse_filetable_into(bytes: &[u8], out: &mut [usize]) -> std::result::Result<usize, c_int> {
++    if !bytes.len().is_multiple_of(8) {
++        return Err(EIO);
++    }
++    let count = bytes.len() / 8;
++    if count > out.len() {
++        return Err(E2BIG);
++    }
++    for (i, chunk) in bytes.chunks_exact(8).enumerate() {
++        let val = u64::from_le_bytes([
++            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
++        ]);
++        out[i] = usize::try_from(val).map_err(|_| EIO)?;
++    }
++    Ok(count)
++}
++
++pub fn find_single_new_fd(before: &[usize], after: &[usize]) -> std::result::Result<usize, c_int> {
++    let mut found = None;
++    for &fd in after {
++        if !before.contains(&fd) {
++            if found.is_some() {
++                return Err(EIO);
++            }
++            found = Some(fd);
++        }
++    }
++    found.ok_or(EIO)
++}
++
++pub fn collect_fds_to_close(table: &[usize], keep: &[usize], out: &mut [usize]) -> usize {
++    let mut n = 0;
++    for &fd in table {
++        if !keep.contains(&fd) && n < out.len() {
++            out[n] = fd;
++            n += 1;
++        }
++    }
++    n
++}
++
++pub fn same_fd_set(a: &[usize], b: &[usize]) -> bool {
++    if a.len() != b.len() {
++        return false;
++    }
++    for &fd in a {
++        if !b.contains(&fd) {
++            return false;
++        }
++    }
++    true
++}
++
++pub fn check_proc_meta_ids(
++    bytes: &[u8],
++    target_uid: u32,
++    target_gid: u32,
++) -> std::result::Result<(), c_int> {
++    if bytes.len() != size_of::<ProcMeta>() {
++        return Err(EPERM);
++    }
++    let mut meta = ProcMeta::default();
++    if plain::copy_from_bytes(&mut meta, bytes).is_err() {
++        return Err(EPERM);
++    }
++    if meta.ruid != target_uid
++        || meta.euid != target_uid
++        || meta.suid != target_uid
++        || meta.rgid != target_gid
++        || meta.egid != target_gid
++        || meta.sgid != target_gid
++    {
++        return Err(EPERM);
++    }
++    Ok(())
++}
++
++pub struct SessionAccounting {
++    pub active_total: usize,
++    pub active_by_uid: HashMap<u32, usize>,
++}
++
++impl SessionAccounting {
++    pub fn new() -> Self {
++        Self {
++            active_total: 0,
++            active_by_uid: HashMap::new(),
++        }
++    }
++
++    pub fn try_reserve(&mut self, uid: u32) -> Result<()> {
++        if self.active_total >= MAX_ACTIVE_SESSIONS {
++            return Err(Error::new(EAGAIN));
++        }
++        let per_uid = self.active_by_uid.get(&uid).copied().unwrap_or(0);
++        if per_uid >= MAX_SESSIONS_PER_UID {
++            return Err(Error::new(EAGAIN));
++        }
++        self.active_total += 1;
++        *self.active_by_uid.entry(uid).or_insert(0) += 1;
++        assert!(self.active_total <= MAX_ACTIVE_SESSIONS);
++        Ok(())
++    }
++
++    pub fn release(&mut self, uid: u32) {
++        if self.active_total > 0 {
++            self.active_total -= 1;
++        }
++        if let Some(count) = self.active_by_uid.get_mut(&uid) {
++            if *count <= 1 {
++                self.active_by_uid.remove(&uid);
++            } else {
++                *count -= 1;
++            }
++        }
++    }
++}
++
++pub struct SessionState {
++    pub caller_uid: u32,
++    pub child_pid: AtomicI32,
++    pub running: AtomicBool,
++    pending_sig: AtomicI32,
++    lifecycle: Mutex<SessionLifecycle>,
++    accounting: Arc<Mutex<SessionAccounting>>,
++}
++
++struct SessionLifecycle {
++    reaped: bool,
++    handle_closed: bool,
++    released: bool,
++}
++
++impl SessionState {
++    pub fn new(caller_uid: u32, accounting: Arc<Mutex<SessionAccounting>>) -> Arc<Self> {
++        Arc::new(Self {
++            caller_uid,
++            child_pid: AtomicI32::new(0),
++            running: AtomicBool::new(true),
++            pending_sig: AtomicI32::new(0),
++            lifecycle: Mutex::new(SessionLifecycle {
++                reaped: false,
++                handle_closed: false,
++                released: false,
++            }),
++            accounting,
++        })
++    }
++
++    pub fn mark_reaped(&self) {
++        self.running.store(false, Ordering::Release);
++        let should_release = {
++            let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
++            lc.reaped = true;
++            if lc.handle_closed && !lc.released {
++                lc.released = true;
++                true
++            } else {
++                false
++            }
++        };
++        if should_release {
++            let mut acc = self.accounting.lock().unwrap_or_else(|e| e.into_inner());
++            acc.release(self.caller_uid);
++        }
++    }
++
++    pub fn mark_handle_closed(&self) {
++        let should_release = {
++            let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
++            lc.handle_closed = true;
++            if lc.reaped && !lc.released {
++                lc.released = true;
++                true
++            } else {
++                false
++            }
++        };
++        if should_release {
++            let mut acc = self.accounting.lock().unwrap_or_else(|e| e.into_inner());
++            acc.release(self.caller_uid);
++        }
++    }
++
++    pub fn send_signal(&self, sig: c_int) -> Result<()> {
++        if !is_allowed_signal(sig) {
++            return Err(Error::new(EINVAL));
++        }
++        if !self.running.load(Ordering::Acquire) {
++            return Err(Error::new(ESRCH));
++        }
++        if self.child_pid.load(Ordering::SeqCst) <= 0 {
++            self.pending_sig.store(sig, Ordering::SeqCst);
++            if self.child_pid.load(Ordering::SeqCst) <= 0 {
++                return Ok(());
++            }
++            let pending = self.pending_sig.swap(0, Ordering::SeqCst);
++            if pending == 0 {
++                return Ok(());
++            }
++            return self.signal_child(pending);
++        }
++        self.signal_child(sig)
++    }
++
++    pub fn publish_child(&self, pid: c_int) {
++        self.child_pid.store(pid, Ordering::SeqCst);
++        let pending = self.pending_sig.swap(0, Ordering::SeqCst);
++        if pending != 0 {
++            let _ = self.signal_child(pending);
++        }
++    }
++
++    fn signal_child(&self, sig: c_int) -> Result<()> {
++        let pid = self.child_pid.load(Ordering::SeqCst);
++        if unsafe { kill(-pid, sig) } == 0 {
++            return Ok(());
++        }
++        let err = last_c_errno();
++        if err != ESRCH {
++            return Err(Error::new(err));
++        }
++        if unsafe { kill(pid, sig) } == 0 {
++            return Ok(());
++        }
++        Err(Error::new(last_c_errno()))
++    }
++}
++
++pub fn child_keep_set(
++    err_write: usize,
++    proc_fd: usize,
++    thread_fd: usize,
++    file_table_fd: usize,
++    namespace_fd: usize,
++    cwd_fd: usize,
++) -> [usize; 9] {
++    [
++        0,
++        1,
++        2,
++        err_write,
++        proc_fd,
++        thread_fd,
++        file_table_fd,
++        namespace_fd,
++        cwd_fd,
++    ]
++}
++
++pub fn select_session_status(
++    err_read_n: usize,
++    err_buf: [u8; 4],
++    wait_errno: c_int,
++    raw_status: c_int,
++) -> StatusEvent {
++    if err_read_n == 4 {
++        StatusEvent::ExecError(i32::from_ne_bytes(err_buf))
++    } else if wait_errno != 0 {
++        StatusEvent::ExecError(wait_errno)
++    } else {
++        StatusEvent::ExitStatus(raw_status)
++    }
++}
++
++pub trait StdioFds {
++    fn is_open(&mut self, fd: usize) -> bool;
++    fn open_null(&mut self) -> Result<usize>;
++    fn dup(&mut self, fd: usize) -> Result<usize>;
++    fn close(&mut self, fd: usize);
++}
++
++pub fn fill_closed_stdio<F: StdioFds>(fds: &mut F) -> Result<()> {
++    for fd in 0..3 {
++        if fds.is_open(fd) {
++            continue;
++        }
++        let null = fds.open_null()?;
++        if null != fd {
++            fds.close(null);
++            return Err(Error::new(EBADF));
++        }
++    }
++    Ok(())
++}
++
++pub fn stdio_handover_fds<F: StdioFds>(
++    fds: &mut F,
++    pty_mask: u8,
++    pty_slave: Option<usize>,
++) -> Result<[usize; 3]> {
++    let mut out = [usize::MAX; 3];
++    for i in 0..out.len() {
++        let src = if pty_mask & (1 << i) != 0 {
++            pty_slave.ok_or(Error::new(EBADF))
++        } else {
++            Ok(i)
++        };
++        match src.and_then(|fd| fds.dup(fd)) {
++            Ok(fd) => out[i] = fd,
++            Err(err) => {
++                for &fd in &out[..i] {
++                    fds.close(fd);
++                }
++                return Err(err);
++            }
++        }
++    }
++    Ok(out)
++}
++
++pub fn relay_output_fd(pty_mask: u8) -> usize {
++    if pty_mask & 2 != 0 {
++        1
++    } else if pty_mask & 4 != 0 {
++        2
++    } else {
++        0
++    }
++}
++
++pub trait RelayIo {
++    fn read_master(&mut self, buf: &mut [u8]) -> Result<usize>;
++    fn read_stdin(&mut self, buf: &mut [u8]) -> Result<usize>;
++    fn read_status(&mut self, buf: &mut [u8]) -> Result<usize>;
++    fn write_out(&mut self, buf: &[u8]);
++    fn sync_out(&mut self);
++    fn write_master(&mut self, buf: &[u8]) -> Result<usize>;
++    fn discard_stdin(&mut self);
++}
++
++pub struct RelayState {
++    pub master_open: bool,
++    pub stdin_open: bool,
++    pub stdin_terminal: bool,
++    pub ended: bool,
++    pub status_buf: [u8; 8],
++    pub status_len: usize,
++    pub pending: Vec<u8>,
++}
++
++impl RelayState {
++    pub fn new(pty_mask: u8, has_master: bool) -> Self {
++        let stdin_terminal = has_master && pty_mask & 1 != 0;
++        Self {
++            master_open: has_master,
++            stdin_open: stdin_terminal,
++            stdin_terminal,
++            ended: false,
++            status_buf: [0; 8],
++            status_len: 0,
++            pending: Vec::new(),
++        }
++    }
++
++    pub fn polls_stdin(&self) -> bool {
++        self.stdin_open && self.master_open && !self.ended && self.pending.is_empty()
++    }
++}
++
++pub fn relay_pty_packet<I: RelayIo>(io: &mut I, packet: &[u8]) {
++    let Some((&header, data)) = packet.split_first() else {
++        return;
++    };
++    if !data.is_empty() {
++        io.write_out(data);
++    }
++    if header & PTY_PACKET_SYNC != 0 {
++        io.sync_out();
++    }
++}
++
++pub fn relay_pending_input<I: RelayIo>(io: &mut I, state: &mut RelayState) {
++    if !state.master_open || state.ended {
++        state.pending.clear();
++        return;
++    }
++    match io.write_master(&state.pending) {
++        Ok(0) => state.pending.clear(),
++        Ok(n) => {
++            state.pending.drain(..n.min(state.pending.len()));
++        }
++        Err(err) if err.errno == EAGAIN || err.errno == EWOULDBLOCK || err.errno == EINTR => {}
++        Err(_) => state.pending.clear(),
++    }
++}
++
++pub fn relay_step<I: RelayIo>(
++    io: &mut I,
++    state: &mut RelayState,
++    master_ready: bool,
++    stdin_ready: bool,
++    status_ready: bool,
++    buf: &mut [u8],
++) -> bool {
++    if status_ready {
++        state.ended = true;
++    }
++    if master_ready && state.master_open {
++        match io.read_master(buf) {
++            Ok(0) => state.master_open = false,
++            Ok(n) => relay_pty_packet(io, &buf[..n]),
++            Err(err) if err.errno == EINTR || err.errno == EAGAIN || err.errno == EWOULDBLOCK => {}
++            Err(_) => state.master_open = false,
++        }
++    }
++    if !state.pending.is_empty() {
++        relay_pending_input(io, state);
++    }
++    if stdin_ready && state.polls_stdin() {
++        match io.read_stdin(buf) {
++            Ok(0) => state.stdin_open = false,
++            Ok(n) => {
++                state.pending.extend_from_slice(&buf[..n]);
++                relay_pending_input(io, state);
++            }
++            Err(err) if err.errno == EINTR => {}
++            Err(_) => state.stdin_open = false,
++        }
++    }
++    if !status_ready {
++        return false;
++    }
++    let len = state.status_len;
++    match io.read_status(&mut state.status_buf[len..]) {
++        Ok(0) => true,
++        Ok(n) => {
++            state.status_len += n;
++            state.status_len == state.status_buf.len()
++        }
++        Err(err) if err.errno == EINTR => false,
++        Err(_) => true,
++    }
++}
++
++pub fn relay_finish<I: RelayIo>(io: &mut I, state: &RelayState, buf: &mut [u8]) {
++    if state.master_open {
++        let mut drained = 0usize;
++        let mut interrupted = 0usize;
++        while drained < MAX_FINAL_DRAIN_BYTES && interrupted < MAX_EINTR_RETRIES {
++            match io.read_master(buf) {
++                Ok(0) => break,
++                Ok(n) => {
++                    drained += n;
++                    relay_pty_packet(io, &buf[..n]);
++                }
++                Err(err) if err.errno == EINTR => interrupted += 1,
++                Err(_) => break,
++            }
++        }
++    }
++    if state.stdin_terminal {
++        io.discard_stdin();
++    }
++}
++
++pub fn create_cloexec_pipe() -> Result<(RawFdGuard, RawFdGuard)> {
++    let mut fds = [-1 as c_int; 2];
++    if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
++        return Err(Error::new(last_c_errno()));
++    }
++    let read_fd = RawFdGuard::new(fds[0] as usize);
++    let write_fd = RawFdGuard::new(fds[1] as usize);
++    libredox::call::fcntl(read_fd.raw(), F_SETFD as usize, O_CLOEXEC as usize)
++        .map_err(|e| Error::new(e.errno()))?;
++    libredox::call::fcntl(write_fd.raw(), F_SETFD as usize, O_CLOEXEC as usize)
++        .map_err(|e| Error::new(e.errno()))?;
++    Ok((read_fd, write_fd))
++}
++
++fn write_all_raw(fd: usize, buf: &[u8]) {
++    let mut off = 0;
++    for _ in 0..MAX_EINTR_RETRIES {
++        if off >= buf.len() {
++            return;
++        }
++        match libredox::call::write(fd, &buf[off..]) {
++            Ok(0) => return,
++            Ok(n) => off += n,
++            Err(e) if e.errno() == EINTR => continue,
++            Err(_) => return,
++        }
++    }
++}
++
++fn read_exact_raw(fd: usize, buf: &mut [u8]) -> std::result::Result<usize, c_int> {
++    let mut off = 0;
++    for _ in 0..MAX_EINTR_RETRIES * 4 {
++        if off >= buf.len() {
++            return Ok(off);
++        }
++        match libredox::call::read(fd, &mut buf[off..]) {
++            Ok(0) => return Ok(off),
++            Ok(n) => off += n,
++            Err(e) if e.errno() == EINTR => continue,
++            Err(e) => return Err(e.errno()),
++        }
++    }
++    Err(EINTR)
++}
++
++fn read_filetable_into(
++    thread_fd: usize,
++    raw_buf: &mut [u8],
++    out_fds: &mut [usize],
++) -> std::result::Result<usize, c_int> {
++    let handle = libredox::call::dup(thread_fd, b"filetable-binary").map_err(|e| e.errno())?;
++    let mut len = 0usize;
++    let res = (|| -> std::result::Result<usize, c_int> {
++        for _ in 0..64 {
++            if len >= raw_buf.len() {
++                return Err(E2BIG);
++            }
++            match libredox::call::read(handle, &mut raw_buf[len..]) {
++                Ok(0) => {
++                    let total = parse_filetable_into(&raw_buf[..len], out_fds)?;
++                    let mut write_idx = 0;
++                    for read_idx in 0..total {
++                        if out_fds[read_idx] != handle {
++                            out_fds[write_idx] = out_fds[read_idx];
++                            write_idx += 1;
++                        }
++                    }
++                    return Ok(write_idx);
++                }
++                Ok(n) => len += n,
++                Err(e) if e.errno() == EINTR => continue,
++                Err(e) => return Err(e.errno()),
++            }
++        }
++        Err(EIO)
++    })();
++    let _ = libredox::call::close(handle);
++    res
++}
++
++fn find_runtime_filetable_fd(
++    table: &[usize],
++    skip: &[usize],
++    fpath_buf: &mut [u8],
++    refresh_bytes: &mut [u8],
++    refresh_fds: &mut [usize],
++) -> std::result::Result<usize, c_int> {
++    let mut found = None;
++    for &fd in table {
++        if skip.contains(&fd) {
++            continue;
++        }
++        let Ok(plen) = libredox::call::fpath(fd, fpath_buf) else {
++            continue;
++        };
++        let Some(path) = fpath_buf.get(..plen) else {
++            continue;
++        };
++        if !path.starts_with(b"/scheme/kernel.proc") {
++            continue;
++        }
++        let Ok(stat) = libredox::call::fstat(fd) else {
++            continue;
++        };
++        if stat.st_size == 0 {
++            continue;
++        }
++        let Ok(fresh) = libredox::call::dup(fd, b"refresh") else {
++            continue;
++        };
++        let mut rlen = 0usize;
++        let read_res = (|| -> std::result::Result<usize, c_int> {
++            for _ in 0..64 {
++                if rlen >= refresh_bytes.len() {
++                    return Err(E2BIG);
++                }
++                match libredox::call::read(fresh, &mut refresh_bytes[rlen..]) {
++                    Ok(0) => return parse_filetable_into(&refresh_bytes[..rlen], refresh_fds),
++                    Ok(n) => rlen += n,
++                    Err(e) if e.errno() == EINTR => continue,
++                    Err(e) => return Err(e.errno()),
++                }
++            }
++            Err(EIO)
++        })();
++        let _ = libredox::call::close(fresh);
++        if let Ok(rn) = read_res
++            && same_fd_set(&refresh_fds[..rn], table)
++        {
++            if found.is_some() {
++                return Err(EIO);
++            }
++            found = Some(fd);
++        }
++    }
++    found.ok_or(EIO)
++}
++
++fn child_fail(err_fd: usize, errno: c_int, code: c_int) -> ! {
++    write_all_raw(err_fd, &errno.to_ne_bytes());
++    let _ = libredox::call::close(err_fd);
++    unsafe { _exit(code) }
++}
++
++fn child_reset_signals_and_umask() {
++    let mut empty: u64 = 0;
++    unsafe {
++        sigemptyset(&mut empty);
++        sigprocmask(SIG_SETMASK, &empty, ptr::null_mut());
++        let dfl = SigAction {
++            sa_handler: 0,
++            sa_flags: 0,
++            sa_restorer: 0,
++            sa_mask: 0,
++        };
++        for sig in 1..=31 {
++            if sig != SIGKILL_NUM && sig != SIGSTOP_NUM {
++                sigaction(sig, &dfl, ptr::null_mut());
++            }
++        }
++        umask(0o022);
++    }
++}
++
++pub fn spawn_sudo_session(
++    req: LaunchRequest,
++    stdio_fds: [RawFdGuard; 3],
++    status_write: RawFdGuard,
++    session: Arc<SessionState>,
++) -> Result<()> {
++    let res = thread::Builder::new()
++        .name("sudo-session".to_string())
++        .spawn(move || {
++            run_session_thread(req, stdio_fds, status_write, session);
++        });
++    match res {
++        Ok(_) => Ok(()),
++        Err(_) => Err(Error::new(EAGAIN)),
++    }
++}
++
++fn send_exec_err(status_write: &RawFdGuard, errno: c_int) {
++    let rec = encode_status_event(StatusEvent::ExecError(errno));
++    write_all_raw(status_write.raw(), &rec);
++}
++
++struct ReapGuard {
++    session: Arc<SessionState>,
++}
++
++impl Drop for ReapGuard {
++    fn drop(&mut self) {
++        self.session.mark_reaped();
++    }
++}
++
++fn run_session_thread(
++    req: LaunchRequest,
++    stdio_fds: [RawFdGuard; 3],
++    status_write: RawFdGuard,
++    session: Arc<SessionState>,
++) {
++    let _reap_guard = ReapGuard {
++        session: Arc::clone(&session),
++    };
++    let result = (|| -> std::result::Result<(), c_int> {
++        let users = AllUsers::basic(Config::default()).map_err(|_| EIO)?;
++        let target = users.get_by_id(0).ok_or(ENOENT)?;
++        let groups = AllGroups::new(Config::default()).map_err(|_| EIO)?;
++        let mut group_ids: Vec<String> = Vec::new();
++        group_ids.push(target.gid.to_string());
++        for group in groups.iter() {
++            if group.gid != target.gid && group.users.iter().any(|u| u == &target.user) {
++                group_ids.push(group.gid.to_string());
++            }
++        }
++        let groups_str = group_ids.join(",");
++
++        let exec_path = resolve_exec_path(&req.argv[0]).map_err(|e| e.errno)?;
++        let exec_cstr = CString::new(exec_path).map_err(|_| EINVAL)?;
++        let cwd_cstr = CString::new(req.cwd.as_str()).map_err(|_| EINVAL)?;
++
++        let mut argv_cstrs = Vec::with_capacity(req.argv.len());
++        for a in &req.argv {
++            argv_cstrs.push(CString::new(a.as_str()).map_err(|_| EINVAL)?);
++        }
++        let mut argv_ptrs: Vec<*mut c_char> = argv_cstrs
++            .iter()
++            .map(|s| s.as_ptr() as *mut c_char)
++            .collect();
++        argv_ptrs.push(ptr::null_mut());
++
++        let env_pairs = build_target_env(
++            &req.env,
++            &target.user,
++            target.uid as u32,
++            &groups_str,
++            &target.home,
++            &target.shell,
++        );
++        let mut env_cstrs = Vec::with_capacity(env_pairs.len());
++        for (k, v) in &env_pairs {
++            env_cstrs.push(CString::new(format!("{k}={v}")).map_err(|_| EINVAL)?);
++        }
++        let mut env_ptrs: Vec<*mut c_char> = env_cstrs
++            .iter()
++            .map(|s| s.as_ptr() as *mut c_char)
++            .collect();
++        env_ptrs.push(ptr::null_mut());
++
++        let (err_read, err_write) = create_cloexec_pipe().map_err(|e| e.errno)?;
++
++        let mut raw_buf = vec![0u8; MAX_TABLE_BYTES].into_boxed_slice();
++        let mut refresh_bytes = vec![0u8; MAX_TABLE_BYTES].into_boxed_slice();
++        let mut before_fds = vec![0usize; MAX_TABLE_ENTRIES].into_boxed_slice();
++        let mut after_fds = vec![0usize; MAX_TABLE_ENTRIES].into_boxed_slice();
++        let mut refresh_fds = vec![0usize; MAX_TABLE_ENTRIES].into_boxed_slice();
++        let mut close_fds = vec![0usize; MAX_TABLE_ENTRIES].into_boxed_slice();
++        let mut fpath_buf = vec![0u8; MAX_FPATH_BYTES].into_boxed_slice();
++
++        let target_uid = target.uid as u32;
++        let target_gid = target.gid as u32;
++        let raw_stdio = [stdio_fds[0].raw(), stdio_fds[1].raw(), stdio_fds[2].raw()];
++        let mut err_write_raw = err_write.raw();
++
++        let pid = unsafe { fork() };
++        if pid < 0 {
++            return Err(last_c_errno());
++        }
++        if pid == 0 {
++            let _ = libredox::call::close(err_read.raw());
++            let _ = libredox::call::close(status_write.raw());
++
++            if err_write_raw < 3 {
++                let mut moved = err_write_raw;
++                for _ in 0..8 {
++                    if moved >= 3 {
++                        break;
++                    }
++                    match libredox::call::dup(moved, b"") {
++                        Ok(nfd) => moved = nfd,
++                        Err(e) => child_fail(err_write_raw, e.errno(), 126),
++                    }
++                }
++                if moved < 3 {
++                    child_fail(err_write_raw, EMFILE, 126);
++                }
++                if let Err(e) = libredox::call::fcntl(moved, F_SETFD as usize, O_CLOEXEC as usize) {
++                    child_fail(err_write_raw, e.errno(), 126);
++                }
++                err_write_raw = moved;
++            }
++
++            if unsafe { setsid() } < 0 {
++                child_fail(err_write_raw, last_c_errno(), 126);
++            }
++
++            if unsafe { setresgid(target_gid, target_gid, target_gid) } != 0 {
++                child_fail(err_write_raw, last_c_errno(), 126);
++            }
++            if unsafe { setresuid(target_uid, target_uid, target_uid) } != 0 {
++                child_fail(err_write_raw, last_c_errno(), 126);
++            }
++
++            let proc_fd = unsafe { redox_cur_procfd_v0() };
++            let thread_fd = unsafe { redox_cur_thrfd_v0() };
++            let mut meta_bytes = [0u8; size_of::<ProcMeta>()];
++            match libredox::call::read(proc_fd, &mut meta_bytes) {
++                Ok(n) if n == size_of::<ProcMeta>() => {
++                    if let Err(err) = check_proc_meta_ids(&meta_bytes, target_uid, target_gid) {
++                        child_fail(err_write_raw, err, 126);
++                    }
++                }
++                _ => child_fail(err_write_raw, EPERM, 126),
++            }
++
++            let before_n = match read_filetable_into(thread_fd, &mut raw_buf, &mut before_fds) {
++                Ok(n) => n,
++                Err(err) => child_fail(err_write_raw, err, 126),
++            };
++            if unsafe { chdir(cwd_cstr.as_ptr()) } != 0 {
++                child_fail(err_write_raw, last_c_errno(), 126);
++            }
++            let after_n = match read_filetable_into(thread_fd, &mut raw_buf, &mut after_fds) {
++                Ok(n) => n,
++                Err(err) => child_fail(err_write_raw, err, 126),
++            };
++            let cwd_fd = match find_single_new_fd(&before_fds[..before_n], &after_fds[..after_n]) {
++                Ok(fd) => fd,
++                Err(err) => child_fail(err_write_raw, err, 126),
++            };
++
++            let mut staged = raw_stdio;
++            for &fd in &staged {
++                match libredox::call::fpath(fd, &mut fpath_buf) {
++                    Ok(n) if n <= fpath_buf.len() && !is_forbidden_stdio_path(&fpath_buf[..n]) => {}
++                    _ => child_fail(err_write_raw, EPERM, 126),
++                }
++            }
++            for slot in &mut staged {
++                if *slot < 3 {
++                    let mut moved = *slot;
++                    for _ in 0..8 {
++                        if moved >= 3 {
++                            break;
++                        }
++                        match libredox::call::dup(moved, b"") {
++                            Ok(nfd) => moved = nfd,
++                            Err(e) => child_fail(err_write_raw, e.errno(), 126),
++                        }
++                    }
++                    if moved < 3 {
++                        child_fail(err_write_raw, EMFILE, 126);
++                    }
++                    *slot = moved;
++                }
++            }
++            for (dst, &src) in staged.iter().enumerate() {
++                if unsafe { dup2(src as c_int, dst as c_int) } < 0 {
++                    child_fail(err_write_raw, last_c_errno(), 126);
++                }
++                if let Err(e) = libredox::call::fcntl(dst, F_SETFD as usize, 0) {
++                    child_fail(err_write_raw, e.errno(), 126);
++                }
++            }
++
++            if req.pty_mask != 0 {
++                let mut tty_fd = None;
++                for i in 0..3 {
++                    if req.pty_mask & (1 << i) != 0 {
++                        tty_fd = Some(i as c_int);
++                        break;
++                    }
++                }
++                if let Some(tfd) = tty_fd
++                    && unsafe { ioctl(tfd, TIOCSCTTY, ptr::null_mut()) } != 0
++                {
++                    child_fail(err_write_raw, last_c_errno(), 126);
++                }
++            }
++
++            let table_n = match read_filetable_into(thread_fd, &mut raw_buf, &mut after_fds) {
++                Ok(n) => n,
++                Err(err) => child_fail(err_write_raw, err, 126),
++            };
++            let namespace_fd = match libredox::call::getns() {
++                Ok(fd) => fd,
++                Err(e) => child_fail(err_write_raw, e.errno(), 126),
++            };
++            let skip = child_keep_set(
++                err_write_raw,
++                proc_fd,
++                thread_fd,
++                usize::MAX,
++                namespace_fd,
++                cwd_fd,
++            );
++            let file_table_fd = match find_runtime_filetable_fd(
++                &after_fds[..table_n],
++                &skip,
++                &mut fpath_buf,
++                &mut refresh_bytes,
++                &mut refresh_fds,
++            ) {
++                Ok(fd) => fd,
++                Err(err) => child_fail(err_write_raw, err, 126),
++            };
++            let keep = child_keep_set(
++                err_write_raw,
++                proc_fd,
++                thread_fd,
++                file_table_fd,
++                namespace_fd,
++                cwd_fd,
++            );
++            let close_n = collect_fds_to_close(&after_fds[..table_n], &keep, &mut close_fds);
++            for &fd in &close_fds[..close_n] {
++                if let Err(e) = libredox::call::close(fd) {
++                    child_fail(err_write_raw, e.errno(), 126);
++                }
++            }
++            let verify_n = match read_filetable_into(thread_fd, &mut raw_buf, &mut refresh_fds) {
++                Ok(n) => n,
++                Err(err) => child_fail(err_write_raw, err, 126),
++            };
++            if collect_fds_to_close(&refresh_fds[..verify_n], &keep, &mut close_fds) != 0 {
++                child_fail(err_write_raw, EIO, 126);
++            }
++
++            child_reset_signals_and_umask();
++
++            unsafe {
++                execve(exec_cstr.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
++            }
++            child_fail(err_write_raw, last_c_errno(), 127);
++        }
++
++        session.publish_child(pid);
++        drop(err_write);
++        drop(stdio_fds);
++
++        let mut err_buf = [0u8; 4];
++        let err_read_n = read_exact_raw(err_read.raw(), &mut err_buf).unwrap_or(0);
++        drop(err_read);
++
++        let mut raw_status: c_int = 0;
++        let wait_errno = loop {
++            let wr = unsafe { waitpid(pid, &mut raw_status, 0) };
++            if wr == pid {
++                break 0;
++            }
++            let err = if wr < 0 { last_c_errno() } else { EIO };
++            if err == EINTR {
++                continue;
++            }
++            break err;
++        };
++        if wait_errno != 0 {
++            unsafe {
++                kill(-pid, SIGKILL_NUM);
++                kill(pid, SIGKILL_NUM);
++            }
++        }
++        session.running.store(false, Ordering::Release);
++
++        if err_read_n == 4 && i32::from_ne_bytes(err_buf) == E2BIG {
++            eprintln!("sudo: child failed before exec with E2BIG (daemon table limit)");
++        }
++        let ev = select_session_status(err_read_n, err_buf, wait_errno, raw_status);
++        let rec = encode_status_event(ev);
++        write_all_raw(status_write.raw(), &rec);
++        Ok(())
++    })();
++
++    if let Err(errno) = result {
++        send_exec_err(&status_write, errno);
++    }
++    drop(status_write);
++}
++
++static SIG_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
++
++extern "C" fn client_signal_handler(sig: c_int) {
++    let fd = SIG_PIPE_WRITE.load(Ordering::Relaxed);
++    if fd >= 0 && sig > 0 && sig <= 64 {
++        let byte = [sig as u8];
++        let _ = libredox::call::write(fd as usize, &byte);
++    }
++}
++
++struct TermiosRestoreGuard {
++    fd: c_int,
++    saved: RedoxTermios,
++    active: bool,
++}
++
++impl TermiosRestoreGuard {
++    fn new(fd: c_int) -> Option<Self> {
++        let mut saved = RedoxTermios::default();
++        if unsafe { tcgetattr(fd, &mut saved) } != 0 {
++            return None;
++        }
++        let mut raw = saved;
++        unsafe {
++            cfmakeraw(&mut raw);
++            if tcsetattr(fd, TCSANOW, &raw) != 0 {
++                return None;
++            }
++        }
++        Some(Self {
++            fd,
++            saved,
++            active: true,
++        })
++    }
++
++    fn restore(&mut self) {
++        if self.active {
++            unsafe {
++                tcsetattr(self.fd, TCSANOW, &self.saved);
++            }
++            self.active = false;
++        }
++    }
++
++    fn reenter_raw(&mut self) {
++        let mut raw = self.saved;
++        unsafe {
++            cfmakeraw(&mut raw);
++            if tcsetattr(self.fd, TCSANOW, &raw) == 0 {
++                self.active = true;
++            }
++        }
++    }
++}
++
++impl Drop for TermiosRestoreGuard {
++    fn drop(&mut self) {
++        self.restore();
++    }
++}
++
++fn install_client_signals(sig_write_fd: c_int) {
++    SIG_PIPE_WRITE.store(sig_write_fd, Ordering::Release);
++    let act = SigAction {
++        sa_handler: client_signal_handler as *const () as usize,
++        sa_flags: SA_RESTART,
++        sa_restorer: 0,
++        sa_mask: 0,
++    };
++    for &sig in &[
++        SIGHUP_NUM,
++        SIGINT_NUM,
++        SIGQUIT_NUM,
++        SIGTERM_NUM,
++        SIGWINCH_NUM,
++        SIGTSTP_NUM,
++        SIGCONT_NUM,
++    ] {
++        unsafe {
++            sigaction(sig, &act, ptr::null_mut());
++        }
++    }
++}
++
++fn set_nonblock(fd: usize) {
++    if let Ok(flags) = libredox::call::fcntl(fd, F_GETFL as usize, 0) {
++        let _ = libredox::call::fcntl(fd, F_SETFL as usize, flags | (O_NONBLOCK as usize));
++    }
++}
++
++fn write_all_client(fd: usize, buf: &[u8]) {
++    let mut off = 0;
++    for _ in 0..MAX_EINTR_RETRIES * 4 {
++        if off >= buf.len() {
++            return;
++        }
++        match libredox::call::write(fd, &buf[off..]) {
++            Ok(0) => return,
++            Ok(n) => off += n,
++            Err(e) if e.errno() == EINTR => continue,
++            Err(_) => return,
++        }
++    }
++}
++
++fn sync_pty_winsize(outer_tty_fd: c_int, pty_master: c_int) {
++    let mut ws = Winsize::default();
++    if unsafe { ioctl(outer_tty_fd, TIOCGWINSZ, (&mut ws as *mut Winsize).cast()) } == 0 {
++        unsafe {
++            ioctl(pty_master, TIOCSWINSZ, (&mut ws as *mut Winsize).cast());
++        }
++    }
++}
++
++struct SysRelayIo {
++    master: usize,
++    status: usize,
++    out_fd: usize,
++}
++
++impl RelayIo for SysRelayIo {
++    fn read_master(&mut self, buf: &mut [u8]) -> Result<usize> {
++        libredox::call::read(self.master, buf).map_err(|e| Error::new(e.errno()))
++    }
++
++    fn read_stdin(&mut self, buf: &mut [u8]) -> Result<usize> {
++        libredox::call::read(0, buf).map_err(|e| Error::new(e.errno()))
++    }
++
++    fn read_status(&mut self, buf: &mut [u8]) -> Result<usize> {
++        libredox::call::read(self.status, buf).map_err(|e| Error::new(e.errno()))
++    }
++
++    fn write_out(&mut self, buf: &[u8]) {
++        write_all_client(self.out_fd, buf);
++    }
++
++    fn sync_out(&mut self) {
++        let _ = libredox::call::fsync(self.out_fd);
++    }
++
++    fn write_master(&mut self, buf: &[u8]) -> Result<usize> {
++        libredox::call::write(self.master, buf).map_err(|e| Error::new(e.errno()))
++    }
++
++    fn discard_stdin(&mut self) {
++        unsafe {
++            tcflush(0, TCIFLUSH);
++        }
++    }
++}
++
++pub struct SysStdioFds;
++
++impl StdioFds for SysStdioFds {
++    fn is_open(&mut self, fd: usize) -> bool {
++        libredox::call::fcntl(fd, F_GETFD as usize, 0).is_ok()
++    }
++
++    fn open_null(&mut self) -> Result<usize> {
++        libredox::call::open("/scheme/null", O_RDWR, 0).map_err(|e| Error::new(e.errno()))
++    }
++
++    fn dup(&mut self, fd: usize) -> Result<usize> {
++        libredox::call::dup(fd, b"").map_err(|e| Error::new(e.errno()))
++    }
++
++    fn close(&mut self, fd: usize) {
++        let _ = libredox::call::close(fd);
++    }
++}
++
++pub fn run_sudo_client(file: &libredox::Fd, cmd: &str, args: &[String]) -> ! {
++    let mut pty_mask: u8 = 0;
++    let mut first_tty_fd: Option<c_int> = None;
++    for fd in 0..3 {
++        if unsafe { isatty(fd as c_int) } != 0 {
++            pty_mask |= 1 << fd;
++            if first_tty_fd.is_none() {
++                first_tty_fd = Some(fd as c_int);
++            }
++        }
++    }
++
++    let mut pty_master: Option<RawFdGuard> = None;
++    let mut pty_slave: Option<RawFdGuard> = None;
++    if pty_mask != 0 {
++        let mut ws = Winsize::default();
++        let ws_ptr = if let Some(tfd) = first_tty_fd
++            && unsafe { ioctl(tfd, TIOCGWINSZ, (&mut ws as *mut Winsize).cast()) } == 0
++        {
++            &ws as *const Winsize
++        } else {
++            ptr::null()
++        };
++        let mut master_raw: c_int = -1;
++        let mut slave_raw: c_int = -1;
++        if unsafe {
++            openpty(
++                &mut master_raw,
++                &mut slave_raw,
++                ptr::null_mut(),
++                ptr::null(),
++                ws_ptr,
++            )
++        } != 0
++        {
++            eprintln!(
++                "sudo: failed to allocate terminal: errno {}",
++                last_c_errno()
++            );
++            exit(1);
++        }
++        let m = RawFdGuard::new(master_raw as usize);
++        let s = RawFdGuard::new(slave_raw as usize);
++        let _ = libredox::call::fcntl(m.raw(), F_SETFD as usize, O_CLOEXEC as usize);
++        let _ = libredox::call::fcntl(s.raw(), F_SETFD as usize, O_CLOEXEC as usize);
++        set_nonblock(m.raw());
++        pty_master = Some(m);
++        pty_slave = Some(s);
++    }
++
++    let cwd = match env::current_dir() {
++        Ok(p) => match p.into_os_string().into_string() {
++            Ok(s) if s.starts_with('/') => s,
++            _ => {
++                eprintln!("sudo: current working directory is not valid UTF-8");
++                exit(1);
++            }
++        },
++        Err(err) => {
++            eprintln!("sudo: cannot read current working directory: {err}");
++            exit(1);
++        }
++    };
++
++    let mut argv = Vec::with_capacity(1 + args.len());
++    argv.push(cmd.to_string());
++    argv.extend(args.iter().cloned());
++
++    let mut filtered_env = Vec::new();
++    for (k, v) in env::vars_os() {
++        if filtered_env.len() >= MAX_ENVS {
++            break;
++        }
++        let (Ok(k), Ok(v)) = (k.into_string(), v.into_string()) else {
++            continue;
++        };
++        if is_allowed_env(&k, &v) {
++            filtered_env.push((k, v));
++        }
++    }
++
++    let launch_req = LaunchRequest {
++        target_user: "root".to_string(),
++        cwd,
++        argv,
++        env: filtered_env,
++        pty_mask,
++    };
++    let encoded = match encode_launch_request(&launch_req) {
++        Ok(b) => b,
++        Err(err) => {
++            eprintln!("sudo: invalid launch request: {err}");
++            exit(1);
++        }
++    };
++    if let Err(err) = file.write(&encoded) {
++        eprintln!("sudo: the sudo daemon refused the launch request: {err}");
++        exit(1);
++    }
++
++    let send_fds = match stdio_handover_fds(
++        &mut SysStdioFds,
++        pty_mask,
++        pty_slave.as_ref().map(RawFdGuard::raw),
++    ) {
++        Ok(fds) => fds,
++        Err(err) => {
++            eprintln!("sudo: failed to copy standard descriptors: {err}");
++            exit(1);
++        }
++    };
++    let (sig_read, sig_write) = match create_cloexec_pipe() {
++        Ok(pair) => pair,
++        Err(err) => {
++            eprintln!("sudo: failed to create signal pipe: {err}");
++            exit(1);
++        }
++    };
++    set_nonblock(sig_read.raw());
++    set_nonblock(sig_write.raw());
++    install_client_signals(sig_write.raw() as c_int);
++
++    let fds_bytes = unsafe {
++        std::slice::from_raw_parts(
++            send_fds.as_ptr().cast::<u8>(),
++            send_fds.len() * size_of::<usize>(),
++        )
++    };
++    if let Err(err) = file.call_wo(fds_bytes, CallFlags::FD, &[]) {
++        eprintln!(
++            "sudo: failed to hand over standard descriptors (terminal mask {pty_mask}): {err}"
++        );
++        exit(1);
++    }
++    drop(pty_slave);
++
++    let status_fd = match file.openat("status", O_CLOEXEC, 0) {
++        Ok(fd) => fd,
++        Err(err) => {
++            eprintln!("sudo: failed to open status channel: {err}");
++            exit(1);
++        }
++    };
++
++    let mut raw_guard = if pty_mask & 1 != 0 {
++        TermiosRestoreGuard::new(0)
++    } else {
++        None
++    };
++
++    let out_fd = relay_output_fd(pty_mask);
++    let mut relay = RelayState::new(pty_mask, pty_master.is_some());
++    let mut io = SysRelayIo {
++        master: pty_master.as_ref().map_or(usize::MAX, RawFdGuard::raw),
++        status: status_fd.raw(),
++        out_fd,
++    };
++    let mut relay_buf = [0u8; MAX_RELAY_BUF];
++
++    loop {
++        let mut pfds = [PollFd {
++            fd: -1,
++            events: 0,
++            revents: 0,
++        }; 4];
++        let mut nfds = 0usize;
++
++        let status_idx = nfds;
++        pfds[nfds] = PollFd {
++            fd: status_fd.raw() as c_int,
++            events: POLLIN,
++            revents: 0,
++        };
++        nfds += 1;
++
++        let sig_idx = nfds;
++        pfds[nfds] = PollFd {
++            fd: sig_read.raw() as c_int,
++            events: POLLIN,
++            revents: 0,
++        };
++        nfds += 1;
++
++        let master_idx = if relay.master_open {
++            let idx = nfds;
++            pfds[nfds] = PollFd {
++                fd: pty_master.as_ref().unwrap().raw() as c_int,
++                events: POLLIN,
++                revents: 0,
++            };
++            nfds += 1;
++            Some(idx)
++        } else {
++            None
++        };
++
++        let stdin_idx = if relay.polls_stdin() {
++            let idx = nfds;
++            pfds[nfds] = PollFd {
++                fd: 0,
++                events: POLLIN,
++                revents: 0,
++            };
++            nfds += 1;
++            Some(idx)
++        } else {
++            None
++        };
++
++        let timeout = if relay.pending.is_empty() {
++            -1
++        } else {
++            PENDING_RETRY_MS
++        };
++        let prc = unsafe { poll(pfds.as_mut_ptr(), nfds as c_ulong, timeout) };
++        if prc < 0 {
++            if last_c_errno() == EINTR {
++                continue;
++            }
++            break;
++        }
++
++        if pfds[sig_idx].revents & POLLIN != 0 {
++            let mut sbuf = [0u8; MAX_SIGNAL_DRAIN];
++            if let Ok(n) = libredox::call::read(sig_read.raw(), &mut sbuf) {
++                for &sb in &sbuf[..n] {
++                    let sig = sb as c_int;
++                    if sig == SIGWINCH_NUM {
++                        if let (Some(tfd), Some(m)) = (first_tty_fd, pty_master.as_ref()) {
++                            sync_pty_winsize(tfd, m.raw() as c_int);
++                        }
++                    } else if sig == SIGTSTP_NUM {
++                        if let Some(g) = raw_guard.as_mut() {
++                            g.restore();
++                        }
++                        let dfl = SigAction {
++                            sa_handler: 0,
++                            sa_flags: 0,
++                            sa_restorer: 0,
++                            sa_mask: 0,
++                        };
++                        unsafe {
++                            sigaction(SIGTSTP_NUM, &dfl, ptr::null_mut());
++                            kill(getpid(), SIGTSTP_NUM);
++                        }
++                    } else if sig == SIGCONT_NUM {
++                        let act = SigAction {
++                            sa_handler: client_signal_handler as *const () as usize,
++                            sa_flags: SA_RESTART,
++                            sa_restorer: 0,
++                            sa_mask: 0,
++                        };
++                        unsafe {
++                            sigaction(SIGTSTP_NUM, &act, ptr::null_mut());
++                        }
++                        if let Some(g) = raw_guard.as_mut() {
++                            g.reenter_raw();
++                        }
++                        if let (Some(tfd), Some(m)) = (first_tty_fd, pty_master.as_ref()) {
++                            sync_pty_winsize(tfd, m.raw() as c_int);
++                        }
++                    } else if let Ok(msg) = encode_signal_msg(sig) {
++                        let _ = file.write(&msg);
++                    }
++                }
++            }
++        }
++
++        let ready = |idx: Option<usize>| {
++            idx.is_some_and(|i| pfds[i].revents & (POLLIN | POLLHUP | POLLERR) != 0)
++        };
++        if relay_step(
++            &mut io,
++            &mut relay,
++            ready(master_idx),
++            ready(stdin_idx),
++            ready(Some(status_idx)),
++            &mut relay_buf,
++        ) {
++            break;
++        }
++    }
++
++    relay_finish(&mut io, &relay, &mut relay_buf);
++    let _ = std::io::stdout().flush();
++    let _ = std::io::stderr().flush();
++    drop(raw_guard);
++    SIG_PIPE_WRITE.store(-1, Ordering::Release);
++
++    if relay.status_len != relay.status_buf.len() {
++        eprintln!("sudo: lost exit status from sudo daemon");
++        exit(1);
++    }
++    match decode_status_event(&relay.status_buf) {
++        Ok(StatusEvent::ExecError(errno)) => {
++            eprintln!(
++                "sudo: failed to execute {cmd}: {}",
++                std::io::Error::from_raw_os_error(errno)
++            );
++            exit(1);
++        }
++        Ok(StatusEvent::ExitStatus(raw_status)) => {
++            if (raw_status & 0x7f) == 0 {
++                exit((raw_status >> 8) & 0xff);
++            }
++            exit(128 + (raw_status & 0x7f));
++        }
++        Err(_) => {
++            eprintln!("sudo: invalid status from sudo daemon");
++            exit(1);
++        }
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 0a52d84..def9871 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -22,6 +22,7 @@ use libredox::error::Result as SysResult;
+ use libredox::flag::{O_CLOEXEC, O_CREAT, O_DIRECTORY};
+ use redox_users::{All, AllGroups, Error, Result, User, auth};
+ 
++pub mod elevate;
+ pub mod unlock;
+ 
+ const DEFAULT_MODE: u16 = 0o700;

@@ -1058,19 +1058,53 @@ def test_ls_loop(vm, args):
 
 
 def test_signal_handle(vm, args):
-    """Logs in as `user` on the serial console and runs signal-handle-probe: a root child that sudo made in the probe's session refuses SIGTERM both from kill() and through a process handle."""
+    """Logs in as `user` on the serial console and verifies all three rows of signal-handle-probe: (A) sudo runs the root command as a fresh daemon child while the sudo client stays user and direct kill/proc-obj on the root pid return EPERM; (B) a root child in a non-root process's own session refuses SIGTERM via kill() and proc-obj with EPERM; (C) passing a procmgr process handle or a kernel proc handle as sudo stdin returns TAG_EXEC_ERR with EPERM."""
     if not vm.wait_serial(r"login: ", args.timeout):
         return False, f"no serial login prompt within {args.timeout}s"
     vm.type("user\n")
     time.sleep(3)
-    since = vm.mark()
-    vm.type("signal-handle-probe\n")
-    verdict = vm.wait_serial(r"signal-handle-probe: (REFUSED|ACCEPTED|INCONCLUSIVE)", 60, since)
-    detail = re.search(r"signal-handle-probe: uid .*", vm.text(since))
-    detail = detail.group(0).strip() if detail else "no result line"
-    if not verdict:
-        return False, f"signal-handle-probe printed no verdict; see {vm.out / 'serial.log'}"
-    return verdict.group(1) == "REFUSED", f"{verdict.group(1)}: {detail}"
+    verdict_re = r"signal-handle-probe: (REFUSED|ACCEPTED|INCONCLUSIVE)"
+
+    def start_row(command, tag):
+        since = vm.mark()
+        deadline = time.monotonic() + 60
+        vm.type(f"bash -c '{command}; echo shp-{tag}-end-$((40+2))'\n")
+        return since, deadline, vm.wait_serial(verdict_re, deadline - time.monotonic(), since)
+
+    def row_returned(tag, since, deadline):
+        pattern = rf"shp-{tag}-end-42"
+        if re.search(pattern, vm.text(since)):
+            return True
+        remaining = deadline - time.monotonic()
+        return remaining > 0 and vm.wait_serial(pattern, remaining, since) is not None
+
+    since_a, deadline_a, verdict_a = start_row("signal-handle-probe", "a")
+    detail_a = re.search(r"signal-handle-probe: uid .*row A.*", vm.text(since_a))
+    detail_a = detail_a.group(0).strip() if detail_a else "no row A line"
+    if not verdict_a:
+        return False, f"signal-handle-probe row A printed no verdict; see {vm.out / 'serial.log'}"
+    if verdict_a.group(1) != "REFUSED":
+        return False, f"row A {verdict_a.group(1)}: {detail_a}"
+    if not row_returned("a", since_a, deadline_a):
+        return False, f"row A did not return to the shell within 60s; see {vm.out / 'serial.log'}"
+    since_b, deadline_b, verdict_b = start_row("sudo signal-handle-probe --same-session", "b")
+    detail_b = re.search(r"signal-handle-probe: uid .*row B.*", vm.text(since_b))
+    detail_b = detail_b.group(0).strip() if detail_b else "no row B line"
+    if not verdict_b:
+        return False, f"signal-handle-probe row B printed no verdict; see {vm.out / 'serial.log'}"
+    if verdict_b.group(1) != "REFUSED":
+        return False, f"row B {verdict_b.group(1)}: {detail_b}"
+    if not row_returned("b", since_b, deadline_b):
+        return False, f"row B's sudo did not return to the shell within 60s; see {vm.out / 'serial.log'}"
+    since_c = vm.mark()
+    vm.type("signal-handle-probe --stdio-handles\n")
+    verdict_c = vm.wait_serial(r"signal-handle-probe: (REFUSED|ACCEPTED|INCONCLUSIVE)", 60, since_c)
+    detail_c = re.search(r"signal-handle-probe: uid .*row C.*", vm.text(since_c))
+    detail_c = detail_c.group(0).strip() if detail_c else "no row C line"
+    if not verdict_c:
+        return False, f"signal-handle-probe row C printed no verdict; see {vm.out / 'serial.log'}"
+    ok = verdict_c.group(1) == "REFUSED"
+    return ok, f"row A REFUSED ({detail_a}); row B REFUSED ({detail_b}); row C {verdict_c.group(1)} ({detail_c})"
 
 
 def test_dlopen_ctor(vm, args):
@@ -4481,6 +4515,97 @@ def test_sudo_stdin(vm, args):
         return False, f"sudo -S over-bound password was not refused (rc={big_rc}); see {vm.out / 'sudo-stdin.txt'}"
     return True, f"default notty refused (rc={notty_rc}), -S right password ran as uid 0 with aligned stdin, wrong refused (rc={bad_rc}), 1025 B over-bound refused (rc={big_rc})"
 
+
+def test_sudo_pty(vm, args):
+    """Checks, as `user` on the serial console, that Ctrl-C in sudo's terminal mode ends the command with exit 130, that the sudo daemon hangs up a pipe-mode command whose client was killed and keeps serving, that a pipe-mode sudo client still writes to its own standard error after the handover, that relayed terminal output carries no NUL byte, and that terminal-mode sudo returns when typed lines have filled its command's terminal."""
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, f"no serial login prompt within {args.timeout}s"
+    vm.type("user\n")
+    time.sleep(3)
+
+    since_1 = vm.mark()
+    vm.type(
+        "bash -c 'sudo sh -c \"echo pty-ready-$((10+1)); exec sleep 30\"; "
+        "echo pty-rc=$?; echo pty-c1-end-$((40+2))'\n"
+    )
+    if not vm.wait_serial(r"pty-ready-11", 30, since_1):
+        (vm.out / "sudo-pty.txt").write_text(vm.text(since_1))
+        return False, f"sudo sleep 30 did not start in PTY mode; see {vm.out / 'sudo-pty.txt'}"
+    time.sleep(0.2)
+    t0 = time.monotonic()
+    vm.type("\x03")
+    found_1 = vm.wait_serial(r"(?s)pty-rc=(\d+)\r?\n.*pty-c1-end-42", 10, since_1)
+    elapsed_1 = time.monotonic() - t0
+    out_1 = vm.text(since_1)
+    if not found_1:
+        (vm.out / "sudo-pty.txt").write_text(out_1)
+        return False, f"Ctrl-C did not end sudo sleep 30; see {vm.out / 'sudo-pty.txt'}"
+    rc_1 = int(found_1.group(1))
+
+    since_next = vm.mark()
+    vm.type("bash -c 'echo pty-next-$((20+3))'\n")
+    next_ok = vm.wait_serial(r"pty-next-23", 15, since_next)
+    out_next = vm.text(since_next)
+
+    since_2 = vm.mark()
+    vm.type(
+        "bash -c 'printf \"\\n\" | sudo -S -- sleep 30 >/dev/null 2>&1 & p=$!; sleep 1; kill -9 $p; "
+        "wait $p 2>/dev/null; sleep 2; echo ps-begin-$((30+1)); printf \"\\n\" | sudo -S -- ps; "
+        "echo ps-end-$((30+2)); printf \"\\n\" | sudo -S -- true; echo hup-true-rc=$?; "
+        "printf \"\\n\" | sudo -S -- no-such-cmd-$((60+1)) >/dev/null 2>/tmp/sudo-pty-err.txt; "
+        "echo keep-rc=$?; cat /tmp/sudo-pty-err.txt; echo pty-c2-end-$((40+2))'\n"
+    )
+    found_2 = vm.wait_serial(
+        r"(?s)ps-begin-31\r?\n(.*?)ps-end-32.*hup-true-rc=(\d+)\r?\n.*keep-rc=(\d+)\r?\n(.*?)pty-c2-end-42",
+        30,
+        since_2,
+    )
+    out_2 = vm.text(since_2)
+
+    found_3 = None
+    out_3 = ""
+    if found_2:
+        since_3 = vm.mark()
+        vm.type(
+            "bash -c 'sudo sh -c \"echo pty-full-$((50+1)); sleep 10\"; "
+            "echo pty-full-rc=$?; echo pty-c3-end-$((40+2))'\n"
+        )
+        if vm.wait_serial(r"pty-full-51", 30, since_3):
+            vm.type("\n" * 70)
+            time.sleep(1)
+            vm.type("\n" * 10)
+        found_3 = vm.wait_serial(r"(?s)pty-full-51\r?\n(.*?)pty-full-rc=(\d+)\r?\n.*pty-c3-end-42", 40, since_3)
+        out_3 = vm.text(since_3)
+    combined = out_1 + "\n" + out_next + "\n" + out_2 + "\n" + out_3
+    (vm.out / "sudo-pty.txt").write_text(combined)
+
+    for bad in ("panicked at", "sudo: lost exit status", "sudo: invalid status"):
+        if bad in combined:
+            return False, f"unexpected diagnostic {bad!r}; see {vm.out / 'sudo-pty.txt'}"
+    if "\x00" in combined:
+        return False, f"relayed output contains {combined.count(chr(0))} NUL bytes; see {vm.out / 'sudo-pty.txt'}"
+    if rc_1 != 130 or elapsed_1 > 5.0:
+        return False, f"Ctrl-C gave rc={rc_1} in {elapsed_1:.2f}s (expected rc=130 within 5s)"
+    if not next_ok:
+        return False, f"next fenced command after Ctrl-C did not complete; see {vm.out / 'sudo-pty.txt'}"
+    if not found_2:
+        return False, f"kill -9 SIGHUP check did not complete; see {vm.out / 'sudo-pty.txt'}"
+    ps_out = found_2.group(1)
+    true_rc = int(found_2.group(2))
+    if "PID" not in ps_out:
+        return False, f"sudo ps printed no process list; see {vm.out / 'sudo-pty.txt'}"
+    if re.search(r"\bsleep\b", ps_out):
+        return False, f"sleep still listed in ps after sudo client kill -9; see {vm.out / 'sudo-pty.txt'}"
+    if true_rc != 0:
+        return False, f"sudo -S -- true after kill -9 exited {true_rc}; see {vm.out / 'sudo-pty.txt'}"
+    keep_rc = int(found_2.group(3))
+    if keep_rc != 1 or "sudo: failed to execute no-such-cmd-61" not in found_2.group(4):
+        return False, f"sudo did not report a missing command on its own standard error (rc={keep_rc}); see {vm.out / 'sudo-pty.txt'}"
+    if not found_3 or int(found_3.group(2)) != 0:
+        full_rc = found_3.group(2) if found_3 else None
+        return False, f"sudo did not return after 80 typed lines filled its command's terminal (rc={full_rc}); see {vm.out / 'sudo-pty.txt'}"
+    echoed_3 = found_3.group(1).count("\n")
+    return True, f"Ctrl-C ended sudo sleep 30 with rc=130 in {elapsed_1:.2f}s, next command ok, pipe-mode client kill -9 ended sleep and daemon still serves, client kept its standard error, no NUL in relayed output, returned after 80 typed lines ({echoed_3} reached its terminal)"
 
 # The nonce the tpm test asks attestd about, in hexadecimal, and the PCRs it compares.
 TPM_NONCE = "f3" * 32
@@ -16403,6 +16528,7 @@ TESTS["graphics-bounds"] = test_graphics_bounds
 TESTS["gpu-heads"] = test_gpu_heads
 TESTS["sudo-notty"] = test_sudo_notty
 TESTS["sudo-stdin"] = test_sudo_stdin
+TESTS["sudo-pty"] = test_sudo_pty
 TESTS["scheme-short-read"] = test_scheme_short_read
 TESTS["event-poll"] = test_event_poll
 TESTS["epoll-shared-fd"] = test_epoll_shared_fd

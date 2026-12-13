@@ -106,7 +106,8 @@ def run_loupe_manifest(vm, args, helpers):
         seq += 1
         tag = seq
         since = vm.mark()
-        vm.type(f"sudo bash -c '{line}; echo lms-end-{tag}-$((40+2))-$?'\n")
+        script = base64.b64encode(line.encode("utf-8")).decode("ascii")
+        vm.type(f"bash -c 'sudo bash -c \"$(echo {script} | base64 -d)\"; echo lms-end-{tag}-$((40+2))-$?'\n")
         if vm.wait_serial(rf"\[sudo\] password|lms-end-{tag}-42-\d", timeout, since):
             if not re.search(rf"lms-end-{tag}-42-\d", vm.text(since)):
                 vm.type("\n")
