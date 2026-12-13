@@ -104,6 +104,7 @@ addrspace-release = "source"
 init-reap = "source"
 float-switch = "source"
 float-control = "source"
+syscall-flags-probe = "source"
 new-thread-exit-probe = {}
 forcekill-wakeup-probe = {}
 sigkill-exit-probe = {}

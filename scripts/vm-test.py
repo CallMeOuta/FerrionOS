@@ -15807,6 +15807,50 @@ def test_init_reap(vm, args):
     return ok, note or "all ten PIDs disappeared, the nested owner collected its child, and the user's process count returned to baseline"
 
 
+def test_syscall_flags(vm, args):
+    """Logs in as `user` and runs syscall-flags-probe: a program's own flag settings cannot make the kernel fail across system calls, and the program gets its own flags back (use --config desktop)."""
+    start = vm.mark()
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, f"no serial login prompt within {args.timeout}s"
+    vm.type("user\n")
+    time.sleep(3)
+    since = vm.mark()
+    vm.type("bash -c 'syscall-flags-probe; echo syscall-flags-probe-exit-$?'\n")
+    found = vm.wait_serial(r"(?s)\n(.*?)syscall-flags-probe-exit-(\d+)\s", 120, since)
+    output = found.group(1) if found else vm.text(since)
+    status = int(found.group(2)) if found else None
+    log = vm.out / "syscall-flags-probe.txt"
+    log.write_text(f"exit {status}\n{output}\n")
+    problems = []
+    if status is None:
+        problems.append("syscall-flags-probe did not exit within 120s")
+    elif status != 0:
+        problems.append(f"syscall-flags-probe exit {status}")
+    uid = re.search(r"syscall-flags-probe: uid=(\d+)", output)
+    if uid is None or int(uid.group(1)) == 0:
+        problems.append(f"uid {uid.group(1) if uid else 'missing'}")
+    cases = ('ordinary', 'kernel-up')
+    missing = [c for c in cases if not re.search(rf"(?m)^syscall-flags-probe: pass {re.escape(c)}\r?$", output)]
+    if missing:
+        problems.append(f"missing pass lines {missing}")
+    if "syscall-flags-probe: FAIL" in output:
+        problems.append("FAIL line")
+    if not re.search(r"(?m)^syscall-flags-probe: PASS\r?$", output):
+        problems.append("no PASS line")
+    if not problems:
+        mark = vm.mark()
+        vm.type("bash -c 'cat /scheme/sys/uname > /dev/null; echo syscall-flags-probe-alive-$?'\n")
+        if not vm.wait_serial(r"syscall-flags-probe-alive-0\s", 30, mark):
+            problems.append("no answer from the guest within 30s after the probe")
+    serial = vm.text(start)
+    for line in ("CS:    0000000000000008", "KERNEL PANIC", "Double fault", "OUT OF MEMORY", "UNHANDLED EXCEPTION"):
+        if line in serial:
+            problems.append(f"serial: {line}")
+    if problems:
+        return False, f"{'; '.join(problems)}; see {log}"
+    return True, "a program's own flag settings could not make the kernel fail across system calls; the program kept its flags, kernel up, nothing on serial"
+
+
 def test_tiocsctty(vm, args):
     """Logs in as `user` and runs tiocsctty-probe through fenced_run: checks forkpty/login_tty (no extra setsid/ioctl in the child) and direct setsid + ioctl(TIOCSCTTY, 0) attach the controlling terminal with tcgetpgrp == pid == sid and ttyname matching ptsname."""
     if not vm.wait_serial(r"login: ", args.timeout):
@@ -16646,6 +16690,7 @@ TESTS["addrspace-release"] = test_addrspace_release
 TESTS["init-reap"] = test_init_reap
 TESTS["float-switch"] = test_float_switch
 TESTS["float-control"] = test_float_control
+TESTS["syscall-flags"] = test_syscall_flags
 
 
 PASSWD_HASH_MIN_MEM_KIB = 65536
