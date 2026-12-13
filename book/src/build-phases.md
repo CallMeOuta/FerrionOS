@@ -102,6 +102,6 @@ If the `build/$ARCH/$CONFIG_NAME/repo.tag` file is up to date, it will not do an
 - If the image is mounted with `make mount`, it is unmounted.
 - QEMU is started with the options that `mk/qemu.mk` builds from the make variables.
 - If the `share` option is used, one `virtiofsd` process is started for each shared directory before QEMU, and they are stopped when QEMU exits (see [VirtIO-FS Shared Directories](./virtio-fs.md)). The `make ch` command does the same for Cloud Hypervisor.
-- The QEMU window is shown. On UEFI the boot is quiet: the screen stays black and then shows a splash with a progress bar, and the bootloader's menu to choose the resolution appears only if a key is pressed in the first second (see [Quiet boot](./boot-process.md#quiet-boot)). A BIOS boot shows the menu.
+- The QEMU window opens. On legacy BIOS, the disk shows a notice asking for UEFI and stops. On UEFI the screen stays black and then shows a splash with a progress bar. Press a key in the first second to open the bootloader's resolution menu (see [Quiet boot](./boot-process.md#quiet-boot)).
 - The bootloader does a bootstrap of the kernel, the kernel starts the init, the init starts the user-space daemons and Orbital.
 - The Orbital login screen appears.

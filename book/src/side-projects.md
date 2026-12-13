@@ -12,7 +12,7 @@ Each component has a recipe directory, `recipes/<category>/<name>/`, with a `rec
 | base | `recipes/core/base` | Essential system services and drivers: `init`, the drivers, the network stack, the audio daemon and others |
 | relibc | `recipes/core/relibc` | The C standard library, written in Rust |
 | RedoxFS | `recipes/core/redoxfs` | The default filesystem |
-| Bootloader | `recipes/core/bootloader` | The boot loader for BIOS and UEFI |
+| Bootloader | `recipes/core/bootloader` | The UEFI bootloader and the x86_64 notice for legacy BIOS |
 | Installer | `recipes/core/installer` | Builds a bootable image; the build system uses it to assemble `harddrive.img` |
 | Ion | `recipes/core/ion` | A shell written for this system |
 | userutils | `recipes/core/userutils` | `login`, `sudo`, `passwd`, `usermod` and the other tools for users and groups |

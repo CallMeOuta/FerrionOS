@@ -28,9 +28,11 @@ Writing the image erases the USB drive.
 
 ## Boot the Machine
 
-Some computers do not boot from USB until it is allowed in the UEFI or BIOS setup. The key that opens the setup or the boot menu differs between machines; it is often Esc or one of the function keys.
+Select the UEFI entry for the USB drive in the boot menu. Some computers require you to enable USB boot in the firmware settings first. The key that opens the settings or the boot menu differs between machines. It is often Esc or one of the function keys.
 
-On UEFI the boot is quiet: a black screen, a splash, then the graphical login ([Boot Process](./boot-process.md#quiet-boot)). Press a key in the first second to see the bootloader's menu and the text log, which is the first thing to try when the boot stops. A BIOS boot shows the menu on every boot.
+If the computer starts the drive in legacy BIOS mode, the disk shows a UEFI notice and stops. Switch to UEFI in the firmware settings and start it again.
+
+On UEFI the screen goes black, then shows a splash and the graphical login ([Boot Process](./boot-process.md#quiet-boot)). Press a key in the first second to see the bootloader's menu and the text log.
 
 Log in with the accounts of your image. To switch between the graphical session and the consoles, hold the **Super** key:
 

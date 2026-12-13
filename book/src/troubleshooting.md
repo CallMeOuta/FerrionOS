@@ -53,8 +53,7 @@ Read the [Debug Methods](#debug-methods) and [Boot](#boot) sections for more det
 
 ### Real Hardware
 
-- Test if your boot problem happens with live mode enabled and disabled: the `L` key toggles live mode in the bootloader's menu. On UEFI the menu appears only when a key is pressed in the first second after power-on, because FerrionOS [boots quietly](./boot-process.md#quiet-boot); a BIOS boot shows the menu without a key press
-- If possible verify if your boot problem happens in UEFI and BIOS (UEFI has BIOS emulation which is called "CSM mode" and can be enabled in the UEFI settings)
+- Test whether your boot problem happens with live mode enabled and disabled. The `L` key toggles live mode in the bootloader's menu. Press a key in the first second after power-on to open the menu, because FerrionOS [boots quietly](./boot-process.md#quiet-boot).
 - Photos are safer and faster to send boot logs than boot log text written by hand, which is error-prone and time consuming
 - Verify if your computer has enough RAM to load the whole FerrionOS image: in live mode the bootloader loads the image into memory, because data streaming from USB is not supported yet. If it has 1GB or less of RAM, use the `server`, `desktop-minimal` or `desktop` configuration to avoid OOM panics
 
@@ -459,7 +458,7 @@ cargo tree --target=x86_64-unknown-redox | grep crate-name
 
 ### Boot
 
-FerrionOS [boots quietly](./boot-process.md#quiet-boot) on UEFI: the screen shows a splash instead of the boot log. Press a key in the first second after power-on to get the bootloader's menu and the text log, or press a key during the splash to see the boot log. Kernel messages always go to the serial port. A BIOS boot shows the menu and the boot log without a key press.
+FerrionOS [boots quietly](./boot-process.md#quiet-boot) on UEFI. Press a key in the first second after power-on to get the bootloader's menu and the text log, or press a key during the splash to see the boot log. Kernel messages always go to the serial port. If you see the UEFI notice, select UEFI or EFI in the firmware settings and start the machine again.
 
 If your boot hangs and the log don't show the reason, you can use the following environment variables to help:
 

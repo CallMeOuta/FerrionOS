@@ -1,0 +1,364 @@
+--- a/asm/x86-unknown-none/bootloader.asm
++++ b/asm/x86-unknown-none/bootloader.asm
+@@ -3,29 +3,9 @@
+ ; stage 1 is sector 0, loaded at 0x7C00
+ %include "stage1.asm"
+ 
+-; GPT area from sector 1 to 33, loaded at 0x7E00
+ times (33*512) db 0
+ 
+-; stage 2, loaded at 0xC000
+-stage2:
+-    %include "stage2.asm"
+-    align 512, db 0
+-stage2.end:
+-
+-; the maximum size of stage2 is 4 KiB
+-times (4*1024)-($-stage2) db 0
+-
+-; ISO compatibility, uses up space until 0x12400
+ %include "iso.asm"
+ 
+-times 3072 db 0 ; Pad to 0x13000
+-
+-; stage3, loaded at 0x13000
+-stage3:
+-    %defstr STAGE3_STR %[STAGE3]
+-    incbin STAGE3_STR
+-    align 512, db 0
+-.end:
+-
+ ; the maximum size of the boot loader portion is 384 KiB
+ times (384*1024)-($-$$) db 0
+--- a/asm/x86-unknown-none/stage1.asm
++++ b/asm/x86-unknown-none/stage1.asm
+@@ -2,221 +2,111 @@
+ SECTION .text
+ USE16
+ 
+-stage1: ; dl comes with disk
+-    ; initialize segment registers
++COM1 equ 0x3F8
++TX_POLLS equ 65535
++TX_EMPTY equ 0x40
++
++stage1:
++    jmp short start
++    nop
++    times 0x5A-($-$$) db 0
++start:
++    cli
+     xor ax, ax
+-    mov ds, ax
+-    mov es, ax
+     mov ss, ax
+-
+-    ; initialize stack
+     mov sp, 0x7C00
++    mov ds, ax
++    mov es, ax
++    cld
++    sti
+ 
+-    ; initialize CS
+-    push ax
+-    push word .set_cs
+-    retf
+-
+-.set_cs:
+-
+-    ; save disk number
+-    mov [disk], dl
+-
+-    mov si, stage_msg
+-    call print
+-    mov al, '1'
+-    call print_char
+-    call print_line
+-
+-    ; read CHS gemotry
+-    ;  CL (bits 0-5) = maximum sector number
+-    ;  CL (bits 6-7) = high bits of max cylinder number
+-    ;  CH = low bits of maximum cylinder number
+-    ;  DH = maximum head number
+-    mov ah, 0x08
+-    mov dl, [disk]
+-    xor di, di
+-    int 0x13
+-    jc error ; carry flag set on error
+-    mov bl, ch
+-    mov bh, cl
+-    shr bh, 6
+-    mov [chs.c], bx
+-    shr dx, 8
+-    inc dx ; returns heads - 1
+-    mov [chs.h], dx
+-    and cl, 0x3f
+-    mov [chs.s], cl
+-
+-    mov eax, (stage2 - stage1) / 512
+-    mov bx, stage2
+-    mov cx, (stage3.end - stage2) / 512
+-    mov dx, 0
+-    call load
+-
+-    mov si, stage_msg
+-    call print
+-    mov al, '2'
+-    call print_char
+-    call print_line
+-
+-    jmp stage2.entry
+-
+-; load some sectors from disk to a buffer in memory
+-; buffer has to be below 1MiB
+-; IN
+-;   ax: start sector
+-;   bx: offset of buffer
+-;   cx: number of sectors (512 Bytes each)
+-;   dx: segment of buffer
+-; CLOBBER
+-;   ax, bx, cx, dx, si
+-; TODO rewrite to (eventually) move larger parts at once
+-; if that is done increase buffer_size_sectors in startup-common to that (max 0x80000 - startup_end)
+-load:
+-    cmp cx, 127
+-    jbe .good_size
+-
++    push ds
++    mov ax, 0x0003
++    int 0x10
++    mov ax, 0x0500
++    int 0x10
++    xor bx, bx
++    xor dx, dx
++    mov ah, 0x02
++    int 0x10
++    pop ds
++
++    mov si, notice
++    mov cx, notice.end - notice
++.video:
++    cld
++    lodsb
++    push ds
+     pusha
+-    mov cx, 127
+-    call load
++    mov bx, 7
++    mov ah, 0x0E
++    int 0x10
+     popa
+-    add eax, 127
+-    add dx, 127 * 512 / 16
+-    sub cx, 127
+-
+-    jmp load
+-.good_size:
+-    mov [DAPACK.addr], eax
+-    mov [DAPACK.buf], bx
+-    mov [DAPACK.count], cx
+-    mov [DAPACK.seg], dx
+-
+-    call print_dapack
+-
+-    cmp byte [chs.s], 0
+-    jne .chs
+-    ;INT 0x13 extended read does not work on CDROM!
+-    mov dl, [disk]
+-    mov si, DAPACK
+-    mov ah, 0x42
+-    int 0x13
+-    jc error ; carry flag set on error
+-    ret
+-
+-.chs:
+-    ; calculate CHS
+-    xor edx, edx
+-    mov eax, [DAPACK.addr]
+-    div dword [chs.s] ; divide by sectors
+-    mov ecx, edx ; move sector remainder to ecx
+-    xor edx, edx
+-    div dword [chs.h] ; divide by heads
+-    ; eax has cylinders, edx has heads, ecx has sectors
+-
+-    ; Sector cannot be greater than 63
+-    inc ecx ; Sector is base 1
+-    cmp ecx, 63
+-    ja error_chs
+-
+-    ; Head cannot be greater than 255
+-    cmp edx, 255
+-    ja error_chs
+-
+-    ; Cylinder cannot be greater than 1023
+-    cmp eax, 1023
+-    ja error_chs
+-
+-    ; Move CHS values to parameters
+-    mov ch, al
+-    shl ah, 6
+-    and cl, 0x3f
+-    or cl, ah
+-    shl dx, 8
+-
+-    ; read from disk using CHS
+-    mov al, [DAPACK.count]
+-    mov ah, 0x02 ; disk read (CHS)
+-    mov bx, [DAPACK.buf]
+-    mov dl, [disk]
+-    push es ; save ES
+-    mov es, [DAPACK.seg]
+-    int 0x13
+-    pop es ; restore EC
+-    jc error ; carry flag set on error
+-    ret
+-
+-print_dapack:
+-    mov bx, [DAPACK.addr + 2]
+-    call print_hex
+-
+-    mov bx, [DAPACK.addr]
+-    call print_hex
+-
+-    mov al, '#'
+-    call print_char
+-
+-    mov bx, [DAPACK.count]
+-    call print_hex
+-
+-    mov al, ' '
+-    call print_char
+-
+-    mov bx, [DAPACK.seg]
+-    call print_hex
+-
+-    mov al, ':'
+-    call print_char
+-
+-    mov bx, [DAPACK.buf]
+-    call print_hex
+-
+-    call print_line
+-
+-    ret
+-
+-error_chs:
+-    mov ah, 0
+-
+-error:
+-    call print_line
+-
+-    mov bh, 0
+-    mov bl, ah
+-    call print_hex
+-
+-    mov al, ' '
+-    call print_char
+-
+-    mov si, error_msg
+-    call print
+-    call print_line
++    pop ds
++    loop .video
++
++    cli
++    cld
++    mov dx, COM1 + 5
++    in al, dx
++    cmp al, 0xFF
++    je .halt
++
++    mov dx, COM1 + 3
++    mov al, 0x80
++    out dx, al
++    mov dx, COM1
++    mov al, 1
++    out dx, al
++    inc dx
++    xor al, al
++    out dx, al
++    mov dx, COM1 + 3
++    mov al, 3
++    out dx, al
++    mov dx, COM1 + 1
++    xor al, al
++    out dx, al
++    inc dx
++    mov al, 0xC7
++    out dx, al
++    mov dx, COM1 + 4
++    mov al, 3
++    out dx, al
++
++    mov si, notice
++.serial:
++    mov dx, COM1 + 5
++    mov cx, TX_POLLS
++.wait:
++    in al, dx
++    cmp al, 0xFF
++    je .halt
++    test al, TX_EMPTY
++    jnz .ready
++    loop .wait
++    jmp .halt
++.ready:
++    cmp si, notice.end
++    je .halt
++    mov dx, COM1
++    lodsb
++    out dx, al
++    jmp .serial
++
+ .halt:
+     cli
+     hlt
+     jmp .halt
+ 
+-%include "print.asm"
+-
+-stage_msg: db "Stage ",0
+-error_msg: db "ERROR",0
+-
+-disk: db 0
+-
+-chs:
+-.c: dd 0
+-.h: dd 0
+-.s: dd 0
+-
+-DAPACK:
+-        db 0x10
+-        db 0
+-.count: dw 0 ; int 13 resets this to # of blocks actually read/written
+-.buf:   dw 0 ; memory buffer destination address (0:7c00)
+-.seg:   dw 0 ; in memory page zero
+-.addr:  dq 0 ; put the lba to read in this spot
++notice:
++    db 13, 10, "FerrionOS needs UEFI firmware.", 13, 10
++    db "Set this computer or virtual machine", 13, 10
++    db "to UEFI (EFI) boot and start it again.", 13, 10
++.end:
+ 
+-times 446-($-$$) db 0
++times 440-($-$$) db 0
++times 6 db 0
+ partitions: times 4 * 16 db 0
+ db 0x55
+ db 0xaa
+--- a/mk/x86-unknown-none.mk
++++ b/mk/x86-unknown-none.mk
+@@ -31,8 +31,10 @@
+ 	$(OBJCOPY) --only-keep-debug "$@" "$@.sym"
+ 	$(OBJCOPY) --strip-debug "$@"
+ 
+-$(BUILD)/%.bin: $(BUILD)/%.elf $(shell find $(SOURCE)/asm/$(TARGET) -type f)
+-	nasm -f bin -o "$@" -l "$@.lst" -D STAGE3="$<" -i"$(SOURCE)/asm/$(TARGET)/" "$(SOURCE)/asm/$(TARGET)/bootloader.asm"
++BIOS_ASM := $(SOURCE)/asm/$(TARGET)
++
++$(BUILD)/bootloader.bin $(BUILD)/bootloader-live.bin: $(BIOS_ASM)/bootloader.asm $(BIOS_ASM)/stage1.asm $(BIOS_ASM)/iso.asm
++	nasm -f bin -o "$@" -l "$@.lst" -i"$(BIOS_ASM)/" "$<"
+ 
+ $(BUILD)/harddrive.bin: $(BUILD)/bootloader.bin $(BUILD)/filesystem.bin
+ 	rm -f "$@.partial"

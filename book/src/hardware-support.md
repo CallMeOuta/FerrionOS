@@ -34,7 +34,7 @@ The drivers live in the `drivers/` directory of the `base` source (recipe `recip
 |--------------|-------------|
 | Hardware interfaces | `acpid` (ACPI), `pcid` (PCI) |
 | Storage | `ided` (IDE), `ahcid` (SATA), `nvmed` (NVMe), `usbscsid` (USB mass storage), `virtio-blkd` |
-| Video | `vesad` (the framebuffer that BIOS VESA or UEFI GOP provides), `ihdgd` (Intel), `virtio-gpud` |
+| Video | `vesad` (the framebuffer that UEFI GOP provides), `ihdgd` (Intel), `virtio-gpud` |
 | Sound | `ac97d`, `ihdad` (Intel HD Audio), `sb16d` |
 | Input | `ps2d` (PS/2 keyboard, mouse and touchpad), `usbhidd` (USB keyboard and mouse) |
 | USB | `xhcid` (xHCI host controllers), `usbhubd` |

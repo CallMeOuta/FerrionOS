@@ -6,7 +6,7 @@ The `drivers/graphics` directory of the `base` source (recipe `recipes/core/base
 
 ### VESA (vesad)
 
-vesad is not really a driver, it writes to a framebuffer given by firmware (via UEFI or BIOS software interrupts).
+`vesad` writes to the framebuffer that the UEFI firmware provides.
 
 On a machine whose GPU neither `ihdgd` nor `virtio-gpud` handles, the display is this framebuffer from the firmware.
 

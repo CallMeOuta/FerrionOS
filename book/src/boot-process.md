@@ -15,7 +15,7 @@ A key pressed while the splash is shown replaces it with the boot log. The kerne
 
 In QEMU, the desktop image goes from power-on to the login prompt in a few seconds this way, and `scripts/vm-test.py boot` checks that no text appears before the login ([Testing](./testing-practices.md)).
 
-A boot through BIOS is not quiet: the bootloader shows its menu and waits, as described below.
+FerrionOS does not start through legacy BIOS firmware. If you start the disk in this mode, it shows a notice asking for UEFI and stops.
 
 Three patches implement the quiet boot. The bootloader patch (`recipes/core/bootloader/ferrion-quiet-boot.patch`) waits for the key and passes `QUIET=1` and `BOOT_BACKGROUND` to the kernel. The kernel patch (`recipes/core/kernel/ferrion-quiet-boot.patch`) keeps the kernel log off the screen when `QUIET=1` is set. The `base` patch (`recipes/core/base/ferrion-boot-splash.patch`) makes `fbbootlogd` draw the splash instead of the boot log.
 
@@ -30,10 +30,10 @@ The build writes a manifest with the hashes of both files, and its signature, in
 - The bootloader's menu, which a key in the first second opens, does not offer the environment editor in such an image.
 - After `make p.<recipe>` or `make push` has changed the kernel or the `initfs`, the image must be signed again. Both targets do that when they unmounted the image themselves. When you had mounted it, run `make verified-boot-sign` after `make unmount`.
 - `make image VERIFIED_BOOT=0` builds an image whose bootloader verifies nothing and offers the environment editor.
-- Verified boot covers the kernel and the `initfs` only. It does not cover the rest of the filesystem, a live image or the BIOS bootloader, and it does not prevent a return to an older signed version. Whoever can write to the disk can replace the bootloader and its key, which only UEFI Secure Boot prevents.
+- Verified boot covers the kernel and the `initfs` only. It does not cover the rest of the filesystem or a live image, and it does not prevent a return to an older signed version. Whoever can write to the disk can replace the bootloader and its key, which only UEFI Secure Boot prevents.
 - With UEFI Secure Boot on and the bootloader signed with your own db key, the firmware checks the bootloader, and the bootloader checks the kernel and the `initfs`. `scripts/secure-boot-test.sh <image>` shows both in QEMU ([Testing](./testing-practices.md#secure-boot)).
 
-Not covered yet: live images, the BIOS bootloader, files beyond the `initfs`, and protection against older signed versions.
+Live images, files beyond the `initfs`, and protection against older signed versions remain outside the scope of verified boot.
 
 ## Measured Boot
 
@@ -44,17 +44,13 @@ When the machine has a TPM 2.0, the UEFI bootloader records what it starts in th
 - PCR 9: the kernel and the `initfs`, and on a verified-boot image first its manifest. On such an image each is recorded after it passed verification.
 - Last, a separator in PCRs 8 and 9.
 
-The bootloader passes a copy of the event log to the kernel as `TPM_EVENT_LOG_ADDR` and `TPM_EVENT_LOG_SIZE` in the boot environment. Without a TPM, or with firmware that lacks the TCG2 protocol, nothing is recorded and the boot is the same. If the firmware refuses a record, the bootloader shows a message that begins "FerrionOS measured boot: the TPM refused a measurement" once and boots on without further records. The BIOS bootloader records nothing. `scripts/measured-boot-test.sh <image>` shows the records in QEMU with a software TPM ([Testing](./testing-practices.md#measured-boot)). No verifier checks these values yet.
+The bootloader passes a copy of the event log to the kernel as `TPM_EVENT_LOG_ADDR` and `TPM_EVENT_LOG_SIZE` in the boot environment. Without a TPM, or with firmware that lacks the TCG2 protocol, nothing is recorded and the boot is the same. If the firmware refuses a record, the bootloader shows a message that begins "FerrionOS measured boot: the TPM refused a measurement" once and boots on without further records. `scripts/measured-boot-test.sh <image>` shows the records in QEMU with a software TPM ([Testing](./testing-practices.md#measured-boot)). No verifier checks these values yet.
 
 ## Boot Loader
 
 ### BIOS Boot
 
-BIOS boot dates back to the [IBM PC](https://dosdays.co.uk/topics/pc_bios.php). Because of its long history, BIOS starts in 16-bit mode (real mode), and the boot loader has to load in several stages to reach the wider modes. The firmware executes the boot sector in the first sector of the main storage device, which is known as the stage 1 bootloader ([OSDev Wiki](https://wiki.osdev.org/Boot_Sequence#Master_Boot_Record)).
-
-The stage 1 bootloader is written in assembly and can be found in `asm/x86-unknown-none/stage1.asm`. Its main task is to read the disk so that it can load stage 2 from another sector of the storage device. The stage 2 bootloader is also written in assembly. It makes the [BIOS functions](https://wiki.osdev.org/BIOS#BIOS_functions) available from protected mode, switches to protected mode (32-bit) or long mode (64-bit) and loads the boot loader written in Rust, called stage 3.
-
-These three stages are combined in one executable that is written to the first megabyte of the storage device. The first code that runs in Rust is `start` in `src/os/bios/mod.rs`. From this point the bootloader follows the common boot process described below.
+FerrionOS needs UEFI. The first sector of an x86_64 disk holds a small program (`asm/x86-unknown-none/stage1.asm`) that prints a notice on the screen and the first serial port and halts. The later BIOS stages are not built.
 
 ### UEFI Boot
 

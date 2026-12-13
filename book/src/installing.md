@@ -76,9 +76,9 @@ This step asks for the general scenario of the installation:
 
 #### 2. Choose a drive
 
-This section lets you choose which storage device you want to install into. When chosen, the disk will be erased, then formatted as GPT with three partitions:
+Choose the storage device where you want to install FerrionOS. The installer erases the disk and gives it the following GPT layout.
 
-- First, a BIOS boot partition for boot using legacy BIOS.
+- First, a reserved megabyte. Its first sector shows a notice when the disk is started by legacy BIOS firmware.
 - Second, a 1 MiB FAT filesystem for the UEFI bootloader.
 - Last, a RedoxFS partition that occupies the rest of the disk.
 
@@ -115,9 +115,9 @@ If you choose any partition, make sure it's not mounted. **Never choose the part
 
 This option will format the partition with the FAT filesystem containing the UEFI bootloader. The bootloader does not have to be on the same disk as RedoxFS, as the bootloader will look to all drives that contain a RedoxFS partition with the help of UEFI services.
 
-This option is meant for installation to an external storage device, or for chainloading to any bootloader that supports it, such as `GRUB`. In some machines, the bootloader can also be directly bootable from BIOS boot device menu or boot priority on firmware setup.
+This option is meant for installation to an external storage device, or for chainloading to any bootloader that supports it, such as `GRUB`. On some machines you can also select the bootloader directly in the UEFI boot menu.
 
-Note that this option only installs the UEFI bootloader. If your machine only supports booting via BIOS, then your only option is to go back and choose the **Whole Drive** option.
+This option only installs the UEFI bootloader. FerrionOS needs UEFI firmware either way.
 
 ---
 

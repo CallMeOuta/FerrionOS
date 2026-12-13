@@ -56,31 +56,9 @@ redoxfs-ar ferrion.img ./sysroot
 
 ### Create a bootable disk
 
-The second option of `redoxfs-mkfs` and third option of `redoxfs-ar` tools accepts a file that contains a raw image to be written as reserved disk space. This is meant to be a bootloader. FerrionOS is booted by the bootloader that the `bootloader` recipe builds (`recipes/core/bootloader`), which carries FerrionOS's patches.
+Use the [installer](./installing.md) to create a bootable FerrionOS disk. It creates a GPT partition table and an EFI system partition containing the UEFI bootloader.
 
-Build the bootloader with the cookbook, from the FerrionOS directory:
-
-```sh
-make r.bootloader
-```
-
-For an x86_64 build, the BIOS bootloader is then at `recipes/core/bootloader/target/x86_64-unknown-redox/stage/usr/lib/boot/bootloader.bios`. With it, you can create a new bootable disk using either `redoxfs-mkfs` or `redoxfs-ar`:
-
-```sh
-redoxfs-mkfs ferrion.img recipes/core/bootloader/target/x86_64-unknown-redox/stage/usr/lib/boot/bootloader.bios
-```
-
-```sh
-redoxfs-ar ferrion.img ./sysroot recipes/core/bootloader/target/x86_64-unknown-redox/stage/usr/lib/boot/bootloader.bios
-```
-
-You can also convert a non-bootable disk into bootable using `redoxfs-clone`:
-
-```sh
-redoxfs-clone ferrion.img ferrion-bootable.img recipes/core/bootloader/target/x86_64-unknown-redox/stage/usr/lib/boot/bootloader.bios
-```
-
-It is not possible to create a UEFI-bootable disk this way: that takes a GPT-partitioned disk with an EFI partition, which only the installer creates (`redox_installer`, recipe `recipes/core/installer`). A dual boot option in the same disk is also impossible if booting from BIOS firmware.
+The optional raw file accepted by `redoxfs-mkfs`, `redoxfs-ar` and `redoxfs-clone` goes into reserved space. Passing `bootloader.bios` there creates no EFI system partition. On x86_64, a legacy BIOS start of that disk only shows the UEFI notice and stops.
 
 Note that the image needs the files `usr/lib/boot/kernel` and `usr/lib/boot/initfs` to be bootable, because the bootloader loads these two. The [build system](./podman-build.md) builds them with the `kernel` and `base` recipes (`recipes/core/kernel` and `recipes/core/base`): after `make r.kernel,base`, each file is in its recipe's `target/x86_64-unknown-redox/stage/usr/lib/boot/` directory.
 
