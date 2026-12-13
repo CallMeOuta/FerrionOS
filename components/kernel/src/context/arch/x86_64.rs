@@ -304,6 +304,7 @@ pub unsafe fn switch_to(prev: &mut super::Context, next: &mut super::Context) {
                         pxor xmm15, xmm15
                     "]
                 ), "
+                    fnclex
                     emms
                     fldcw [{next_fx}+{FCW_OFFSET}]
                     ldmxcsr [{next_fx}+{MXCSR_OFFSET}]
