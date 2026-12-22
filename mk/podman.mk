@@ -29,6 +29,9 @@ ifeq ($(PODMAN_CACHE_PUSH),1)
 PODMAN_CACHE+=--cache-to=$(PODMAN_CACHE_PATH)
 endif
 
+## Seconds after which Podman ends a build container that is still running (0 for no limit); interactive shells have none
+PODMAN_BUILD_TIMEOUT?=43200
+
 ## Podman Home Directory
 PODMAN_HOME=$(ROOT)/build/podman
 ## Podman command with its many arguments
@@ -54,11 +57,13 @@ PODMAN_RUN_HOOK_ARGS=--sccache-shared --sccache-store $(SCCACHE_SHARED_DIR) --sc
 else
 PODMAN_RUN_HOOK_ARGS=
 endif
-PODMAN_RUN=scripts/podman-run.sh $(PODMAN_RUN_HOOK_ARGS) -- $(PODMAN_OPTIONS) $(PODMAN_VOLUMES) $(PODMAN_ENV) $(PODMAN_CONFIG) $(IMAGE_TAG)
+PODMAN_CONTAINER=$(PODMAN_OPTIONS) $(PODMAN_VOLUMES) $(PODMAN_ENV) $(PODMAN_CONFIG) $(IMAGE_TAG)
+PODMAN_RUN=scripts/podman-run.sh $(PODMAN_RUN_HOOK_ARGS) -- --timeout=$(PODMAN_BUILD_TIMEOUT) $(PODMAN_CONTAINER)
+PODMAN_SHELL=scripts/podman-run.sh $(PODMAN_RUN_HOOK_ARGS) -- $(PODMAN_CONTAINER)
 
 container_shell: build/container.tag
 ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) bash
+	$(PODMAN_SHELL) bash
 else
 	@echo PODMAN_BUILD=$(PODMAN_BUILD), please set it to 1 in mk/config.mk
 endif

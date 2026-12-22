@@ -126,7 +126,7 @@ include mk/ci.mk
 
 env: prefix FORCE $(CONTAINER_TAG)
 ifeq ($(PODMAN_BUILD),1)
-	$(PODMAN_RUN) make $@
+	$(PODMAN_SHELL) make $@
 else
 	export PATH="$(PREFIX_PATH):$$PATH" && \
 	bash

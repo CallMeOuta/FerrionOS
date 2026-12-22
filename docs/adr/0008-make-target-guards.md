@@ -9,6 +9,7 @@ Most targets run twice: once on the host, which starts the container, and once i
 ## Decision
 
 - `NOT_ON_PODMAN` marks a run where executing the cookbook binary is not safe, because the container that built it is absent; the clean targets in `Makefile` check it before calling the cookbook.
+- A build container ends after `PODMAN_BUILD_TIMEOUT` seconds, 12 hours by default, because a stuck `make` in a container outlives the `make` that started it and would hold a CPU until someone notices. The limit is above the longest clean desktop build expected on a busy host (10 hours). Finished recipes stay cooked, so the next run continues from there. `PODMAN_BUILD_TIMEOUT=0` removes the limit. `make env` and `make container_shell` have none, because a person works in them.
 - `SKIP_CHECK_TOOLS=1` skips the host tool checks of `mk/depends.mk`, for hosts whose tools are managed outside the build, such as a Nix shell or CI.
 - `bc.%` with `REPO_BINARY=0` set explicitly, and `sc.%` with `REPO_BINARY=1`, change only the named recipes' rule (`change-rule-local`), so their dependencies are not switched as well. An empty `REPO_BINARY` changes the dependencies too.
 - `repo-rollback.%` touches the container tag and the cookbook tag after checking out the old commit; otherwise the older files look newer than the tags and Podman and the cookbook rebuild.
@@ -22,6 +23,7 @@ Dropping a `touch` after a rollback costs a full container or cookbook rebuild; 
 ## Where
 
 - `Makefile`: `NOT_ON_PODMAN`, the `clean` and `distclean` targets, `KPROF_OPTIONS`, `KPROF_FLAMEGRAPH_OPTIONS`
+- `mk/podman.mk`: `PODMAN_BUILD_TIMEOUT`, `PODMAN_RUN`, `PODMAN_SHELL`
 - `mk/depends.mk`: `SKIP_CHECK_TOOLS`
 - `mk/repo.mk`: `bc.%`, `sc.%`, `repo-rollback.%`
 - `mk/virtiofs.mk`: the `share` parsing block
