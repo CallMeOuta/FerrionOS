@@ -17,14 +17,20 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from staged_files import staged_files
+
 ROOT = Path(__file__).resolve().parent.parent
-BASELINE = ROOT / "scripts" / "naming-check.baseline.jsonl"
+BASELINE = "scripts/naming-check.baseline.jsonl"
 CLASSES = ("legal", "upstream", "identifier", "readme-fork", "fail")
 USAGE = f"""Lists the lines of tracked files that name the upstream project, classified by AGENTS.md "Naming".
 
-Usage: {sys.argv[0]} [--json]
-  --json  one JSON object per line: path, line, class, text
-Exit code 1 when a `fail` line is absent from {BASELINE.relative_to(ROOT)}."""
+Usage: {sys.argv[0]} [--json] [--staged] [--root <repository>]
+  --json    one JSON object per line: path, line, class, text
+  --staged  only the files the next commit adds or changes, as they are staged
+  --root    check another repository (ferrion-hardware) against its own baseline
+Exit code 1 when a `fail` line is absent from the repository's {BASELINE}."""
 
 NAME = re.compile(r"redox", re.IGNORECASE)
 
@@ -118,14 +124,20 @@ def classify(path, text):
     return "fail"
 
 
-def scan():
-    files = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, check=True,
+def tracked_files(root):
+    files = subprocess.run(["git", "ls-files", "-z"], cwd=root, check=True,
                            capture_output=True).stdout.decode().split("\0")
-    out = []
-    for path in sorted(f for f in files if f and f not in SKIP_PATHS):
+    for path in sorted(f for f in files if f):
         try:
-            data = (ROOT / path).read_bytes()
+            yield path, (root / path).read_bytes()
         except (IsADirectoryError, FileNotFoundError):
+            continue
+
+
+def scan(files):
+    out = []
+    for path, data in files:
+        if path in SKIP_PATHS:
             continue
         if b"\0" in data or not NAME.search(data.decode("utf-8", "replace")):
             continue
@@ -137,18 +149,25 @@ def scan():
 
 
 def main(argv):
-    as_json = False
-    for arg in argv:
+    as_json = staged = False
+    root = ROOT
+    args = iter(argv)
+    for arg in args:
         if arg == "--json":
             as_json = True
+        elif arg == "--staged":
+            staged = True
+        elif arg == "--root" and (value := next(args, None)):
+            root = Path(value).resolve()
         else:
             print(USAGE, file=sys.stderr)
             return 0 if arg in ("-h", "--help") else 2
-    results = scan()
+    results = scan(staged_files(root) if staged else tracked_files(root))
 
     known = set()
-    if BASELINE.exists():
-        for raw in BASELINE.read_text().splitlines():
+    baseline = root / BASELINE
+    if baseline.exists():
+        for raw in baseline.read_text().splitlines():
             if raw.strip():
                 b = json.loads(raw)
                 if b["class"] == "fail":
@@ -163,7 +182,10 @@ def main(argv):
         print(", ".join(f"{c} {counts[c]}" for c in CLASSES))
         for r in new:
             print(f"NEW FAIL {r['path']}:{r['line']}: {r['text']}")
-        if not new:
+        if new:
+            print('Write "upstream" for the project FerrionOS forked, or "FerrionOS" for this one. '
+                  'FerrionOS\'s AGENTS.md, Naming, lists the exceptions.')
+        else:
             print("No fail outside the baseline. Details: --json")
     return 1 if new else 0
 

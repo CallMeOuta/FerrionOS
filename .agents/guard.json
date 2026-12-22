@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "commands": [
+    {
+      "deny": [
+        "gh pr create ** --repo*", "gh pr create ** -R*",
+        "gh pr comment ** --repo*", "gh pr comment ** -R*", "gh pr comment ** http*",
+        "gh pr review ** --repo*", "gh pr review ** -R*", "gh pr review ** http*",
+        "gh issue create ** --repo*", "gh issue create ** -R*",
+        "gh issue comment ** --repo*", "gh issue comment ** -R*", "gh issue comment ** http*",
+        "glab mr create", "glab mr note", "glab issue create", "glab issue note",
+        "git send-email"
+      ],
+      "why": "This project sends no issues, comments, pull requests or patches to other projects. For this repository's own tracker, run gh here without a repository flag or URL."
+    },
+    {
+      "deny": ["git ** commit ** --no-verify", "git ** commit ** -n", "git ** push ** --no-verify"],
+      "why": "The hooks keep personal information and private files out of a public history. Fix what the hook names instead of skipping it."
+    },
+    {
+      "deny": ["*hw-stick.py prepare", "python3 ** *hw-stick.py prepare"],
+      "why": "This erases a whole USB disk, and only the maintainer runs it. Use create-image and rehearse it in the VM (docs/testing.md, First-boot USB rehearsal)."
+    }
+  ]
+}

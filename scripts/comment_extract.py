@@ -891,8 +891,10 @@ def safe_path(root, path):
 
 
 def scan_file(root, path, config=None):
-    full = safe_path(root, path)
-    data = full.read_bytes()
+    return scan_bytes(safe_path(root, path).read_bytes(), path, config)
+
+
+def scan_bytes(data, path, config=None):
     if b"\0" in data[:8192]:
         return []
     try:
@@ -920,24 +922,32 @@ def read_config(path):
     return config
 
 
-def inventory(root, config=None, exclude=()):
-    config = config or {}
+def tracked_files(root):
     files = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, check=True).stdout.decode().split("\0")
+    return [f for f in sorted(set(files)) if f]
+
+
+def inventory(root, config=None, exclude=(), staged=None):
+    config = config or {}
+    files = tracked_files(root) if staged is None else sorted(staged)
     skip = [re.compile(x) for x in list(exclude) + config.get("skip", []) +
             [r"\.patch$", r"\.(md|json|jsonl|lock|svg|png|jpg|txt|csv|diff)$", r"(^|/)Cargo\.lock$"]]
     recs, total_lines, scanned = [], 0, []
-    for f in sorted(set(files)):
-        if not f or any(s.search(f) for s in skip):
+    for f in files:
+        if any(s.search(f) for s in skip):
             continue
-        full = Path(root) / f
-        if full.is_symlink() or not full.is_file():
-            continue
-        data = full.read_bytes()
+        if staged is None:
+            full = Path(root) / f
+            if full.is_symlink() or not full.is_file():
+                continue
+            data = safe_path(root, f).read_bytes()
+        else:
+            data = staged[f]
         if not lang_of(f, data[:200].decode("utf-8", errors="replace")):
             continue
         scanned.append(f)
         total_lines += len(data.splitlines())
-        recs.extend(scan_file(root, f, config))
+        recs.extend(scan_bytes(data, f, config))
     return recs, total_lines, scanned
 
 
