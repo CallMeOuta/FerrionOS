@@ -8,6 +8,10 @@ FerrionOS signs its boot files in two layers. Verified boot: the UEFI bootloader
 
 ## Decision
 
+### UEFI only
+
+FerrionOS starts through UEFI only (the maintainer, 2026-12-12). An x86_64 disk started by BIOS asks for UEFI and halts. The BIOS loader and installer code that remains is removed once every guest check passes under UEFI, so nothing new is built on it.
+
 ### Signing an image (verified boot)
 
 - `scripts/verified-boot-sign.sh` turns an image into a verified-boot image; `make image` runs it on `harddrive.img` when `VERIFIED_BOOT=1`, the default (`mk/config.mk`), through `VERIFIED_BOOT_SIGN` in `mk/disk.mk`, which appends the image's path. It writes `usr/lib/boot/manifest` (the SHA-512 of `usr/lib/boot/kernel` and `usr/lib/boot/initfs`) and `usr/lib/boot/manifest.sig` (its Ed25519 signature), and puts the public key into the bootloader's key slot. The cooked bootloader has an empty slot and verifies nothing.

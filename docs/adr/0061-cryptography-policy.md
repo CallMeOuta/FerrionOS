@@ -42,6 +42,11 @@ Four exceptions are allowed, each strictly confined to its own case:
 3. **Forced AES:** An AES-256-GCM disk volume moved to a CPU without AES instructions opens with constant-time software AES, warns once, and offers a live re-suite to XChaCha20-Poly1305 (planned under PQ10). A TPM encrypted session uses AES-256 when the TPM lists it and falls back to AES-128 for that session only when the TPM lists no AES-256.
 4. **Peers that need it:** X25519 + ML-KEM-768 is allowed where a peer or protocol offers no sntrup761, and classical P-256 or P-384 fallback is allowed only when a peer offers neither a hybrid group nor X25519.
 
+### Decided on 2026-12-10, not built yet
+
+- Desktop images stop trusting certificate authorities with P-256 keys by 2027-03-15 at the latest. P-256 leaf keys stay accepted. `scripts/tls-endpoint-check.py` already flags a P-256 authority on the hosts it checks.
+- Security keys (FIDO2) use Ed25519 only, and a touch only.
+
 ### Release authenticity limit
 
 No SLH-DSA release or boot-manifest key exists until a hardware token supports holding one. Format 2 (planned under PQ2 and PQ3) reserves the SLH-DSA key and signature slots and carries the verification path, so enabling SLH-DSA later is a key ceremony rather than a format change. Until that hardware token exists and signs releases, releases and boot manifests are signed with Ed25519 alone, and **release authenticity is not post-quantum yet**.

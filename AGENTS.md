@@ -21,7 +21,7 @@ Read the matching guide before starting:
 - What still comes from upstream's servers and repositories: [`docs/upstream.md`](docs/upstream.md)
 - Writing a commit message, or any text a user or reader sees, or reusing work linked from an issue: [`docs/code-policy.md`](docs/code-policy.md)
 - Why the code is the way it is, before changing an area or reversing a choice: the decision records in [`docs/adr/`](docs/adr/README.md)
-- Roadmaps, when `plans/` exists on this machine (it is kept out of git, so a clone has none): `plans/kernel-roadmap.md` before setting up hosting or forks or starting kernel, relibc or RedoxFS work; `plans/product-roadmap.md` before deciding what to build next for users; `plans/linux-driver-compat.md` before porting a Linux driver; `plans/performance-roadmap.md` before changing a build flag, a hot path or a hardening default; `plans/security-roadmap.md` as Security says. Never commit them.
+- Roadmaps, when `plans/` exists on this machine (it is kept out of git, so a clone has none): `plans/kernel-roadmap.md` before setting up hosting or forks or starting kernel, relibc or RedoxFS work; `plans/product-roadmap.md` before deciding what to build next for users; `plans/linux-driver-compat.md` before porting a Linux driver; `plans/performance-roadmap.md` before changing a build flag, a hot path or a hardening default; `plans/security-roadmap.md` as Security says.
 
 New documentation goes where its genre lives: task procedure in `agents/skills/`, reference in `docs/`, user documentation in the FerrionOS Book, `book/`.
 
@@ -36,7 +36,7 @@ New documentation goes where its genre lives: task procedure in `agents/skills/`
 - The code in this repository is the source of truth. The book in `book/` lags behind it: where they disagree, follow the code.
 - A failure that also happens without your change is pre-existing. Report it with its log and move on.
 - Code brought in from another project keeps its license notice and names its source.
-- Code carries no comments ([ADR 0001](docs/adr/0001-no-code-comments.md)). A decision goes into an ADR in `docs/adr/`, and a hack or an unfinished state into an issue. What stays: license, copyright and source notices, directives a tool reads, the documentation of make targets, build variables and emulator options in `Makefile` and `mk/*.mk`, and the reason for a setuid, setgid or world-write `mode`. After deleting comments, lower the baseline with `python3 scripts/comment-check.py --update`; its counts only go down.
+- Code carries no comments ([ADR 0001](docs/adr/0001-no-code-comments.md)). A decision goes into an ADR in `docs/adr/`, and a hack or an unfinished state into an issue. What stays: license, copyright and source notices, directives a tool reads, the documentation of make targets, build variables and emulator options in `Makefile` and `mk/*.mk`, and the reason for a setuid, setgid or world-write `mode`. After deleting comments, run `python3 scripts/comment-check.py --update`.
 - Code brought in byte-exact (patches, fetched `source/`) and imported lines under `components/` keep their comments; new code there carries none. In the kernel, relibc, base and RedoxFS trees, only an upstream merge or the port of a patch written before the trees moved here may run `scripts/components-check.py --rebaseline <name>`; [ADR 0027](docs/adr/0027-monorepo.md) has the rules for the other trees.
 - Code FerrionOS owns follows TigerStyle ([ADR 0024](docs/adr/0024-tigerstyle.md)): every loop, queue, buffer and retry has a named upper bound with a defined error at it, invariants are asserted where they are relied on, and services allocate from bounded pools.
 - Agents write no unit tests ([ADR 0025](docs/adr/0025-tests-without-unit-tests.md)). A change is proven by a VM check in `scripts/vm-test.py`, a differential test against a reference system, or a deterministic simulation test, red before the change and green after.
@@ -55,11 +55,9 @@ FerrionOS is unhardened today. Before changing accounts, file modes, scheme list
 - A change that widens access is named in your report with its reason: a scheme added to `/etc/login_schemes.toml` or `/etc/contain.toml`, an account or group membership, a service started at boot, a hardening flag turned off for a recipe, an option added to `PODMAN_OPTIONS`.
 - A hardening default ships with its toggle, its note and its check, as "How a hardening change ships" in the roadmap describes.
 - A weakness found in a fetched component goes to the maintainer privately, with the file and commit, and stays out of public trackers.
-- Personal information stays out of the repository and its history: no names, account handles, e-mail addresses, home-directory paths or details of anyone's machine, in files or in commit messages. Write "the maintainer" for the person who decides.
+- Personal information stays out of the repository and its history: no names, account handles, e-mail addresses, home-directory paths or details of anyone's machine, in files or in commit messages. Write "the maintainer" for the person who decides. Evidence names the build machine only by QEMU's version or the instruction sets a measurement needs, never by its GPU, CPU model, driver, clock or kernel version.
 
 # Naming
-
-`python3 scripts/naming-check.py` checks these rules after a change to any text.
 
 - Write `FerrionOS` wherever text names the OS or project this repository builds: prose, comments, messages, package descriptions, labels a user sees.
 - The name of the upstream project is never written in FerrionOS's text, the book, docs and links included. Where the fact matters, write "upstream" ("the upstream project", "upstream's packages"). There are three exceptions:
@@ -67,6 +65,7 @@ FerrionOS is unhardened today. Before changing accounts, file modes, scheme list
   2. Identifiers and strings that other software matches, which would break if renamed: target triples such as `x86_64-unknown-redox`, crate, package, recipe, file and directory names (RedoxFS, relibc, `redox_syscall`, `redox.patch`), make and environment variables (`HOSTED_REDOX`), the `uname -s` value the kernel reports and code compares, `ID_LIKE` in os-release, and URLs that code or a recipe fetches. Prose may name a component by its identifier. Before renaming such a string, `rg` it across the repository, then rename every use together or keep it.
   3. Files applied byte-exact from upstream: `*.patch` files, anything under a fetched recipe's `source/`, and imported upstream lines under `components/` baselined in `scripts/naming-check.baseline.jsonl`.
 - `README.md` and the book's introduction (`book/src/introduction.md`) each have one sentence saying FerrionOS began as a fork and is not affiliated with the upstream project; they are the only other places the name appears.
+- The maintainer decided to rename every remaining upstream identifier, with no alias kept; legal notices stay. Until a name's rename lands as its own change, keep using the existing name under exception 2. New ports and new identifiers use FerrionOS names.
 
 # Architectures
 
@@ -74,9 +73,9 @@ FerrionOS is unhardened today. Before changing accounts, file modes, scheme list
 
 # Display
 
-FerrionOS has no X11 support except one: Xwayland inside a game session's own compositor (the gamescope route in `plans/gamescope.md`, not built yet). Nothing else has an X server, Xwayland, an X11 client library, X11 protocol headers or X11 code compiled in, including the desktop's compositors. Ports build with X11 disabled (meson `-Dx11=disabled`, cmake `-DWITH_X11=OFF`, configure `--without-x`, cargo features without `x11` or `xwayland`) and use Wayland or Orbital.
+FerrionOS has no X11 support except one: Xwayland inside a game session's own compositor (the gamescope route in `plans/gamescope.md`, not built yet). Nothing else has an X server, Xwayland, an X11 client library, X11 protocol headers or X11 code compiled in, including the desktop's compositors. Ports use Wayland or Orbital.
 
-A recipe never depends on an X11 library: `python3 scripts/no-x11-check.py` fails when one does. The check has no exemption today, and the game session's recipes are the only ones that may get one. It does not see X11 enabled by a build flag, so check a port's flags yourself.
+`python3 scripts/no-x11-check.py` fails on an X11 dependency and on a flag or cargo feature that turns X11 on; only the game session's recipes may ever get an exemption. It cannot see a port whose X11 is on by default, so pass the flag that turns it off (meson `-Dx11=disabled`, cmake `-DWITH_X11=OFF`, configure `--without-x`).
 
 # Running builds
 

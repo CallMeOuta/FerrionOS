@@ -42,8 +42,23 @@ At rung 1, run `python3 scripts/shipped-pins-check.py` after changing a shipped 
 - Cook with `CI=1 COOKBOOK_LOGS=true` in the environment. `CI` turns off the cookbook's terminal interface, which needs a terminal and waits at a prompt when a recipe fails. `COOKBOOK_LOGS=true` keeps each recipe's output in `build/logs/<target>/<recipe>.log`.
 - A Podman build runs `podman run --interactive` and adds `--tty` only when make's standard input is a terminal (`PODMAN_INTERACTIVE` in `mk/podman.mk`). A Podman-mode make started from a script, a pipe or a service needs no pseudo-terminal. Keep `CI=1` set there, as above.
 - Write the whole output of a long command to a log file and read it from there. What `grep`, `head` or `tail` drop from a pipe costs a whole run to get back.
+- Search serial logs with `rg -a`. One NUL byte makes plain `rg` treat the log as binary, so a line looks missing.
 - Run a check again only after changing something it covers. A cook is incremental: an unchanged recipe reports `cached`.
 - A failure in a recipe or test you did not touch is usually pre-existing. Git recipes without `rev` follow upstream's branch head, so any fetch can bring in a broken commit; `target/<target>/source_info.toml` in the recipe directory records the revision that was built. Check [`platform-state.md`](platform-state.md) for a known limit, report the failure with its log, and keep it out of your change.
+
+## Checks to require, by what changed
+
+Names are `scripts/vm-test.py` tests. They come on top of the check that proves the change itself.
+
+| Change | Also run |
+|---|---|
+| Any relibc code | `exec-handles`, `boot`, `shells` |
+| relibc signals | the row above, and `sigcont-delivery --config net-test` |
+| Kernel event queue, epoll, poll, or a daemon's `fevent` | `event-readiness`, `event-readiness-flip` on virtio and venus, `epoll-shared-fd` |
+| The same, touching netstack, ptyd or signals | the row above, and `daemon-continue`, `blocked-wait`, `relibc-signal-wait`, `fd-primitives`, `net-lease` |
+| `syscall/futex.rs` in the kernel | `futex-exits`, `fork-wake`, and `hardened-malloc-hotpath` on an otherwise idle host |
+| A scheme path sealed, renamed or removed | `disk-install`, `install-helper-identity`, `one-password` |
+| Any kernel code | a type-check for aarch64 and riscv64gc (`components/kernel/targets/`), because an x86_64 build does not compile their code |
 
 ## Suites that run inside the OS
 
