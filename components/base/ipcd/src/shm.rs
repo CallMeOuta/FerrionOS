@@ -10,19 +10,27 @@ use syscall::data::Stat;
 use syscall::error::*;
 use syscall::schemev2::NewFdFlags;
 use syscall::{
-    Error, Map, MapFlags, MremapFlags, Result, MAP_PRIVATE, PAGE_SIZE, PROT_READ, PROT_WRITE,
+    Error, Map, MapFlags, MremapFlags, Result, MAP_PRIVATE, O_ACCMODE, O_RDONLY, O_STAT, O_WRONLY,
+    PAGE_SIZE, PROT_READ, PROT_WRITE,
 };
 
 enum Handle {
-    Shm(Rc<str>),
+    Shm { path: Rc<str>, access: usize },
     Directory(Rc<str>),
     SchemeRoot,
 }
 impl Handle {
     fn as_shm(&self) -> Result<&Rc<str>, Error> {
         match self {
-            Self::Shm(path) => Ok(path),
+            Self::Shm { path, .. } => Ok(path),
             Self::SchemeRoot | Self::Directory(_) => Err(Error::new(EBADF)),
+        }
+    }
+
+    fn as_shm_opened_for(&self, needed: usize) -> Result<&Rc<str>, Error> {
+        match self {
+            Self::Shm { path, access } if access & needed == needed => Ok(path),
+            _ => Err(Error::new(EBADF)),
         }
     }
 }
@@ -34,6 +42,25 @@ pub struct ShmHandle {
     buffer: MmapGuard,
     refs: usize,
     unlinked: bool,
+    uid: u32,
+    gid: u32,
+    mode: u16,
+}
+impl ShmHandle {
+    fn permits(&self, uid: u32, gid: u32, access: usize) -> bool {
+        let allowed = if uid == 0 {
+            0o6
+        } else if uid == self.uid {
+            self.mode >> 6
+        } else if gid == self.gid {
+            self.mode >> 3
+        } else {
+            self.mode
+        };
+        let read = access & O_RDONLY == 0 || allowed & 0o4 != 0;
+        let write = access & O_WRONLY == 0 || allowed & 0o2 != 0;
+        read && write
+    }
 }
 pub struct ShmScheme {
     maps: BTreeMap<Rc<str>, ShmHandle>,
@@ -53,14 +80,13 @@ impl SchemeSync for ShmScheme {
         Ok(self.handles.insert(Handle::SchemeRoot))
     }
 
-    //FIXME: Handle O_RDONLY/O_WRONLY/O_RDWR
     fn openat(
         &mut self,
         dirfd: usize,
         path: &str,
         flags: usize,
-        _fcntl_flags: u32,
-        _ctx: &CallerCtx,
+        fcntl_flags: u32,
+        ctx: &CallerCtx,
     ) -> Result<OpenResult> {
         let handle = self.handles.get(dirfd)?;
         let path = match handle {
@@ -77,10 +103,20 @@ impl SchemeSync for ShmScheme {
             });
         }
 
+        let open_flags = flags | fcntl_flags as usize;
+        let access = if open_flags & O_STAT != 0 {
+            0
+        } else {
+            open_flags & O_ACCMODE
+        };
+
         let entry = match self.maps.entry(Rc::clone(&path)) {
             Entry::Occupied(e) => {
                 if flags & syscall::O_EXCL != 0 && flags & syscall::O_CREAT != 0 {
                     return Err(Error::new(EEXIST));
+                }
+                if !e.get().permits(ctx.uid, ctx.gid, access) {
+                    return Err(Error::new(EACCES));
                 }
                 e.into_mut()
             }
@@ -92,11 +128,14 @@ impl SchemeSync for ShmScheme {
                     buffer: MmapGuard::new(),
                     refs: 0,
                     unlinked: false,
+                    uid: ctx.uid,
+                    gid: ctx.gid,
+                    mode: (flags & 0o777) as u16,
                 })
             }
         };
         entry.refs += 1;
-        let id = self.handles.insert(Handle::Shm(path));
+        let id = self.handles.insert(Handle::Shm { path, access });
 
         Ok(OpenResult::ThisScheme {
             number: id,
@@ -110,7 +149,7 @@ impl SchemeSync for ShmScheme {
         })
     }
     fn on_close(&mut self, id: usize) {
-        let Handle::Shm(path) = self.handles.remove(id).unwrap() else {
+        let Handle::Shm { path, .. } = self.handles.remove(id).unwrap() else {
             return;
         };
         let mut entry = match self.maps.entry(path) {
@@ -128,7 +167,7 @@ impl SchemeSync for ShmScheme {
         let path: Rc<str> = match self.handles.get(dirfd)? {
             Handle::SchemeRoot => Rc::from(path),
             Handle::Directory(parent) => Rc::from(format!("{}.{}", *parent, path).as_str()),
-            Handle::Shm(_) => return Err(Error::new(EACCES)),
+            Handle::Shm { .. } => return Err(Error::new(EACCES)),
         };
         if flags & AT_REMOVEDIR == AT_REMOVEDIR {
             return Err(Error::new(ENOTDIR));
@@ -147,17 +186,14 @@ impl SchemeSync for ShmScheme {
     }
     fn fstat(&mut self, id: usize, stat: &mut Stat, _ctx: &CallerCtx) -> Result<()> {
         let path = self.handles.get(id).and_then(Handle::as_shm)?;
-        let size = self
-            .maps
-            .get(path)
-            .expect("handle pointing to nothing")
-            .buffer
-            .len();
+        let object = self.maps.get(path).expect("handle pointing to nothing");
 
         //TODO: fill in more items?
         *stat = Stat {
-            st_mode: syscall::MODE_FILE,
-            st_size: size as _,
+            st_mode: syscall::MODE_FILE | object.mode,
+            st_uid: object.uid,
+            st_gid: object.gid,
+            st_size: object.buffer.len() as _,
             ..Default::default()
         };
 
@@ -175,7 +211,7 @@ impl SchemeSync for ShmScheme {
         Ok(size as u64)
     }
     fn ftruncate(&mut self, id: usize, len: u64, _ctx: &CallerCtx) -> Result<()> {
-        let path = self.handles.get(id).and_then(Handle::as_shm)?;
+        let path = self.handles.get(id)?.as_shm_opened_for(O_WRONLY)?;
         self.maps
             .get_mut(path)
             .expect("handle pointing to nothing")
@@ -187,10 +223,21 @@ impl SchemeSync for ShmScheme {
         id: usize,
         offset: u64,
         size: usize,
-        _flags: MapFlags,
+        flags: MapFlags,
         _ctx: &CallerCtx,
     ) -> Result<usize> {
-        let path = self.handles.get(id).and_then(Handle::as_shm)?;
+        let Handle::Shm { path, access } = self.handles.get(id)? else {
+            return Err(Error::new(EBADF));
+        };
+        if *access == 0 {
+            return Err(Error::new(EBADF));
+        }
+        let private = flags.contains(MapFlags::MAP_PRIVATE);
+        let reads = private || flags.intersects(MapFlags::PROT_READ | MapFlags::PROT_EXEC);
+        let writes = !private && flags.contains(MapFlags::PROT_WRITE);
+        if (reads && access & O_RDONLY == 0) || (writes && access & O_WRONLY == 0) {
+            return Err(Error::new(EACCES));
+        }
         self.maps
             .get(path)
             .expect("handle pointing to nothing")
@@ -205,7 +252,7 @@ impl SchemeSync for ShmScheme {
         _fcntl_flags: u32,
         _ctx: &CallerCtx,
     ) -> Result<usize> {
-        let path = self.handles.get(id).and_then(Handle::as_shm)?;
+        let path = self.handles.get(id)?.as_shm_opened_for(O_RDONLY)?;
         self.maps
             .get_mut(path)
             .expect("handle pointing to nothing")
@@ -220,7 +267,7 @@ impl SchemeSync for ShmScheme {
         _fcntl_flags: u32,
         _ctx: &CallerCtx,
     ) -> Result<usize> {
-        let path = self.handles.get(id).and_then(Handle::as_shm)?;
+        let path = self.handles.get(id)?.as_shm_opened_for(O_WRONLY)?;
         self.maps
             .get_mut(path)
             .expect("handle pointing to nothing")

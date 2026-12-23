@@ -111,7 +111,7 @@
   "components/base/ipcd/redoxer.sh": 0,
   "components/base/ipcd/src/chan.rs": 45,
   "components/base/ipcd/src/main.rs": 7,
-  "components/base/ipcd/src/shm.rs": 8,
+  "components/base/ipcd/src/shm.rs": 7,
   "components/base/logd/Cargo.toml": 0,
   "components/base/logd/src/main.rs": 0,
   "components/base/logd/src/scheme.rs": 6,
