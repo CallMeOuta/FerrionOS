@@ -32,6 +32,21 @@ fn inner(daemon: daemon::Daemon) -> anyhow::Result<()> {
         }
     }
 
+    let proc_creds_raw: usize = std::env::var("PROC_CREDS_CAP_FD")
+        .ok()
+        .and_then(|v| {
+            unsafe { std::env::remove_var("PROC_CREDS_CAP_FD") };
+            v.parse().ok()
+        })
+        .ok_or_else(|| anyhow::anyhow!("ipcd: missing PROC_CREDS_CAP_FD"))?;
+    libredox::call::fcntl(
+        proc_creds_raw,
+        libredox::flag::F_SETFD as usize,
+        libredox::flag::O_CLOEXEC as usize,
+    )
+    .map_err(|e| anyhow::anyhow!("ipcd: failed to set FD_CLOEXEC on PROC_CREDS_CAP_FD: {e}"))?;
+    let proc_creds_cap = libredox::Fd::new(proc_creds_raw);
+
     // Prepare chan scheme
     let chan_socket =
         Socket::nonblock().map_err(|e| anyhow::anyhow!("failed to create chan scheme: {e}"))?;
@@ -41,7 +56,7 @@ fn inner(daemon: daemon::Daemon) -> anyhow::Result<()> {
     // Prepare shm scheme
     let shm_socket =
         Socket::nonblock().map_err(|e| anyhow::anyhow!("failed to create shm socket: {e}"))?;
-    let mut shm = ShmScheme::new();
+    let mut shm = ShmScheme::new(proc_creds_cap);
     let mut shm_handler = ReadinessBased::new(&shm_socket, 16);
 
     register_sync_scheme(&chan_socket, "chan", &mut chan)

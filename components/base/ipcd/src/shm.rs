@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult};
-use scheme_utils::{checked_mapping_addr, FpathWriter, HandleMap};
+use scheme_utils::{checked_mapping_addr, effective_uid_of, FpathWriter, HandleMap};
 use syscall::data::Stat;
 use syscall::error::*;
 use syscall::schemev2::NewFdFlags;
@@ -65,12 +65,14 @@ impl ShmHandle {
 pub struct ShmScheme {
     maps: BTreeMap<Rc<str>, ShmHandle>,
     handles: HandleMap<Handle>,
+    proc_creds_cap: libredox::Fd,
 }
 impl ShmScheme {
-    pub fn new() -> Self {
+    pub fn new(proc_creds_cap: libredox::Fd) -> Self {
         Self {
             maps: BTreeMap::new(),
             handles: HandleMap::new(),
+            proc_creds_cap,
         }
     }
 }
@@ -162,7 +164,7 @@ impl SchemeSync for ShmScheme {
             entry.remove_entry();
         }
     }
-    fn unlinkat(&mut self, dirfd: usize, path: &str, flags: usize, _ctx: &CallerCtx) -> Result<()> {
+    fn unlinkat(&mut self, dirfd: usize, path: &str, flags: usize, ctx: &CallerCtx) -> Result<()> {
         // A directory handle unlinks the objects it can create: those under its own prefix.
         let path: Rc<str> = match self.handles.get(dirfd)? {
             Handle::SchemeRoot => Rc::from(path),
@@ -176,6 +178,10 @@ impl SchemeSync for ShmScheme {
             Entry::Occupied(e) => e,
             Entry::Vacant(_) => return Err(Error::new(ENOENT)),
         };
+        let uid = effective_uid_of(&self.proc_creds_cap, ctx.pid)?;
+        if uid != 0 && uid != entry.get().uid {
+            return Err(Error::new(EACCES));
+        }
 
         entry.get_mut().unlinked = true;
         if entry.get().refs == 0 {

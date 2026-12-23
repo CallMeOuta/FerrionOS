@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, btree_map};
 use std::fmt;
 use std::num::Wrapping;
 
-use syscall::{EBADF, EINVAL, Error, PAGE_SIZE, Result};
+use libredox::protocol::ProcMeta;
+use syscall::{EBADF, EINVAL, EIO, Error, PAGE_SIZE, Result};
 
 mod blocking;
 mod readiness_based;
@@ -34,6 +35,16 @@ pub fn checked_mapping_addr(
     let mapped_end = base.checked_add(mapped_len).ok_or(range_error)?;
     assert!(addr.is_multiple_of(PAGE_SIZE) && addr >= base && end <= mapped_end);
     Ok(addr)
+}
+
+pub fn effective_uid_of(proc_creds_cap: &libredox::Fd, pid: usize) -> Result<u32> {
+    let mut buffer = [0u8; size_of::<ProcMeta>()];
+    let len = libredox::call::get_proc_credentials(proc_creds_cap.raw(), pid, &mut buffer)?;
+    if len != buffer.len() {
+        return Err(Error::new(EIO));
+    }
+    let meta = unsafe { core::ptr::read_unaligned(buffer.as_ptr().cast::<ProcMeta>()) };
+    Ok(meta.euid)
 }
 
 pub struct HandleMap<T> {
