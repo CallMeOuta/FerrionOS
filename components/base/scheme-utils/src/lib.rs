@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, btree_map};
 use std::fmt;
 use std::num::Wrapping;
 
-use syscall::{EBADF, Error, Result};
+use syscall::{EBADF, EINVAL, Error, PAGE_SIZE, Result};
 
 mod blocking;
 mod readiness_based;
@@ -13,6 +13,28 @@ mod resource;
 pub use blocking::Blocking;
 pub use readiness_based::ReadinessBased;
 pub use resource::{ResourceOpenResult, ResourceSync, resource_scheme};
+
+pub fn checked_mapping_addr(
+    base: usize,
+    mapped_len: usize,
+    offset: u64,
+    size: usize,
+    range_error: Error,
+) -> Result<usize> {
+    let offset = usize::try_from(offset).map_err(|_| range_error)?;
+    if !offset.is_multiple_of(PAGE_SIZE) {
+        return Err(Error::new(EINVAL));
+    }
+    if offset.checked_add(size).ok_or(range_error)? > mapped_len {
+        return Err(range_error);
+    }
+
+    let addr = base.checked_add(offset).ok_or(range_error)?;
+    let end = addr.checked_add(size).ok_or(range_error)?;
+    let mapped_end = base.checked_add(mapped_len).ok_or(range_error)?;
+    assert!(addr.is_multiple_of(PAGE_SIZE) && addr >= base && end <= mapped_end);
+    Ok(addr)
+}
 
 pub struct HandleMap<T> {
     handles: BTreeMap<usize, T>,

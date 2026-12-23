@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult};
-use scheme_utils::{FpathWriter, HandleMap};
+use scheme_utils::{checked_mapping_addr, FpathWriter, HandleMap};
 use syscall::data::Stat;
 use syscall::error::*;
 use syscall::schemev2::NewFdFlags;
@@ -192,10 +192,10 @@ impl SchemeSync for ShmScheme {
     ) -> Result<usize> {
         let path = self.handles.get(id).and_then(Handle::as_shm)?;
         self.maps
-            .get_mut(path)
+            .get(path)
             .expect("handle pointing to nothing")
             .buffer
-            .mmap(offset as usize, size)
+            .mmap(offset, size)
     }
     fn read(
         &mut self,
@@ -289,18 +289,14 @@ impl MmapGuard {
         self.len
     }
 
-    pub fn mmap(&mut self, offset: usize, size: usize) -> Result<usize> {
-        let total_size = offset + size;
-
-        if total_size > self.len.next_multiple_of(PAGE_SIZE) {
-            return Err(Error::new(ERANGE));
-        }
-
-        if size == 0 {
-            return Ok(0);
-        }
-
-        Ok(self.base.addr() + offset)
+    pub fn mmap(&self, offset: u64, size: usize) -> Result<usize> {
+        let range_error = Error::new(ERANGE);
+        let capacity = self
+            .len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(range_error)?;
+        let addr = checked_mapping_addr(self.base.addr(), capacity, offset, size, range_error)?;
+        Ok(if size == 0 { 0 } else { addr })
     }
 
     pub fn read(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {

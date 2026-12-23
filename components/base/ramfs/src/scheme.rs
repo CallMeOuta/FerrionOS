@@ -14,7 +14,7 @@ use redox_rings::op::{
 use redox_rings::sync::{BlockingConsumer, BlockingProducer};
 use redox_scheme::scheme::SchemeSync;
 use redox_scheme::{CallerCtx, OpenResult, SendFdRequest, Socket};
-use scheme_utils::{FpathWriter, HandleMap};
+use scheme_utils::{checked_mapping_addr, FpathWriter, HandleMap};
 use syscall::dirent::{DirEntry, DirentBuf, DirentKind};
 use syscall::error::{
     EACCES, EBADF, EBADFD, EBUSY, EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOMEM, ENOSYS, ENOTDIR,
@@ -1040,11 +1040,7 @@ impl SchemeSync for Scheme<'_> {
     ) -> Result<usize> {
         match self.handles.get(id)? {
             Handle::Ring(RingState::Active { shm, .. }) => {
-                let offset = offset as usize;
-                if offset + size > shm.size {
-                    return Err(Error::new(EINVAL));
-                }
-                Ok((shm.ptr as usize) + offset)
+                checked_mapping_addr(shm.ptr.addr(), shm.size, offset, size, Error::new(EINVAL))
             }
             // TODO
             Handle::Inode(_) | Handle::Ring(_) => Err(Error::new(ENOSYS)),
