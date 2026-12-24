@@ -1,0 +1,10 @@
+[package]
+description = "Checks read notifications for successive packets on both ends of a pseudoterminal"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -p "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -O2 -Wall -Wextra -Werror -o "${COOKBOOK_STAGE}/usr/bin/pty-wake-probe" "${COOKBOOK_RECIPE}/pty-wake-probe.c" ${LDFLAGS}
+"""

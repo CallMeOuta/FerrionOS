@@ -114,6 +114,7 @@ sigcont-probe = {}
 spawn-failure-probe = {}
 spurious-sig-probe = {}
 tiocsctty-probe = {}
+pty-wake-probe = {}
 thread-exit-handles-probe = {}
 proc-handle-paths-probe = "source"
 dlopen-tls-probe = {}

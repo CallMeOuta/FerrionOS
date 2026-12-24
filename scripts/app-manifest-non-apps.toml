@@ -291,6 +291,9 @@ reason = "In-OS test probe for failed pthread_create cleanup."
 [non_app.pthread-sigmask-probe]
 reason = "In-OS test probe for pthread startup signal mask inheritance."
 
+[non_app.pty-wake-probe]
+reason = "In-OS test probe for pseudoterminal read notifications."
+
 [non_app.redoxfs]
 reason = "Base filesystem daemon and host image tools."
 

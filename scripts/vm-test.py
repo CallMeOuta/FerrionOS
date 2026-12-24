@@ -15985,6 +15985,22 @@ def test_thread_ip(vm, args):
     return True, "out-of-range thread instruction pointers were refused and valid ones accepted, and a system call at the top of user space ended in user mode; kernel up"
 
 
+def test_pty_wake(vm, args):
+    """Checks that both ends of a pseudoterminal report a second arrival while the first packet is unread."""
+    if not user_bash(vm, args.timeout):
+        return False, f"no user shell within {args.timeout}s per step"
+    status, output = fenced_run(vm, "pty-wake-probe", 60, tag="pty-wake", shell="raw")
+    log = vm.out / "pty-wake.txt"
+    log.write_text(f"exit {status}\n{output}")
+    if status is None:
+        return False, f"pty-wake-probe timed out after 60s, see {log}"
+    summary = "SUMMARY subterm_events=2 subterm_bytes=2 master_events=2 master_bytes=2"
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if status != 0 or lines != ["PASS subterm", "PASS master", summary]:
+        return False, f"pty-wake-probe exit {status}, {' | '.join(lines)[-320:]}, see {log}"
+    return True, summary
+
+
 def test_tiocsctty(vm, args):
     """Logs in as `user` and runs tiocsctty-probe through fenced_run: checks forkpty/login_tty (no extra setsid/ioctl in the child) and direct setsid + ioctl(TIOCSCTTY, 0) attach the controlling terminal with tcgetpgrp == pid == sid and ttyname matching ptsname."""
     if not vm.wait_serial(r"login: ", args.timeout):
@@ -16779,6 +16795,7 @@ TESTS["gpu-heads"] = test_gpu_heads
 TESTS["sudo-notty"] = test_sudo_notty
 TESTS["sudo-stdin"] = test_sudo_stdin
 TESTS["sudo-pty"] = test_sudo_pty
+TESTS["pty-wake"] = test_pty_wake
 TESTS["scheme-short-read"] = test_scheme_short_read
 TESTS["event-poll"] = test_event_poll
 TESTS["epoll-shared-fd"] = test_epoll_shared_fd
