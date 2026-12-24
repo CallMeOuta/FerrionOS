@@ -18,6 +18,8 @@ pub struct Pty {
     pub cooked: Vec<u8>,
     pub miso: VecDeque<Vec<u8>>,
     pub mosi: VecDeque<Vec<u8>>,
+    pub miso_gen: u64,
+    pub mosi_gen: u64,
     pub timeout_count: u64,
     pub timeout_character: Option<u64>,
     pub pgrp_handle: Option<libredox::Fd>,
@@ -42,6 +44,8 @@ impl Pty {
             cooked: Vec::new(),
             miso: VecDeque::new(),
             mosi: VecDeque::new(),
+            miso_gen: 0,
+            mosi_gen: 0,
             timeout_count: 0,
             timeout_character: None,
             pgrp_handle: None,
@@ -61,6 +65,12 @@ impl Pty {
             write!(w, "{}", self.id).unwrap();
             Ok(())
         })
+    }
+
+    fn queue_cooked(&mut self) {
+        self.mosi.push_back(self.cooked.clone());
+        self.cooked.clear();
+        self.mosi_gen = self.mosi_gen.wrapping_add(1);
     }
 
     pub fn input(&mut self, buf: &[u8]) {
@@ -109,15 +119,13 @@ impl Pty {
                     }
 
                     self.cooked.push(b);
-                    self.mosi.push_back(self.cooked.clone());
-                    self.cooked.clear();
+                    self.queue_cooked();
 
                     b = 0;
                 }
 
                 if is_cc(b, VEOF) {
-                    self.mosi.push_back(self.cooked.clone());
-                    self.cooked.clear();
+                    self.queue_cooked();
 
                     b = 0;
                 }
@@ -128,8 +136,7 @@ impl Pty {
                     }
 
                     self.cooked.push(b);
-                    self.mosi.push_back(self.cooked.clone());
-                    self.cooked.clear();
+                    self.queue_cooked();
 
                     b = 0;
                 }
@@ -140,8 +147,7 @@ impl Pty {
                     }
 
                     self.cooked.push(b);
-                    self.mosi.push_back(self.cooked.clone());
-                    self.cooked.clear();
+                    self.queue_cooked();
 
                     b = 0;
                 }
@@ -244,7 +250,12 @@ impl Pty {
             vec.push(b);
         }
 
-        self.miso.push_back(vec);
+        self.queue_output(vec);
+    }
+
+    pub fn queue_output(&mut self, packet: Vec<u8>) {
+        self.miso.push_back(packet);
+        self.miso_gen = self.miso_gen.wrapping_add(1);
     }
 
     pub fn update(&mut self) {
@@ -261,14 +272,12 @@ impl Pty {
                 if vmin == 0 {
                     // Polling read, return immediately with data
                     if self.mosi.is_empty() {
-                        self.mosi.push_back(self.cooked.clone());
-                        self.cooked.clear();
+                        self.queue_cooked();
                     }
                 } else {
                     // Blocking read, wait until vmin bytes are available
                     if self.cooked.len() >= vmin {
-                        self.mosi.push_back(self.cooked.clone());
-                        self.cooked.clear();
+                        self.queue_cooked();
                     }
                 }
             } else {
@@ -276,15 +285,13 @@ impl Pty {
                 if vmin == 0 {
                     // Return when any data is available or the timer expires
                     if !self.cooked.is_empty() {
-                        self.mosi.push_back(self.cooked.clone());
-                        self.cooked.clear();
+                        self.queue_cooked();
                     } else if let Some(timeout_character) = self.timeout_character {
                         if self.timeout_count >= timeout_character.wrapping_add(vtime) {
                             self.timeout_character = None;
 
                             if self.mosi.is_empty() {
-                                self.mosi.push_back(self.cooked.clone());
-                                self.cooked.clear();
+                                self.queue_cooked();
                             }
                         }
                     } else {
@@ -295,15 +302,13 @@ impl Pty {
                     // Return when min bytes are received or the timer expires
                     // when any data is available
                     if self.cooked.len() >= vmin {
-                        self.mosi.push_back(self.cooked.clone());
-                        self.cooked.clear();
+                        self.queue_cooked();
                     } else if !self.cooked.is_empty() {
                         if let Some(timeout_character) = self.timeout_character {
                             if self.timeout_count >= timeout_character.wrapping_add(vtime) {
                                 self.timeout_character = None;
 
-                                self.mosi.push_back(self.cooked.clone());
-                                self.cooked.clear();
+                                self.queue_cooked();
                             }
                         }
                     }

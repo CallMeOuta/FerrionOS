@@ -12,6 +12,7 @@ pub struct PtySubTerm {
     pty: Weak<RefCell<Pty>>,
     flags: usize,
     notified_read: bool,
+    notified_gen: u64,
     notified_write: bool,
 }
 
@@ -26,6 +27,7 @@ impl PtySubTerm {
             pty,
             flags,
             notified_read: false,
+            notified_gen: 0,
             notified_write: false,
         }
     }
@@ -34,7 +36,11 @@ impl PtySubTerm {
 impl Drop for PtySubTerm {
     fn drop(&mut self) {
         if let Some(pty_lock) = self.pty.upgrade() {
-            pty_lock.borrow_mut().subterms -= 1;
+            let mut pty = pty_lock.borrow_mut();
+            pty.subterms -= 1;
+            if pty.subterms == 0 {
+                pty.miso_gen = pty.miso_gen.wrapping_add(1);
+            }
         }
     }
 }
@@ -111,7 +117,7 @@ impl Resource for PtySubTerm {
         if let Some(pty_lock) = self.pty.upgrade() {
             let mut pty = pty_lock.borrow_mut();
 
-            pty.miso.push_back(vec![1]);
+            pty.queue_output(vec![1]);
 
             Ok(())
         } else {
@@ -151,8 +157,9 @@ impl Resource for PtySubTerm {
         if let Some(pty_lock) = self.pty.upgrade() {
             let pty = pty_lock.borrow();
             if pty.mosi.front().is_some() {
-                if !self.notified_read {
+                if !self.notified_read || self.notified_gen != pty.mosi_gen {
                     self.notified_read = true;
+                    self.notified_gen = pty.mosi_gen;
                     events |= syscall::EVENT_READ;
                 }
             } else {

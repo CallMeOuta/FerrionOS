@@ -14,6 +14,7 @@ pub struct PtyControlTerm {
     pty: Rc<RefCell<Pty>>,
     flags: usize,
     notified_read: bool,
+    notified_gen: u64,
     notified_write: bool,
 }
 
@@ -23,6 +24,7 @@ impl PtyControlTerm {
             pty,
             flags,
             notified_read: false,
+            notified_gen: 0,
             notified_write: false,
         }
     }
@@ -132,9 +134,11 @@ impl Resource for PtyControlTerm {
         if pty.stopped {
             return EventFlags::empty();
         }
-        if pty.miso.front().is_some() || pty.hung_up() {
-            if !self.notified_read {
+        let has_packet = !pty.miso.is_empty();
+        if has_packet || pty.hung_up() {
+            if !self.notified_read || (has_packet && self.notified_gen != pty.miso_gen) {
                 self.notified_read = true;
+                self.notified_gen = pty.miso_gen;
                 events |= syscall::EVENT_READ;
             }
         } else {
