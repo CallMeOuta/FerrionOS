@@ -1,0 +1,9 @@
+FerrionOS note on crates.io getrandom 0.2.15 (MIT OR Apache-2.0, kept):
+- no source change: this version asks libc for random bytes.
+
+diff --git a/FERRIONOS b/FERRIONOS
+new file mode 100644
+--- /dev/null
++++ b/FERRIONOS
+@@ -0,0 +1 @@
++Unchanged source.

@@ -1,0 +1,15 @@
+FerrionOS change to crates.io getrandom 0.1.16 (MIT OR Apache-2.0, kept):
+- open the random device by its full path.
+
+diff --git a/src/use_file.rs b/src/use_file.rs
+--- a/src/use_file.rs
++++ b/src/use_file.rs
+@@ -14,7 +14,7 @@
+ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+ 
+ #[cfg(target_os = "redox")]
+-const FILE_PATH: &str = "rand:\0";
++const FILE_PATH: &str = "/scheme/rand\0";
+ #[cfg(any(
+     target_os = "dragonfly",
+     target_os = "emscripten",

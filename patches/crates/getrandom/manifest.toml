@@ -1,0 +1,14 @@
+crate = "getrandom"
+description = "Open the random device by its full path. 0.2.15 needs no change and is listed because every locked version must be covered."
+
+[[variant]]
+min = "0.1.16"
+max = "0.1.16"
+patch = "rand-path-0.1.16.patch"
+blake3 = "c489848adb16fe381a811465369defa64d9ece684711f21b6d74514ae36446d7"
+
+[[variant]]
+min = "0.2.15"
+max = "0.2.15"
+patch = "unchanged-0.2.15.patch"
+blake3 = "72ca79612ac39eba1e322ce3836cd29af9f54c3e1678ecb434f0ff756da600f9"
