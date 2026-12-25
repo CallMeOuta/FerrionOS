@@ -367,6 +367,16 @@ impl<'sock> SchemeSync for NamespaceScheme<'sock> {
 
         match handle {
             Handle::Access(ns_access) => {
+                if !path.starts_with('/') {
+                    if path
+                        .split('/')
+                        .next()
+                        .is_some_and(|head| head.contains(':'))
+                    {
+                        return Err(Error::new(ENOENT));
+                    }
+                    return Err(Error::new(EINVAL));
+                }
                 let redox_path = RedoxPath::from_absolute(path).ok_or(Error::new(EINVAL))?;
                 let (scheme, _reference) = redox_path.as_parts().ok_or(Error::new(EINVAL))?;
 
@@ -402,8 +412,7 @@ impl<'sock> SchemeSync for NamespaceScheme<'sock> {
                         flags: NewFdFlags::empty(),
                     })
                 } else {
-                    error!("Cannot open a path under List handle: {}", path);
-                    Err(Error::new(EINVAL))
+                    Err(Error::new(ENOENT))
                 }
             }
             Handle::OtherScheme {
@@ -493,6 +502,16 @@ impl<'sock> SchemeSync for NamespaceScheme<'sock> {
     }
 
     fn unlinkat(&mut self, fd: usize, path: &str, _flags: usize, _ctx: &CallerCtx) -> Result<()> {
+        if !path.starts_with('/') {
+            if path
+                .split('/')
+                .next()
+                .is_some_and(|head| head.contains(':'))
+            {
+                return Err(Error::new(ENOENT));
+            }
+            return Err(Error::new(EINVAL));
+        }
         let redox_path = RedoxPath::from_absolute(path).ok_or(Error::new(EINVAL))?;
         let (scheme, reference) = redox_path.as_parts().ok_or(Error::new(EINVAL))?;
         if !reference.as_ref().is_empty() {
