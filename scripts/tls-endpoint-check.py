@@ -2,7 +2,6 @@
 import argparse
 from dataclasses import asdict, dataclass
 import json
-import os
 from pathlib import Path
 import re
 import signal

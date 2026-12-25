@@ -1324,7 +1324,6 @@ def run_mpv_headless(vm, args, helpers):
         server.server_close()
 
 
-WAV_HEADER_BYTES = 44
 AUDIO_RATE = 44100
 AUDIO_PERIOD_FRAMES = 512
 SOUND_TONE_HZ = 1499

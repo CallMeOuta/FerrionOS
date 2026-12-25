@@ -186,15 +186,6 @@ def run_display_modes(args, out, vm_cls):
     return passed == len(MODES), f"{passed}/{len(MODES)} sizes; {summary}"
 
 
-def head_state(vm, out, name, expected):
-    frames = []
-    for head, size in enumerate(expected):
-        frame = shot(vm, head=head)
-        frame.save_png(Path(out) / f"{name}-head{head}.png")
-        frames.append(frame)
-    return frames
-
-
 def run_display_heads(args, out, vm_cls):
     """Two heads at their own sizes, desktop on both, taskbar on the first, a window moved across, head 1 off and on again."""
     out = Path(out)

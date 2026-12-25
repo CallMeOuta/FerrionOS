@@ -39,15 +39,12 @@ FLIP_SEQ_INTERVAL_MS = 500
 FLIP_SEQ_MAX_COUNT_ERR = 1
 WINDOW_POLL_LIMIT = 40
 WINDOW_POLL_INTERVAL_S = 0.25
-SESSION_POLL_LIMIT = 80
-SESSION_POLL_INTERVAL_S = 0.25
 WM_LOG_PATH = "/tmp/ferrion-wm.log"
 WM_FILTER_RE = "FERRION_FRAME|FERRION_PRESENTER|FERRION_RENDERER|FERRION_MODESET|WARN|ERROR"
 
 EXACT_480P_60 = (25_200, 800, 525)
 EXACT_480P_120 = (50_400, 800, 525)
 EXACT_1080P_5994 = (148_352, 2200, 1125)
-EXACT_1080P_11988 = (296_703, 2200, 1125)
 
 
 def exact_period_ns(clock_khz, htotal, vtotal):
@@ -110,24 +107,6 @@ def measure_window(vm, run_status, paths, duration_s):
         if me:
             ends[key] = int(me[-1])
     return starts, ends
-
-
-def read_line_counts(vm, run_status, paths):
-    lines = []
-    for key, path in paths.items():
-        lines.append(
-            f'if [ -f "{path}" ]; then printf "LC_{key}=%s\\n" "$(wc -l < "{path}")"; '
-            f'else printf "LC_{key}=0\\n"; fi'
-        )
-    status, out = run_guest_bash(vm, run_status, "\n".join(lines) + "\n", 30)
-    counts = {key: 0 for key in paths}
-    if status != 0:
-        return counts
-    for key in paths:
-        matches = re.findall(rf"LC_{re.escape(key)}=\s*(\d+)", out)
-        if matches:
-            counts[key] = int(matches[-1])
-    return counts
 
 
 def read_log_slice(vm, run_status, path, start_line, end_line, pattern=None):
@@ -296,23 +275,6 @@ def stop_wm(vm, run_status):
         "rm -f /tmp/ferrion-wm-session\n"
     )
     run_guest_bash(vm, run_status, body, 30)
-
-
-def start_wm(vm, run_status, use_gpu=False):
-    gpu_val = "1" if use_gpu else "0"
-    body = (
-        "rm -f /tmp/ferrion-wm-session /tmp/ferrion-wm.log\n"
-        f"FERRION_WM_GPU={gpu_val} /bin/bash /usr/lib/ferrion-wm-test-session > /tmp/ferrion-wm-start.log 2>&1 &\n"
-    )
-    status, out = run_guest_bash(vm, run_status, body, 30)
-    if status != 0:
-        raise RuntimeError(f"failed to start ferrion-wm: {out[-300:]}")
-    for _ in range(SESSION_POLL_LIMIT):
-        st, _ = run_guest_bash(vm, run_status, "test -s /tmp/ferrion-wm-session\n", 15)
-        if st == 0:
-            return
-        time.sleep(SESSION_POLL_INTERVAL_S)
-    raise RuntimeError("timed out waiting for /tmp/ferrion-wm-session")
 
 
 def check_head_pacing(label, head_stats, dd2_rows, expected_period_ns, problems):
@@ -728,49 +690,6 @@ def run_dirtyfb_vga_case(args, out, vm_cls, root_shell, run_status, problems):
     return rec
 
 
-def run_venus_diag_case(args, out, vm_cls, root_shell, run_status, login, root):
-    rec = {"load_before": list(os.getloadavg())}
-    venus_out = out / "venus-diag"
-    venus_out.mkdir(parents=True, exist_ok=True)
-    vm = vm_cls(args, venus_out, make=("gpu=venus",))
-    try:
-        if not root_shell(vm, args.timeout):
-            rec["error"] = "root shell unavailable"
-            return rec
-        stage_pacing_fixtures(vm, run_status, root)
-        run_status(
-            vm,
-            "cp /var/lib/edid-stage/refresh-720p-60-120.edid /usr/lib/firmware/edid/Virtual-1.edid",
-            60,
-        )
-        write_outputs_kdl(vm, run_status, 'output "Virtual-1" {\n    mode "1280x720@120"\n}\n')
-        reboot_to_root(vm, login, args.timeout)
-        stop_wm(vm, run_status)
-        start_wm(vm, run_status, use_gpu=True)
-        poll_wm_outputs(
-            vm,
-            run_status,
-            args.timeout,
-            venus_out,
-            lambda o: current_mode_tuple(o.get("Virtual-1", {})) == (1280, 720, 120000),
-        )
-        start_probe(vm, run_status, "files")
-        wait_for_probe_roles(vm, run_status, ("files",))
-        time.sleep(STEADY_WARMUP_S)
-        ws, we = measure_window(vm, run_status, {"wm": WM_LOG_PATH}, STEADY_WINDOW_S)
-        hdr = read_log_slice(vm, run_status, WM_LOG_PATH, 0, 200, "FERRION_RENDERER|FERRION_PRESENTER")
-        frames = parse_frames_by_output(read_log_slice(vm, run_status, WM_LOG_PATH, ws["wm"], we["wm"], WM_FILTER_RE))
-        rec["header"] = hdr.strip().splitlines()[:4]
-        rec["Virtual-1"] = frames.get("Virtual-1")
-        stop_probes(vm, run_status)
-    except Exception as exc:
-        rec["error"] = str(exc)
-    finally:
-        vm.close()
-    rec["load_after"] = list(os.getloadavg())
-    return rec
-
-
 def run_display_pacing(args, out, vm_cls, root_shell, run_status, login, root):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -789,10 +708,6 @@ def run_display_pacing(args, out, vm_cls, root_shell, run_status, login, root):
     report["cases"]["dirtyfb_vga"] = run_dirtyfb_vga_case(
         args, out, vm_cls, root_shell, run_status, problems
     )
-    if os.environ.get("DISPLAY_PACING_PROBE_VENUS") == "1":
-        report["cases"]["venus_diag"] = run_venus_diag_case(
-            args, out, vm_cls, root_shell, run_status, login, root
-        )
     report["load_after"] = list(os.getloadavg())
     (out / "display-pacing.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 

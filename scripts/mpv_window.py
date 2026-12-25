@@ -10,7 +10,6 @@ import media_decode
 
 CLIP_DURATION_S = 4.0
 CLIP_FPS = 30
-CLIP_FRAMES = int(CLIP_DURATION_S * CLIP_FPS)
 CLIP_SPECS = (
     ("1080p", 1920, 1080, "av1_1080p_tone.mkv"),
     ("4k", 3840, 2160, "av1_4k_tone.mkv"),

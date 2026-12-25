@@ -18,7 +18,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 import tokenize
 
 DIRECTIVE = re.compile(
@@ -888,10 +887,6 @@ def safe_path(root, path):
         if current.is_symlink():
             raise ValueError(f"symlink is outside sweep scope: {path}")
     return candidate
-
-
-def scan_file(root, path, config=None):
-    return scan_bytes(safe_path(root, path).read_bytes(), path, config)
 
 
 def scan_bytes(data, path, config=None):

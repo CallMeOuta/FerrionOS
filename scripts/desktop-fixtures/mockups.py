@@ -420,13 +420,6 @@ def wallpaper(c, x=0, y=0, w=W, h=H):
     c.body.append(f'<rect x="{number(x)}" y="{number(y)}" width="{number(w)}" height="{number(h)}" fill="url(#dots)"/>')
 
 
-def clear_of_dots(x, y):
-    """Whether a probe at (x, y) misses the dot grid."""
-    return x % DOT not in (11, 12) and y % DOT not in (11, 12)
-
-
-
-
 def island(c, cx, top, size=ISLAND):
     """The island: a capsule on the bar's axis. Returns its left edge."""
     w, h = size

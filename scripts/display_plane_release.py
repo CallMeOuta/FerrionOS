@@ -11,8 +11,6 @@ MAX_READY_POLLS = 60
 MAX_FINISH_POLLS = 80
 CURSOR_X = 320
 CURSOR_Y = 200
-CURSOR_SIZE = 64
-MIN_MAGENTA_PIXELS = 2000
 
 
 def parse_size_bytes(num_str, unit):
@@ -47,25 +45,6 @@ def parse_ps_memory(ps_text, names):
                     {"private_bytes": priv, "shared_bytes": shared, "cmd": cmd}
                 )
     return out
-
-
-def count_magenta_in_box(frame, x0, y0, size):
-    w = frame.width
-    h = frame.height
-    rgb = frame.rgb
-    hits = 0
-    x1 = min(x0 + size, w)
-    y1 = min(y0 + size, h)
-    for y in range(max(0, y0), y1):
-        row = y * w * 3
-        for x in range(max(0, x0), x1):
-            idx = row + x * 3
-            r = rgb[idx]
-            g = rgb[idx + 1]
-            b = rgb[idx + 2]
-            if r >= 200 and g <= 50 and b >= 200:
-                hits += 1
-    return hits
 
 
 def stop_ferrion_wm(vm, run_status):
