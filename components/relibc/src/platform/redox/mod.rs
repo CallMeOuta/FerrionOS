@@ -32,8 +32,8 @@ use crate::{
     header::{
         bits_sigset_t::sigset_t,
         errno::{
-            EAGAIN, EBADF, EBADFD, EFAULT, EFBIG, EINTR, EINVAL, EIO, EMFILE, ENAMETOOLONG,
-            ENOENT, ENOEXEC, ENOMEM, ENOSYS, EOPNOTSUPP, EOVERFLOW, EWOULDBLOCK,
+            EAGAIN, EBADF, EBADFD, EFAULT, EFBIG, EINTR, EINVAL, EIO, EMFILE, ENAMETOOLONG, ENOENT,
+            ENOEXEC, ENOMEM, ENOSYS, ENOTDIR, EOPNOTSUPP, EOVERFLOW, EWOULDBLOCK,
         },
         fcntl::{
             self, AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, F_GETLK,
@@ -1492,10 +1492,32 @@ impl Pal for Sys {
                         cloexec_fds.retain(|&x| x != fd as usize);
                     }
                     crate::header::spawn::Action::Chdir(path) => {
-                        let cwd_str =
-                            core::str::from_utf8(path.as_bytes()).map_err(|_| Errno(EINVAL))?;
-                        cwd = to_cwd_path(cwd_str)?;
-                        let fd = FdGuard::open_into_upper(cwd.as_str(), syscall::O_STAT)?;
+                        let target = path::parse_cstr(path.as_c_str()).ok_or(Errno(EINVAL))?;
+                        if target.is_empty() {
+                            return Err(Errno(ENOENT));
+                        }
+                        let (next_cwd, fd) = match target {
+                            RedoxStr::Absolute(abs) => {
+                                let abs = abs.to_standard_canon();
+                                let fd =
+                                    FdGuard::open_into_upper(abs.as_reference(), syscall::O_STAT)?;
+                                (to_cwd_path(abs.as_reference().as_ref())?, fd)
+                            }
+                            RedoxStr::Relative(rel) => {
+                                let fd =
+                                    cwd_fd.openat_into_upper(rel.as_ref(), syscall::O_STAT, 0)?;
+                                let mut buf = [0; limits::PATH_MAX];
+                                let next = path::standard_fpath(fd.as_raw_fd(), &mut buf)?;
+                                (to_cwd_path(next.as_ref())?, fd)
+                            }
+                        };
+                        let mut stat = syscall::Stat::default();
+                        if fd.fstat(&mut stat).is_err()
+                            || (stat.st_mode & syscall::MODE_TYPE) != syscall::MODE_DIR
+                        {
+                            return Err(Errno(ENOTDIR));
+                        }
+                        cwd = next_cwd;
                         cwd_fd = fd;
                     }
                     crate::header::spawn::Action::FChdir(fd) => {
