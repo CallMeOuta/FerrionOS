@@ -378,9 +378,9 @@ endif
 
 export DEBUG_BIN?=
 
-# Debug a statically linked program with gdbgui, for example: debug.drivers-initfs DEBUG_BIN=pcid
+# Debug a statically linked program with gdbgui, for example: debug.drivers DEBUG_BIN=pcid
 # Enable debug symbols with `REPO_DEBUG=1 make cr.recipe rebuild`, make sure `file` outputs "debug_info, not stripped"
-# Open http://localhost:5000/dashboard, start QEMU with `make qemu kvm=no QEMU_SMP=1 gdb=yes` before opening a session
+# Open http://127.0.0.1:5000/dashboard, start QEMU with `make qemu kvm=no QEMU_SMP=1 gdb=yes` before opening a session
 # Experimental, may not work if ARCH is different with what host is running
 debug.%: $(FSTOOLS_TAG) FORCE
 ifeq ($(PODMAN_BUILD),1)
@@ -390,7 +390,7 @@ ifeq ($(PODMAN_BUILD),1)
 		file $$BIN_PATH 2> /dev/null || ( echo "Binary is not found, please set DEBUG_BIN" && exit 1 ) && \
 		echo "Opening gdbgui for debugging $* with binary '$$BIN_PATH'" && echo "----------" && \
 		podman build -t redox-kernel-debug -f $(ROOT)/podman/redox-gdb-containerfile $(ROOT)/podman > /dev/null && \
-		podman run --rm -p 5000:5000 $(PODMAN_INTERACTIVE) --name redox-gdb \
+		podman run --rm -p 127.0.0.1:5000:5000 $(PODMAN_INTERACTIVE) --name redox-gdb \
 		-v "./$$BIN_PATH:/binary" \
 		-v "./source:/source" -w "/source" \
 		redox-kernel-debug --gdb-cmd "gdb -ex 'set confirm off' \

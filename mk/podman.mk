@@ -132,7 +132,7 @@ KERNEL_PATH_TARGET := $(ROOT)/$(KERNEL_PATH)/target/$(TARGET)
 kernel_debugger:
 	@echo "Building and running gdbgui container..."
 	podman build -t redox-kernel-debug -f $(ROOT)/podman/redox-gdb-containerfile $(ROOT)/podman
-	podman run --rm -p 5000:5000 $(PODMAN_INTERACTIVE) --name redox-gdb \
+	podman run --rm -p 127.0.0.1:5000:5000 $(PODMAN_INTERACTIVE) --name redox-gdb \
 		-v "$(KERNEL_PATH_TARGET)/build/kernel.sym:/kernel.sym" \
 		-v "$(KERNEL_PATH_SOURCE)/src:/src" \
 		redox-kernel-debug --gdb-cmd "gdb -ex 'set confirm off' \

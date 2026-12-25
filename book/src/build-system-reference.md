@@ -230,6 +230,7 @@ All recipe targets also support multiple recipe entries by separating each recip
 - `make qemu share=redox` - Share the build system directory itself, it is available at `/scheme/virtio-fs.redox` (it includes the running disk image, read the warning in the [VirtIO-FS Shared Directories](./virtio-fs.md) page). `share="redox=/path"` is a normal share with the tag `redox`.
 - `make qemu gdb=yes` - Start QEMU with its GDB server listening on TCP port 1234 and the virtual machine halted until a debugger connects (`gdb=nonblock` does not halt it). Run the `make gdb` command in another shell to debug the kernel, or read [GDB On QEMU](./troubleshooting.md#gdb-on-qemu) to debug a program of a recipe.
 - `make gdb` - Start `rust-gdb` on the host system with the symbols of the kernel and connect it to the GDB server of QEMU.
+- `make kernel_debugger` and `make debug.<recipe>` - With Podman, open the gdbgui dashboard at <http://127.0.0.1:5000/dashboard> on the build machine.
 - `make qemu option1=value option2=value` - Cumulative QEMU options are supported.
 - `make ch` - Boot FerrionOS in [Cloud Hypervisor](./cloud-hypervisor.md) (x86-64 only), with the serial console on the terminal and the network provided by `passt`. The first run downloads Cloud Hypervisor and its firmware to `build/cloud-hypervisor` directory.
 - `make ch-fetch` - Only download Cloud Hypervisor, `ch-remote` and the firmware, without building or starting anything.
