@@ -1,0 +1,1161 @@
+FerrionOS change to pop-os cosmic-files (GPL-3.0-only license, kept), made against pinned commit a9bc7c11e5e09a8b4d4463662ed597b95dde7f56 after ferrion-wayland.patch.
+
+Keep extracted files and permission changes inside the selected directory. Carried locally.
+
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -41,7 +41,7 @@
+ # Compression
+ bzip2 = { version = "0.6", optional = true }           #TODO: replace with pure Rust crate
+ flate2 = "1.1"
+-tar = "0.4.45"
++tar = "=0.4.46"
+ lzma-rust2 = { version = "0.16", optional = true }
+ ordermap = { version = "1.2.0", features = ["serde"] }
+ # Internationalization
+@@ -88,7 +88,7 @@
+ 
+ # Default features - time + jiff
+ [dependencies.zip]
+-version = "9"
++version = "=9.4.1"
+ default-features = false
+ features = [
+     "aes-crypto",
+--- a/src/archive.rs
++++ b/src/archive.rs
+@@ -4,13 +4,19 @@
+ use jiff::Zoned;
+ use jiff::civil::DateTime;
+ use jiff::tz::TimeZone;
+-use std::collections::HashSet;
+ use std::fs;
+-use std::io::{self, Read, Write};
+-use std::path::{Path, PathBuf};
++use std::io;
++use std::path::Path;
+ use std::time::SystemTime;
+ use zip::result::ZipError;
+ 
++#[path = "inside.rs"]
++mod inside;
++#[path = "tar_inside.rs"]
++mod tar_inside;
++#[path = "zip_inside.rs"]
++mod zip_inside;
++
+ pub const SUPPORTED_ARCHIVE_TYPES: &[&str] = &[
+     "application/gzip",
+     "application/x-compressed-tar",
+@@ -53,31 +59,24 @@
+             OpReader::new(path, controller.clone())
+                 .map(io::BufReader::new)
+                 .map(flate2::read::GzDecoder::new)
+-                .map(tar::Archive::new)
+-                .and_then(|mut archive| archive.unpack(new_dir))
++                .and_then(|input| tar_extract(input, new_dir))
+                 .map_err(|e| OperationError::from_err(e, controller))
+                 .map(|_| Default::default())
+         }
+         "application/x-tar" => OpReader::new(path, controller.clone())
+             .map(io::BufReader::new)
+-            .map(tar::Archive::new)
+-            .and_then(|mut archive| archive.unpack(new_dir))
++            .and_then(|input| tar_extract(input, new_dir))
+             .map_err(|e| OperationError::from_err(e, controller))
+             .map(|_| Default::default()),
+-        "application/zip" => fs::File::open(path)
+-            .map(io::BufReader::new)
+-            .map(zip::ZipArchive::new)
+-            .map_err(|e| OperationError::from_err(e, controller))?
+-            .and_then(move |mut archive| {
+-                zip_extract(&mut archive, new_dir, password, controller.clone())
+-            })
+-            .map_err(|e| match e {
++        "application/zip" => {
++            zip_extract(path, new_dir, password, controller).map_err(|e| match e {
+                 ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED)
+                 | ZipError::InvalidPassword => {
+                     OperationError::from_kind(OperationErrorType::PasswordRequired, controller)
+                 }
+                 _ => OperationError::from_err(e, controller),
+-            }),
++            })
++        }
+         #[cfg(feature = "bzip2")]
+         "application/x-bzip"
+         | "application/x-bzip-compressed-tar"
+@@ -85,8 +84,7 @@
+         | "application/x-bzip2-compressed-tar" => OpReader::new(path, controller.clone())
+             .map(io::BufReader::new)
+             .map(bzip2::read::BzDecoder::new)
+-            .map(tar::Archive::new)
+-            .and_then(|mut archive| archive.unpack(new_dir))
++            .and_then(|input| tar_extract(input, new_dir))
+             .map_err(|e| OperationError::from_err(e, controller))
+             .map(|_| Default::default()),
+         #[cfg(feature = "lzma-rust2")]
+@@ -94,8 +92,7 @@
+             OpReader::new(path, controller.clone())
+                 .map(io::BufReader::new)
+                 .map(|reader| lzma_rust2::XzReader::new(reader, true))
+-                .map(tar::Archive::new)
+-                .and_then(|mut archive| archive.unpack(new_dir))
++                .and_then(|input| tar_extract(input, new_dir))
+                 .map_err(|e| OperationError::from_err(e, controller))
+                 .map(|_| Default::default())
+         }
+@@ -106,191 +103,81 @@
+     }
+ }
+ 
+-// From https://docs.rs/zip/latest/zip/read/struct.ZipArchive.html#method.extract, with cancellation and progress added
+-fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
+-    archive: &mut zip::ZipArchive<R>,
+-    directory: P,
+-    password: Option<&str>,
+-    controller: Controller,
+-) -> zip::result::ZipResult<Vec<std::fs::File>> {
+-    use std::ffi::OsString;
+-    use std::fs;
+-    use zip::result::ZipError;
+-
+-    fn make_writable_dir_all<T: AsRef<Path>>(
+-        outpath: T,
+-        target_dirs: &mut HashSet<PathBuf>,
+-    ) -> Result<(), ZipError> {
+-        let path = outpath.as_ref();
+-        if !path.exists() {
+-            fs::create_dir_all(path)?;
+-        }
+-        if !target_dirs.contains(path) {
+-            target_dirs.insert(path.to_path_buf());
+-        }
+-
+-        #[cfg(unix)]
+-        {
+-            // Dirs must be writable until all normal files are extracted
+-            use std::os::unix::fs::PermissionsExt;
+-            fs::set_permissions(
+-                path,
+-                fs::Permissions::from_mode(0o700 | fs::metadata(path)?.permissions().mode()),
+-            )?;
+-        }
+-        Ok(())
+-    }
+-
+-    let mut buffer = vec![0; 4 * 1024 * 1024];
+-    let total_files = archive.len();
+-    let mut dirty_fds = Vec::with_capacity(total_files);
+-    let mut target_dirs = HashSet::new();
+-    #[cfg(unix)]
+-    let mut files_by_unix_mode = Vec::with_capacity(total_files);
+-    let mut files_by_last_modified = Vec::with_capacity(total_files);
+-
+-    for i in 0..total_files {
+-        futures::executor::block_on(async {
+-            controller
+-                .check()
+-                .await
+-                .map_err(|s| io::Error::other(OperationError::from_state(s, &controller)))
+-        })?;
+-
+-        controller.set_progress(i as f32 / total_files as f32);
+-
+-        let mut file = match password {
+-            None => archive.by_index(i),
+-            Some(pwd) => archive.by_index_decrypt(i, pwd.as_bytes()),
+-        }?;
+-
+-        let filepath = file
+-            .enclosed_name()
+-            .ok_or(ZipError::InvalidArchive("Invalid file path".into()))?;
+-
+-        let outpath = directory.as_ref().join(filepath);
+-
+-        if let Some(last_modified) = file.last_modified() {
+-            files_by_last_modified.push((outpath.clone(), last_modified));
+-        }
+-
+-        if file.is_dir() {
+-            make_writable_dir_all(&outpath, &mut target_dirs)?;
+-
+-            #[cfg(unix)]
+-            if let Some(mode) = file.unix_mode() {
+-                files_by_unix_mode.push((outpath, mode));
+-            }
+-            continue;
+-        }
+-
+-        if let Some(parent) = outpath.parent() {
+-            make_writable_dir_all(parent, &mut target_dirs)?;
+-        }
++fn tar_extract(input: impl io::Read, directory: &Path) -> io::Result<()> {
++    tar_inside::unpack(
++        input,
++        directory,
++        tar_inside::Options {
++            strip: 0,
++            preserve_modes: true,
++            umask: 0,
++            compatibility: true,
++        },
++        |_| true,
++        |_| {},
++    )
++}
+ 
+-        if file.is_symlink() && (cfg!(unix) || cfg!(windows)) {
+-            let mut target = Vec::with_capacity(file.size() as usize);
+-            file.read_to_end(&mut target)?;
+-            // File no longer needed, drop to allow reading target on windows
+-            drop(file);
++fn check(controller: &Controller) -> io::Result<()> {
++    futures::executor::block_on(controller.check())
++        .map_err(|s| io::Error::other(OperationError::from_state(s, controller)))
++}
+ 
+-            #[cfg(unix)]
+-            {
+-                use std::os::unix::ffi::OsStringExt;
+-                let target = OsString::from_vec(target);
+-                std::os::unix::fs::symlink(&target, outpath.as_path())?;
+-            }
+-            #[cfg(windows)]
+-            {
+-                let Ok(target) = String::from_utf8(target) else {
+-                    return Err(ZipError::InvalidArchive(
+-                        "Invalid UTF-8 as symlink target".into(),
+-                    ));
+-                };
+-                let target_is_dir_from_archive = match password {
+-                    None => archive.by_name(&target),
+-                    Some(pwd) => archive.by_name_decrypt(&target, pwd.as_bytes()),
+-                }
+-                .map_or(false, |x| x.is_dir());
+-                let target_path = directory.as_ref().join(OsString::from(target.to_string()));
+-                let target_is_dir = if target_is_dir_from_archive {
+-                    true
+-                } else if let Ok(meta) = std::fs::metadata(&target_path) {
+-                    meta.is_dir()
+-                } else {
+-                    false
+-                };
+-                if target_is_dir {
+-                    std::os::windows::fs::symlink_dir(target_path, outpath.as_path())?;
+-                } else {
+-                    std::os::windows::fs::symlink_file(target_path, outpath.as_path())?;
++fn zip_extract(
++    path: &Path,
++    directory: &Path,
++    password: Option<&str>,
++    controller: &Controller,
++) -> zip::result::ZipResult<Vec<fs::File>> {
++    let reader = io::BufReader::new(fs::File::open(path)?);
++    let mut archive = zip::unstable::read::ZipIterable::try_new(reader, Default::default())?;
++    let count = archive.len();
++    let mut plan = zip_inside::Plan::new(count)?;
++    let options = zip::ZipReadOptions::new().password(password.map(str::as_bytes));
++    let entries = archive.files()?;
++    for _ in 0..count {
++        check(controller)?;
++        let entry = entries
++            .next()
++            .ok_or_else(|| inside::invalid("missing ZIP entry"))??;
++        let mut file = entry.with_reader(entries.reader_mut(), options.clone())?;
++        let name = file.name()?.replace('\\', "/");
++        let attrs = inside::Attributes {
++            mode: file.unix_mode(),
++            mtime: file
++                .last_modified()
++                .and_then(zip_date_time_to_system_time)
++                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
++                .map(|d| libc::timespec {
++                    tv_sec: d.as_secs() as i64,
++                    tv_nsec: 0,
++                }),
++        };
++        plan.push(&name, file.is_dir(), file.size(), attrs, &mut file)?;
++    }
++
++    let root = plan.prepare(directory)?;
++    let entries = archive.files()?;
++    for (i, member) in plan.members.iter().enumerate() {
++        check(controller)?;
++        controller.set_progress(i as f32 / count as f32);
++        let entry = entries
++            .next()
++            .ok_or_else(|| inside::invalid("missing ZIP entry"))??;
++        let mut file = entry.with_reader(entries.reader_mut(), options.clone())?;
++        member
++            .unpack(&root, &mut file, true, |written| {
++                check(controller)?;
++                if written < member.size {
++                    let progress = written as f32 / member.size as f32;
++                    controller.set_progress((i as f32 + progress) / count as f32);
+                 }
+-            }
+-
+-            continue;
+-        }
+-
+-        let total = file.size();
+-        let mut outfile = fs::File::create(&outpath)?;
+-        let mut current = 0;
+-        loop {
+-            futures::executor::block_on(async {
+-                controller
+-                    .check()
+-                    .await
+-                    .map_err(|s| io::Error::other(OperationError::from_state(s, &controller)))
+-            })?;
+-
+-            let count = file.read(&mut buffer)?;
+-            if count == 0 {
+-                break;
+-            }
+-            outfile.write_all(&buffer[..count])?;
+-            current += count as u64;
+-
+-            if current < total {
+-                let file_progress = current as f32 / total as f32;
+-                let total_progress = (i as f32 + file_progress) / total_files as f32;
+-                controller.set_progress(total_progress);
+-            }
+-        }
+-
+-        // Check for real permissions, which we'll set in a second pass
+-        #[cfg(unix)]
+-        if let Some(mode) = file.unix_mode() {
+-            files_by_unix_mode.push((outpath.clone(), mode));
+-        }
+-
+-        dirty_fds.push(outfile);
+-    }
+-    #[cfg(unix)]
+-    {
+-        use std::cmp::Reverse;
+-        use std::os::unix::fs::PermissionsExt;
+-
+-        if files_by_unix_mode.len() > 1 {
+-            // Ensure we update children's permissions before making a parent unwritable
+-            files_by_unix_mode.sort_by_key(|(path, _)| Reverse(path.components().count()));
+-        }
+-        for (path, mode) in files_by_unix_mode {
+-            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+-        }
+-    }
+-
+-    for (path, last_modified) in files_by_last_modified {
+-        if let Some(modified) = zip_date_time_to_system_time(last_modified) {
+-            let file_time = filetime::FileTime::from_system_time(modified);
+-            filetime::set_file_mtime(&path, file_time)?;
+-        }
+-    }
+-
+-    dirty_fds.reserve(target_dirs.len());
+-    for dir in target_dirs {
+-        let dir = fs::OpenOptions::new().read(true).open(dir)?;
+-        dirty_fds.push(dir);
++                Ok(())
++            })
++            .map_err(|e| inside::named(&member.path, e))?;
+     }
+-
+-    Ok(dirty_fds)
++    plan.finish(&root, true)?;
++    Ok(Vec::new())
+ }
+ 
+ fn zip_date_time_to_system_time(date_time: zip::DateTime) -> Option<SystemTime> {
+--- a/src/operation/mod.rs
++++ b/src/operation/mod.rs
+@@ -75,7 +75,10 @@
+     // TODO: Chain with COMPOUND_EXTENSIONS once more formats are supported
+     for ext in crate::archive::SUPPORTED_EXTENSIONS {
+         if let Some(stripped) = file_name.strip_suffix(ext) {
+-            return stripped;
++            return match stripped {
++                "" | "." | ".." => file_name,
++                _ => stripped,
++            };
+         }
+     }
+     file_name
+--- /dev/null
++++ b/src/inside.rs
+@@ -0,0 +1,226 @@
++use std::ffi::{CStr, CString, OsStr};
++use std::fs::{File, OpenOptions, Permissions};
++use std::io::{self, Error, ErrorKind, Result};
++use std::os::unix::ffi::OsStrExt;
++use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
++use std::os::unix::io::{AsRawFd, FromRawFd};
++use std::path::{Component, Path, PathBuf};
++
++pub const MAX_PATH: usize = libc::PATH_MAX as usize;
++pub const MAX_ENTRIES: usize = 1 << 18;
++pub const MAX_METADATA: usize = 64 * 1024 * 1024;
++const SCHEME_PATH: usize = 16;
++const DIRECTORY: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
++
++pub fn invalid(reason: &str) -> Error {
++    Error::new(ErrorKind::InvalidData, reason)
++}
++
++pub fn named(path: &Path, error: Error) -> Error {
++    Error::new(error.kind(), format!("{}: {}", path.display(), error))
++}
++
++pub fn check_path(path: &Path) -> Result<()> {
++    let bytes = path.as_os_str().as_bytes();
++    if bytes.is_empty() || bytes.len() >= MAX_PATH || bytes.contains(&0) {
++        return Err(invalid("empty path, NUL or PATH_MAX exceeded"));
++    }
++    Ok(())
++}
++
++pub fn entry_path(path: &Path, strip: usize) -> Result<PathBuf> {
++    check_path(path)?;
++    for part in path.components() {
++        match part {
++            Component::Normal(name) if !name.as_bytes().contains(&b':') => (),
++            Component::CurDir => (),
++            _ => return Err(invalid("expected a relative entry without .. or a scheme")),
++        }
++    }
++    Ok(path
++        .components()
++        .skip(strip)
++        .filter_map(|c| match c {
++            Component::Normal(name) => Some(name),
++            _ => None,
++        })
++        .collect())
++}
++
++fn component(name: &OsStr) -> Result<CString> {
++    let bytes = name.as_bytes();
++    if bytes.is_empty()
++        || bytes == b"."
++        || bytes == b".."
++        || bytes.contains(&b'/')
++        || bytes.contains(&b':')
++    {
++        return Err(invalid("invalid path component"));
++    }
++    CString::new(bytes).map_err(|_| invalid("NUL in path component"))
++}
++
++pub fn checked(rc: i32) -> Result<()> {
++    if rc < 0 {
++        Err(Error::last_os_error())
++    } else {
++        Ok(())
++    }
++}
++
++pub fn open_at(parent: &File, name: &CStr, flags: i32, mode: u32) -> Result<File> {
++    let fd = unsafe {
++        libc::openat(
++            parent.as_raw_fd(),
++            name.as_ptr(),
++            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
++            (mode & 0o777) as libc::mode_t,
++        )
++    };
++    checked(fd)?;
++    Ok(unsafe { File::from_raw_fd(fd) })
++}
++
++pub struct Root {
++    dir: File,
++    room: usize,
++}
++
++impl Root {
++    pub fn existing(path: &Path) -> Result<Self> {
++        let dir = OpenOptions::new()
++            .read(true)
++            .custom_flags(DIRECTORY)
++            .open(path)?;
++        let used = std::fs::canonicalize(path)?.as_os_str().len() + SCHEME_PATH;
++        Ok(Self {
++            dir,
++            room: MAX_PATH.saturating_sub(used),
++        })
++    }
++
++    pub fn create(path: &Path) -> Result<Self> {
++        match Self::existing(path) {
++            Err(e) if e.kind() == ErrorKind::NotFound => {
++                std::fs::create_dir(path)?;
++                Self::existing(path)
++            }
++            result => result,
++        }
++    }
++
++    pub fn directory(&self, path: &Path, create: bool) -> Result<File> {
++        if path.as_os_str().len() >= self.room {
++            return Err(invalid("path in this folder exceeds PATH_MAX"));
++        }
++        let mut dir = self.dir.try_clone()?;
++        for part in path.iter() {
++            let name = component(part)?;
++            let next = match open_at(&dir, &name, DIRECTORY, 0) {
++                Err(e) if create && e.kind() == ErrorKind::NotFound => {
++                    checked(unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) })?;
++                    open_at(&dir, &name, DIRECTORY, 0)
++                }
++                result => result,
++            };
++            dir = next.map_err(|e| match e.raw_os_error() {
++                Some(libc::ENOTDIR) | Some(libc::ELOOP) => {
++                    invalid("expected a directory without symbolic links")
++                }
++                _ => e,
++            })?;
++        }
++        Ok(dir)
++    }
++
++    pub fn leaf(&self, path: &Path, create: bool) -> Result<Leaf> {
++        let name = component(
++            path.file_name()
++                .ok_or_else(|| invalid("missing file name"))?,
++        )?;
++        let parent = self.directory(
++            path.parent().ok_or_else(|| invalid("missing parent"))?,
++            create,
++        )?;
++        Ok(Leaf { parent, name })
++    }
++}
++
++pub struct Leaf {
++    pub parent: File,
++    pub name: CString,
++}
++
++impl Leaf {
++    pub fn replace<T>(&self, create: impl Fn() -> Result<T>) -> Result<T> {
++        match create() {
++            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
++                checked(unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), 0) })?;
++                create()
++            }
++            result => result,
++        }
++    }
++
++    pub fn file(&self, mode: u32) -> Result<File> {
++        self.replace(|| {
++            open_at(
++                &self.parent,
++                &self.name,
++                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
++                mode,
++            )
++        })
++    }
++
++    pub fn symlink(&self, target: &Path, mtime: Option<libc::timespec>) -> Result<()> {
++        check_path(target)?;
++        let target = CString::new(target.as_os_str().as_bytes())
++            .map_err(|_| invalid("NUL in link target"))?;
++        self.replace(|| {
++            checked(unsafe {
++                libc::symlinkat(target.as_ptr(), self.parent.as_raw_fd(), self.name.as_ptr())
++            })
++        })?;
++        if let Some(time) = mtime {
++            let times = [time; 2];
++            #[cfg(target_os = "redox")]
++            {
++                let link = open_at(&self.parent, &self.name, libc::O_PATH, 0)?;
++                if !link.metadata()?.file_type().is_symlink() {
++                    return Err(invalid("expected a symbolic link"));
++                }
++                checked(unsafe { libc::futimens(link.as_raw_fd(), times.as_ptr()) })?;
++            }
++            #[cfg(not(target_os = "redox"))]
++            checked(unsafe {
++                libc::utimensat(
++                    self.parent.as_raw_fd(),
++                    self.name.as_ptr(),
++                    times.as_ptr(),
++                    libc::AT_SYMLINK_NOFOLLOW,
++                )
++            })?;
++        }
++        Ok(())
++    }
++}
++
++#[derive(Clone, Copy)]
++pub struct Attributes {
++    pub mode: Option<u32>,
++    pub mtime: Option<libc::timespec>,
++}
++
++impl Attributes {
++    pub fn apply(&self, file: &File) -> io::Result<()> {
++        if let Some(time) = self.mtime {
++            let times = [time; 2];
++            checked(unsafe { libc::futimens(file.as_raw_fd(), times.as_ptr()) })?;
++        }
++        if let Some(mode) = self.mode {
++            file.set_permissions(Permissions::from_mode(mode & 0o777))?;
++        }
++        Ok(())
++    }
++}
+--- /dev/null
++++ b/src/zip_inside.rs
+@@ -0,0 +1,292 @@
++use super::inside::{self, invalid, named, Attributes, Root, MAX_ENTRIES, MAX_METADATA, MAX_PATH};
++use std::collections::{BTreeMap, BTreeSet};
++use std::ffi::OsString;
++use std::io::{ErrorKind, Read, Result, Write};
++use std::os::unix::ffi::OsStringExt;
++use std::path::{Component, Path, PathBuf};
++
++const MAX_LINKS: usize = 40;
++const MAX_LINK_TEXT: usize = 4 * 1024 * 1024;
++const COPY_BUFFER: usize = 64 * 1024;
++const MAX_FILE_BYTES: u64 = 1 << 40;
++const FILE_TYPE: u32 = 0o170000;
++const SYMLINK: u32 = 0o120000;
++
++enum Kind {
++    Directory,
++    File,
++    Link(PathBuf),
++}
++
++pub struct Member {
++    pub path: PathBuf,
++    kind: Kind,
++    pub size: u64,
++    attrs: Attributes,
++}
++
++pub struct Plan {
++    pub members: Vec<Member>,
++    bytes: usize,
++    link_text: usize,
++}
++
++fn link_path(path: &Path, target: &Path) -> Result<PathBuf> {
++    inside::check_path(target)?;
++    let mut base = path
++        .parent()
++        .ok_or_else(|| invalid("missing link parent"))?
++        .to_owned();
++    let mut leading = true;
++    for part in target.components() {
++        match part {
++            Component::CurDir => (),
++            Component::ParentDir if leading && base.pop() => (),
++            Component::Normal(name) if !name.as_encoded_bytes().contains(&b':') => {
++                leading = false;
++                base.push(name);
++            }
++            _ => {
++                return Err(invalid(
++                    "link target must stay inside the extraction directory",
++                ))
++            }
++        }
++    }
++    if base.as_os_str().len() >= MAX_PATH {
++        return Err(invalid("link path exceeds PATH_MAX"));
++    }
++    Ok(base)
++}
++
++fn check_existing(root: &Root, path: &Path) -> Result<()> {
++    if path.as_os_str().is_empty() {
++        return Ok(());
++    }
++    let result = root
++        .leaf(path, false)
++        .and_then(|leaf| inside::open_at(&leaf.parent, &leaf.name, libc::O_PATH, 0));
++    match result {
++        Ok(file) if file.metadata()?.file_type().is_symlink() => {
++            Err(invalid("link target contains an existing symbolic link"))
++        }
++        Ok(_) => Ok(()),
++        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
++        Err(e) => Err(e),
++    }
++}
++
++fn check_chain(
++    root: Option<&Root>,
++    links: &BTreeMap<&Path, &Path>,
++    mut target: PathBuf,
++) -> Result<()> {
++    for _ in 0..MAX_LINKS {
++        if let Some(root) = root {
++            check_existing(root, &target)?;
++        }
++        let Some((link, next)) = target
++            .ancestors()
++            .find_map(|part| links.get(part).map(|next| (part, *next)))
++        else {
++            return Ok(());
++        };
++        let tail = target
++            .strip_prefix(link)
++            .map_err(|_| invalid("invalid link prefix"))?;
++        let mut resolved = link_path(link, next)?;
++        if !tail.as_os_str().is_empty() {
++            resolved.push(tail);
++        }
++        if resolved.as_os_str().len() >= MAX_PATH {
++            return Err(invalid("link path exceeds PATH_MAX"));
++        }
++        target = resolved;
++    }
++    Err(invalid("too many symbolic links in ZIP target"))
++}
++
++impl Plan {
++    pub fn new(count: usize) -> Result<Self> {
++        if count > MAX_ENTRIES {
++            return Err(invalid("too many ZIP entries"));
++        }
++        Ok(Self {
++            members: Vec::new(),
++            bytes: 0,
++            link_text: 0,
++        })
++    }
++
++    pub fn push(
++        &mut self,
++        name: &str,
++        directory: bool,
++        size: u64,
++        attrs: Attributes,
++        reader: &mut impl Read,
++    ) -> Result<()> {
++        let raw = Path::new(name);
++        let path = inside::entry_path(raw, 0).map_err(|e| named(raw, e))?;
++        if self.members.len() >= MAX_ENTRIES || size > MAX_FILE_BYTES {
++            return Err(named(
++                raw,
++                invalid("ZIP entry count or file size limit exceeded"),
++            ));
++        }
++        self.bytes += name.len();
++        let kind = if directory {
++            Kind::Directory
++        } else if path.as_os_str().is_empty() {
++            return Err(named(raw, invalid("empty file name")));
++        } else if attrs.mode.map(|m| m & FILE_TYPE) == Some(SYMLINK) {
++            if size == 0 || size >= MAX_PATH as u64 {
++                return Err(named(
++                    raw,
++                    invalid("invalid link size or PATH_MAX exceeded"),
++                ));
++            }
++            let mut bytes = Vec::new();
++            reader
++                .take(MAX_PATH as u64)
++                .read_to_end(&mut bytes)
++                .map_err(|e| named(raw, e))?;
++            if bytes.len() as u64 != size {
++                return Err(named(raw, invalid("incorrect link size")));
++            }
++            self.link_text += bytes.len();
++            let target = PathBuf::from(OsString::from_vec(bytes));
++            link_path(&path, &target).map_err(|e| named(raw, e))?;
++            Kind::Link(target)
++        } else {
++            Kind::File
++        };
++        if self.bytes > MAX_METADATA || self.link_text > MAX_LINK_TEXT {
++            return Err(named(raw, invalid("ZIP path budget exceeded")));
++        }
++        assert!(self.members.len() < MAX_ENTRIES);
++        self.members.push(Member {
++            path,
++            kind,
++            size,
++            attrs,
++        });
++        Ok(())
++    }
++
++    pub fn prepare(&self, path: &Path) -> Result<Root> {
++        let existing = match Root::existing(path) {
++            Ok(root) => Some(root),
++            Err(e) if e.kind() == ErrorKind::NotFound => None,
++            Err(e) => return Err(e),
++        };
++        let leaves: BTreeSet<&Path> = self
++            .members
++            .iter()
++            .filter(|m| !matches!(m.kind, Kind::Directory))
++            .map(|m| m.path.as_path())
++            .collect();
++        let mut links = BTreeMap::new();
++        for member in &self.members {
++            if let Kind::Link(target) = &member.kind {
++                if links
++                    .insert(member.path.as_path(), target.as_path())
++                    .is_some()
++                {
++                    return Err(named(&member.path, invalid("duplicate ZIP link")));
++                }
++            }
++        }
++        for member in &self.members {
++            let path = &member.path;
++            let dir = match &member.kind {
++                Kind::Directory => path.as_path(),
++                _ => path.parent().ok_or_else(|| invalid("missing parent"))?,
++            };
++            if dir.ancestors().any(|part| leaves.contains(part)) {
++                return Err(named(
++                    path,
++                    invalid("expected a directory without symbolic links"),
++                ));
++            }
++            if let Some(root) = &existing {
++                if let Err(e) = root.directory(dir, false) {
++                    if e.kind() != ErrorKind::NotFound {
++                        return Err(named(path, e));
++                    }
++                }
++            }
++            if let Kind::Link(target) = &member.kind {
++                check_chain(existing.as_ref(), &links, link_path(path, target)?)
++                    .map_err(|e| named(path, e))?;
++            }
++        }
++        match existing {
++            Some(root) => Ok(root),
++            None => Root::create(path),
++        }
++    }
++
++    pub fn finish(&self, root: &Root, sync: bool) -> Result<()> {
++        let dirs: BTreeMap<&Path, Attributes> = self
++            .members
++            .iter()
++            .filter(|m| matches!(m.kind, Kind::Directory) && !m.path.as_os_str().is_empty())
++            .map(|m| (m.path.as_path(), m.attrs))
++            .collect();
++        for (path, attrs) in dirs.into_iter().rev() {
++            let dir = root.directory(path, false).map_err(|e| named(path, e))?;
++            attrs.apply(&dir).map_err(|e| named(path, e))?;
++            if sync {
++                dir.sync_all()?;
++            }
++        }
++        Ok(())
++    }
++}
++
++impl Member {
++    pub fn unpack(
++        &self,
++        root: &Root,
++        reader: &mut impl Read,
++        sync: bool,
++        mut progress: impl FnMut(u64) -> Result<()>,
++    ) -> Result<()> {
++        if matches!(self.kind, Kind::Directory) {
++            root.directory(&self.path, true)?;
++            return Ok(());
++        }
++        let leaf = root.leaf(&self.path, true)?;
++        if let Kind::Link(target) = &self.kind {
++            leaf.symlink(target, self.attrs.mtime)?;
++        } else {
++            let mut file = leaf.file(0o666)?;
++            let mut buffer = [0; COPY_BUFFER];
++            let mut written = 0;
++            for _ in 0..=self.size {
++                progress(written)?;
++                let n = reader.read(&mut buffer)?;
++                if n == 0 {
++                    break;
++                }
++                written += n as u64;
++                if written > self.size {
++                    return Err(invalid("ZIP data exceeds declared size"));
++                }
++                file.write_all(&buffer[..n])?;
++            }
++            if written != self.size {
++                return Err(invalid("incomplete ZIP data"));
++            }
++            self.attrs.apply(&file)?;
++            if sync {
++                file.sync_all()?;
++            }
++        }
++        if sync {
++            leaf.parent.sync_all()?;
++        }
++        Ok(())
++    }
++}
+--- /dev/null
++++ b/src/tar_inside.rs
+@@ -0,0 +1,250 @@
++use super::inside::{
++    self, checked, entry_path, invalid, named, Attributes, Root, MAX_ENTRIES, MAX_METADATA,
++};
++use std::cell::Cell;
++use std::collections::BTreeMap;
++use std::convert::TryFrom;
++use std::fs::File;
++use std::io::{self, copy, Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
++use std::os::unix::io::AsRawFd;
++use std::path::{Path, PathBuf};
++use tar::{Archive, EntryType};
++
++const SPARSE_BUFFER: usize = 64 * 1024;
++const MAX_HEADER_BYTES: usize = 1024 * 1024;
++const MAX_TAR_BYTES: u64 = 1 << 40;
++const MAX_TAR_ENTRIES: usize = 1 << 20;
++
++pub struct Options {
++    pub strip: usize,
++    pub preserve_modes: bool,
++    pub umask: u32,
++    pub compatibility: bool,
++}
++
++struct TarReader<'a, T> {
++    input: T,
++    headers: &'a Cell<Option<usize>>,
++}
++
++impl<T: Read> Read for TarReader<'_, T> {
++    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
++        match self.headers.get() {
++            None => self.input.read(buf),
++            Some(0) => Err(invalid("tar header limit exceeded")),
++            Some(left) => {
++                let len = buf.len().min(left);
++                let n = self.input.read(&mut buf[..len])?;
++                self.headers.set(Some(left - n));
++                Ok(n)
++            }
++        }
++    }
++}
++
++fn hard_link(root: &Root, path: &Path, target: &Path, strip: usize) -> Result<()> {
++    let source = entry_path(target, strip).map_err(|e| named(target, e))?;
++    if source == path || source.as_os_str().is_empty() {
++        return Err(invalid("invalid hard link source"));
++    }
++    let from = root.leaf(&source, false)?;
++    let file = inside::open_at(&from.parent, &from.name, libc::O_PATH, 0)?;
++    if !file.metadata()?.is_file() {
++        return Err(invalid("hard link source must be a regular file"));
++    }
++    let to = root.leaf(path, true)?;
++    to.replace(|| {
++        checked(unsafe {
++            libc::linkat(
++                from.parent.as_raw_fd(),
++                from.name.as_ptr(),
++                to.parent.as_raw_fd(),
++                to.name.as_ptr(),
++                0,
++            )
++        })
++    })
++}
++
++fn pax_time(value: &str) -> Result<libc::timespec> {
++    let (seconds, fraction) = value.split_once('.').unwrap_or((value, ""));
++    let mut seconds = seconds
++        .parse::<i64>()
++        .map_err(|_| invalid("invalid PAX mtime"))?;
++    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
++        return Err(invalid("invalid PAX mtime fraction"));
++    }
++    let mut nanos = 0;
++    for digit in fraction.bytes().take(9) {
++        nanos = nanos * 10 + (digit - b'0') as i64;
++    }
++    nanos *= 10_i64.pow(9 - fraction.len().min(9) as u32);
++    if value.starts_with('-') && nanos != 0 {
++        seconds = seconds
++            .checked_sub(1)
++            .ok_or_else(|| invalid("invalid PAX mtime"))?;
++        nanos = 1_000_000_000 - nanos;
++    }
++    Ok(libc::timespec {
++        tv_sec: seconds,
++        tv_nsec: nanos as _,
++    })
++}
++
++fn timestamp<T: Read>(entry: &mut tar::Entry<T>) -> Result<Option<libc::timespec>> {
++    if let Some(fields) = entry.pax_extensions()? {
++        for field in fields {
++            let field = field?;
++            if field.key_bytes() == b"mtime" {
++                let value = field.value().map_err(|_| invalid("invalid PAX mtime"))?;
++                return pax_time(value).map(Some);
++            }
++        }
++    }
++    Ok(entry
++        .header()
++        .mtime()
++        .ok()
++        .and_then(|n| i64::try_from(n).ok())
++        .map(|tv_sec| libc::timespec { tv_sec, tv_nsec: 0 }))
++}
++
++fn copy_sparse(reader: &mut impl Read, file: &mut File, size: u64) -> Result<()> {
++    let mut buf = [0; SPARSE_BUFFER];
++    let mut offset = 0;
++    let mut position = 0;
++    for _ in 0..size {
++        if offset == size {
++            break;
++        }
++        let limit = (size - offset).min(SPARSE_BUFFER as u64) as usize;
++        let count = reader.read(&mut buf[..limit])?;
++        if count == 0 {
++            return Err(invalid("incomplete sparse entry"));
++        }
++        if buf[..count].iter().any(|byte| *byte != 0) {
++            if position != offset {
++                file.seek(SeekFrom::Start(offset))?;
++            }
++            file.write_all(&buf[..count])?;
++            position = offset + count as u64;
++        }
++        offset += count as u64;
++    }
++    assert_eq!(offset, size);
++    file.set_len(size)
++}
++
++fn extract_member<T: Read>(
++    root: &Root,
++    path: PathBuf,
++    entry: &mut tar::Entry<T>,
++    options: &Options,
++    dirs: &mut BTreeMap<PathBuf, Attributes>,
++) -> Result<()> {
++    let kind = entry.header().entry_type();
++    if matches!(
++        kind,
++        EntryType::XGlobalHeader
++            | EntryType::XHeader
++            | EntryType::GNULongLink
++            | EntryType::GNULongName
++    ) {
++        return Ok(());
++    }
++    let mode = entry.header().mode().ok();
++    let mtime = timestamp(entry)?;
++    if kind == EntryType::Directory
++        || (options.compatibility
++            && !matches!(kind, EntryType::Symlink | EntryType::Link)
++            && entry.header().as_ustar().is_none()
++            && entry.path_bytes().ends_with(b"/"))
++    {
++        if dirs.len() >= MAX_ENTRIES {
++            return Err(invalid("too many tar directories"));
++        }
++        root.directory(&path, true)?;
++        let mode = mode.map(|bits| bits & !options.umask);
++        dirs.insert(path, Attributes { mode, mtime });
++        return Ok(());
++    }
++    if matches!(kind, EntryType::Symlink | EntryType::Link) {
++        let target = entry
++            .link_name()?
++            .ok_or_else(|| invalid("missing link target"))?;
++        return if kind == EntryType::Link {
++            hard_link(root, &path, &target, options.strip)
++        } else {
++            root.leaf(&path, true)?.symlink(&target, mtime)
++        };
++    }
++    if !options.compatibility && !matches!(kind, EntryType::Regular | EntryType::GNUSparse) {
++        return Err(Error::new(
++            ErrorKind::InvalidData,
++            format!("unsupported entry type {:?}", kind),
++        ));
++    }
++    let mut file = root.leaf(&path, true)?.file(mode.unwrap_or(0o644))?;
++    let size = entry.size();
++    if kind == EntryType::GNUSparse {
++        copy_sparse(entry, &mut file, size)?;
++    } else if copy(entry, &mut file)? != size {
++        return Err(invalid("incomplete tar entry"));
++    }
++    Attributes {
++        mode: if options.preserve_modes { mode } else { None },
++        mtime,
++    }
++    .apply(&file)
++}
++
++pub fn unpack<T: Read>(
++    input: T,
++    directory: &Path,
++    options: Options,
++    mut selected: impl FnMut(&Path) -> bool,
++    mut extracted: impl FnMut(&Path),
++) -> Result<()> {
++    let root = Root::create(directory)?;
++    let mut dirs = BTreeMap::new();
++    let mut paths = 0;
++    let headers = Cell::new(Some(MAX_HEADER_BYTES));
++    let mut ar = Archive::new(TarReader {
++        input,
++        headers: &headers,
++    });
++    for (index, entry_result) in ar.entries()?.enumerate() {
++        if index >= MAX_TAR_ENTRIES {
++            return Err(invalid("too many tar entries"));
++        }
++        let mut entry = entry_result?;
++        if entry.header().entry_type() == EntryType::XGlobalHeader {
++            copy(&mut entry, &mut io::sink())?;
++            headers.set(Some(MAX_HEADER_BYTES));
++            continue;
++        }
++        let raw = entry.path()?;
++        let path = entry_path(&raw, options.strip).map_err(|e| named(&raw, e))?;
++        let raw = raw.into_owned();
++        paths += raw.as_os_str().len();
++        if paths > MAX_METADATA || entry.size() > MAX_TAR_BYTES {
++            return Err(named(
++                &raw,
++                invalid("tar path budget or size limit exceeded"),
++            ));
++        }
++        headers.set(None);
++        if selected(&raw) && !path.as_os_str().is_empty() {
++            extract_member(&root, path, &mut entry, &options, &mut dirs)
++                .map_err(|e| named(&raw, e))?;
++            extracted(&raw);
++        }
++        copy(&mut entry, &mut io::sink())?;
++        headers.set(Some(MAX_HEADER_BYTES));
++    }
++    for (path, attrs) in dirs.into_iter().rev() {
++        let dir = root.directory(&path, false).map_err(|e| named(&path, e))?;
++        attrs.apply(&dir).map_err(|e| named(&path, e))?;
++    }
++    Ok(())
++}

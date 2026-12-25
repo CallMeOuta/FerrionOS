@@ -1,7 +1,7 @@
 [source]
 git = "https://github.com/pop-os/cosmic-files.git"
 rev = "a9bc7c11e5e09a8b4d4463662ed597b95dde7f56"
-patches = ["ferrion-wayland.patch"]
+patches = ["ferrion-wayland.patch", "ferrion-extract-inside.patch"]
 script = """
 mkdir -p ferrion-vendor
 if [ ! -d ferrion-vendor/libcosmic/.git ]; then
