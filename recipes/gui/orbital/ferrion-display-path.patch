@@ -1,0 +1,12 @@
+diff --git a/src/core.rs b/src/core.rs
+--- a/src/core.rs
++++ b/src/core.rs
+@@ -136,7 +136,7 @@
+ 
+         unsafe {
+             // FIXME remove DISPLAY env var once orbclient no longer depends on it
+-            std::env::set_var("DISPLAY", "orbital:99.0");
++            std::env::set_var("DISPLAY", "/scheme/orbital/99.0");
+ 
+             std::env::set_var("ORBITAL_DISPLAY", format!("/scheme/{scheme_name}"))
+         };

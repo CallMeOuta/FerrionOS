@@ -1,7 +1,7 @@
 [source]
 git = "https://gitlab.redox-os.org/redox-os/orbital.git"
 rev = "56620bba7dfd2652bd6b4e97909faecfcde2e27d"
-patches = ["ferrion-display-heads.patch"]
+patches = ["ferrion-display-heads.patch", "ferrion-display-path.patch"]
 
 [build]
 template = "cargo"
