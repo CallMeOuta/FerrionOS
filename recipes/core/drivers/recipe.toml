@@ -3,7 +3,7 @@ description = "FerrionOS's drivers"
 
 [source]
 git = "https://github.com/CallMeOuta/ferrion-hardware.git"
-rev = "ed7919561e5effa531991ab8e173b29185abbdae"
+rev = "4a7bd7bbb6d8d1a111dafbe4bd02c3a7e1532061"
 
 [build]
 template = "custom"
