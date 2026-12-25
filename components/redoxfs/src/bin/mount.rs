@@ -122,7 +122,7 @@ fn bootloader_password() -> Option<Passphrase> {
         let aligned_size = size.next_multiple_of(syscall::PAGE_SIZE);
 
         let fd = libredox::Fd::open(
-            "memory:physical",
+            "/scheme/memory/physical",
             libredox::flag::O_RDWR | libredox::flag::O_CLOEXEC,
             0,
         )

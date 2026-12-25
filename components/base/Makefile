@@ -133,6 +133,10 @@ install-base: base
 	ln -sf /scheme/libc/stderr $(DESTDIR)/dev/stderr
 
 install-initfs: $(SYSROOT)/bin/redoxfs
+	@if grep -aFq "memory:physical" "$(SYSROOT)/bin/redoxfs"; then \
+		echo "initfs: the cooked redoxfs is older than its source, run make r.redoxfs,initfs" >&2; \
+		exit 1; \
+	fi
 	rm -rf "$(BUILD_DIR)/initfs"
 	@mkdir -pv "$(BUILD_DIR)/initfs"
 	cp -r "$(SYSROOT)/usr/lib/initfs/root/." "$(BUILD_DIR)/initfs/"
