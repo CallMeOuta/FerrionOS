@@ -8,7 +8,7 @@ use crate::cook::fetch_repo;
 use crate::cook::package::{package_source_paths, package_target};
 use crate::cook::{crate_patches, fetch, fs, pty::PtyOut, script::*};
 use crate::recipe::BuildCompiler;
-use crate::recipe::{AutoDeps, BuildKind, CookRecipe, OptionalPackageRecipe, Recipe};
+use crate::recipe::{AutoDeps, BuildKind, CookRecipe, OptionalPackageRecipe, Recipe, SourceRecipe};
 use std::{
     collections::{BTreeSet, VecDeque},
     io::{Cursor, Read, Seek, SeekFrom},
@@ -77,6 +77,7 @@ const RELIBC_STATIC_TAG_FILE: &str = "relibc_static.blake3";
 const BUILD_ENV_TAG_FILE: &str = "build_env.blake3";
 const BUILD_ENV_DOMAIN: &[u8] = b"ferrion-build-env-v1\0";
 const BUILD_INPUTS_FILE: &str = "build_inputs.blake3";
+const MAX_SAME_AS_DEPTH: usize = 8;
 const MAX_TOOL_DIRS: usize = 64;
 const BUILD_FLAG_VARS: [&str; 8] = [
     "CFLAGS",
@@ -289,6 +290,31 @@ fn all_stage_packages_committed(recipe: &Recipe, target_dir: &Path) -> bool {
     })
 }
 
+fn has_local_source(cook_recipe: &CookRecipe) -> Result<bool> {
+    if matches!(
+        cook_recipe.recipe.build.kind,
+        BuildKind::None | BuildKind::Remote
+    ) {
+        return Ok(false);
+    }
+    let mut canonical: Option<CookRecipe> = None;
+    for _ in 0..=MAX_SAME_AS_DEPTH {
+        let current = canonical.as_ref().unwrap_or(cook_recipe);
+        match &current.recipe.source {
+            Some(SourceRecipe::Path { .. }) | None => return Ok(true),
+            Some(SourceRecipe::Git { .. } | SourceRecipe::Tar { .. }) => return Ok(false),
+            Some(SourceRecipe::SameAs { same_as }) => {
+                canonical = Some(fetch::fetch_resolve_canon(same_as, current)?);
+            }
+        }
+    }
+    bail_other_err!(
+        "same_as chain for recipe {:?} exceeds limit {}",
+        cook_recipe.name.as_str(),
+        MAX_SAME_AS_DEPTH
+    )
+}
+
 pub fn build(
     recipe_dir: &Path,
     source_dir: &Path,
@@ -299,7 +325,7 @@ pub fn build(
 ) -> Result<BuildResult> {
     let recipe = &cook_recipe.recipe;
     let name = &cook_recipe.name;
-    let check_source = !cook_recipe.is_deps;
+    let check_source = !cook_recipe.is_deps || has_local_source(cook_recipe)?;
     let sysroot_dir = get_sub_target_dir(target_dir, "sysroot");
     let toolchain_dir = get_sub_target_dir(target_dir, "toolchain");
     let auto_deps_file = get_sub_target_dir(target_dir, "auto_deps.toml");

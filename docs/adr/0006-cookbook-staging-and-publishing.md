@@ -17,6 +17,9 @@ The sysroot is built in `sysroot.tmp` and the stage in `stage.tmp`, and each is 
 - Both the sysroot cache and the stage cache are invalid without their init tag; `build` rebuilds them when the tag is missing.
 - When `clean_target` is on, a tag file keeps the dependency directory from being removed until the build has used it; `clean_deps_dir` removes the tag after the build. The tags themselves are kept for the next check.
 - `build_deps_dir` returns a signature key even for an empty dependency list; the key is not read in that case.
+- A recipe that a cook needs but does not name counts as a dependency, unless the command has `--with-package-deps`. A dependency whose source lives in this repository (`[source] path`, no `[source]`, or a `same_as` that ends at one of these) is checked like a named recipe: its source and its build dependencies. Any other dependency (`git`, `tar`, remote) keeps its cached package, also when its patches, its `recipe.toml` or the packages it was built against changed. So name such a recipe when it has to follow a change: `make r.drivers,initfs` after a change in `components/base`.
+- The check compares file times. A source file with a time in the future makes every cook build again until that time has passed, and a changed file with a time older than the package is not noticed.
+- Only the named recipes and their package dependencies are published into `repo/`. After `make r.initfs` a rebuilt `base` is inside the new `initfs`, while `repo/` still holds the old `base` package; `make rebuild` publishes everything.
 
 ### The build folder between cooks
 
@@ -64,7 +67,7 @@ The sysroot is built in `sysroot.tmp` and the stage in `stage.tmp`, and each is 
 
 ## Where
 
-- `src/cook/cook_build.rs`: `build`, `build_inputs_digest`, `build_deps_dir`, `clean_deps_dir`, `get_stage_dirs`, `auto_deps_from_dynamic_linking`
+- `src/cook/cook_build.rs`: `build`, `has_local_source`, `build_inputs_digest`, `build_deps_dir`, `clean_deps_dir`, `get_stage_dirs`, `auto_deps_from_dynamic_linking`
 - `src/cook/package.rs`: `package`, `package_handle_push`
 - `src/cook/tree.rs`: `TreeData`, `build_dependents`, `walk_tree_entry`, `walk_file_tree`
 - `src/cook/ident.rs`: `IdentifierConfig::new`
