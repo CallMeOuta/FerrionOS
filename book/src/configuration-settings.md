@@ -567,7 +567,7 @@ When `export COOKBOOK_CLEAN_BUILD=true` is set, it will always remove [the build
 
 When `export COOKBOOK_CLEAN_TARGET=true` is set, it will remove [the build, stage, and sysroot directories](./build-system-reference.md#cookbook) after a build success. This is intended to save storage space for local development that frequently jumps between recipes.
 
-Unlike `COOKBOOK_CLEAN_BUILD`, it allows inspection of `build` directory and allows incremental compilation if build is failing. It does not allow visualization of the `build` and `stage` directories but creates `stage.files` which contains tree of files in the `stage` directory before deletion.
+Unlike `COOKBOOK_CLEAN_BUILD`, it allows inspection of `build` directory if build is failing. It does not allow visualization of the `build` and `stage` directories but creates `stage.files` which contains tree of files in the `stage` directory before deletion.
 
 ## Cookbook Web Generator
 

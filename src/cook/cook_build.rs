@@ -16,6 +16,7 @@ use std::{
     process::Command,
     str,
     sync::OnceLock,
+    time::SystemTime,
 };
 
 use crate::{Error, Result, bail_other_err, log_to_pty, wrap_io_err};
@@ -75,6 +76,18 @@ fn stage_app_manifest(recipe_dir: &Path, package_name: &str, stage_dir: &Path) -
 const RELIBC_STATIC_TAG_FILE: &str = "relibc_static.blake3";
 const BUILD_ENV_TAG_FILE: &str = "build_env.blake3";
 const BUILD_ENV_DOMAIN: &[u8] = b"ferrion-build-env-v1\0";
+const BUILD_INPUTS_FILE: &str = "build_inputs.blake3";
+const MAX_TOOL_DIRS: usize = 64;
+const BUILD_FLAG_VARS: [&str; 8] = [
+    "CFLAGS",
+    "CPPFLAGS",
+    "CXXFLAGS",
+    "LDFLAGS",
+    "RUSTFLAGS",
+    "COOKBOOK_DEBUG",
+    "REDOXER_USE_CLANG",
+    "REDOXER_USE_LTO",
+];
 const RELIBC_STATIC_NONE: &str = "none";
 const RELIBC_START_MARKER: &[u8] = b"no thread fd present";
 const RELIBC_STATIC_OBJECTS: &[&str] = &["libc.a", "crt0.o", "crti.o", "crtn.o"];
@@ -425,11 +438,30 @@ pub fn build(
         .expect("Should have atleast one stage dir");
 
     let build_dir = get_sub_target_dir(target_dir, "build");
+    let build_inputs_file = get_sub_target_dir(target_dir, BUILD_INPUTS_FILE);
     if !stage_dir.is_dir() {
         let stage_dir_tmp = target_dir.join("stage.tmp");
         fs::create_dir_clean(&stage_dir_tmp)?;
 
-        if cook_config.clean_build || !static_relibc_ok || !build_env_ok || !build_dir.is_dir() {
+        let mut deps_dirs = vec![(sysroot_dir.as_path(), deps_sysroot)];
+        if have_toolchain {
+            deps_dirs.push((toolchain_dir.as_path(), &dep_host_pkgars));
+        }
+        let build_inputs = build_inputs_digest(
+            recipe,
+            source_dir,
+            &deps_dirs,
+            &static_relibc_digest,
+            &build_env_digest,
+        );
+        let keep_build_dir = !cook_config.clean_build
+            && build_dir.is_dir()
+            && build_inputs_current(&build_inputs_file, &build_inputs);
+        if build_inputs_file.is_file() {
+            fs::remove_all(&build_inputs_file)?;
+        }
+        if !keep_build_dir {
+            log_to_pty!(logger, "DEBUG: starting from an empty build folder");
             fs::create_dir_clean(&build_dir)?;
         }
 
@@ -678,6 +710,9 @@ pub fn build(
         .map_err(wrap_io_err!("Moving to stages dir"))?;
 
         fs::rename(&stage_dir_tmp, stage_dir)?;
+        if let Some(inputs) = &build_inputs {
+            write_build_inputs(&build_inputs_file, inputs)?;
+        }
     }
 
     if let Some(digest) = &static_relibc_digest {
@@ -742,6 +777,79 @@ fn build_env_tag_current(logger: &PtyOut, tag_file: &Path, current_digest: &str)
 fn write_build_env_tag(tag_file: &Path, digest: &str) -> Result<()> {
     let contents = format!("{digest}\n");
     std::fs::write(tag_file, contents).map_err(wrap_io_err!(tag_file, "Writing build env tag"))
+}
+
+fn build_inputs_digest(
+    recipe: &Recipe,
+    source_dir: &Path,
+    deps_dirs: &[(&Path, &BTreeSet<(PackageName, PathBuf)>)],
+    static_relibc_digest: &Option<String>,
+    build_env_digest: &Option<String>,
+) -> Option<String> {
+    let mut deps = Vec::new();
+    for (deps_dir, dep_pkgars) in deps_dirs {
+        for tag in expected_dep_tags(dep_pkgars) {
+            let hash = fs::read_to_string(&deps_dir.join(".tags").join(&tag)).ok()?;
+            deps.push((tag, hash));
+        }
+    }
+    let mut crate_patches = Vec::new();
+    for crate_name in &recipe.build.crate_patches {
+        let manifest = Path::new("patches/crates")
+            .join(crate_name)
+            .join("manifest.toml");
+        crate_patches.push(fs::get_file_blake3(&manifest).ok()?);
+    }
+    let mut tools = vec![fs::get_relative_exe("cookbook_redoxer").ok()?];
+    if let Ok(wrappers) = std::fs::read_dir("bin") {
+        for wrapper in wrappers.take(MAX_TOOL_DIRS) {
+            tools.push(wrapper.ok()?.path());
+        }
+    }
+    if tools.len() > MAX_TOOL_DIRS {
+        return None;
+    }
+    tools[1..].sort();
+    let tools: Vec<String> = tools
+        .iter()
+        .map(|tool| fs::get_file_blake3(tool).ok())
+        .collect::<Option<_>>()?;
+    let path = std::env::var_os("PATH")?;
+    let tool_dirs: Vec<(PathBuf, Option<SystemTime>)> = std::env::split_paths(&path)
+        .take(MAX_TOOL_DIRS + 1)
+        .map(|dir| {
+            let modified = fs::modified(&dir).ok();
+            (dir, modified)
+        })
+        .collect();
+    if tool_dirs.len() > MAX_TOOL_DIRS {
+        return None;
+    }
+    let source_created = std::fs::metadata(source_dir).ok()?.created().ok()?;
+    let inputs = serde_json::to_vec(&(
+        static_relibc_digest,
+        build_env_digest,
+        compute_build_env_digest(&BUILD_FLAG_VARS.map(str::to_owned)),
+        &recipe.build,
+        [BUILD_PRESCRIPT, SHARED_PRESCRIPT, BUILD_POSTSCRIPT],
+        deps,
+        crate_patches,
+        tools,
+        tool_dirs,
+        source_created,
+    ))
+    .ok()?;
+    Some(blake3::hash(&inputs).to_hex().to_string())
+}
+
+fn build_inputs_current(file: &Path, inputs: &Option<String>) -> bool {
+    inputs.is_some() && std::fs::read_to_string(file).ok() == *inputs
+}
+
+fn write_build_inputs(file: &Path, inputs: &str) -> Result<()> {
+    let next = file.with_added_extension("tmp");
+    std::fs::write(&next, inputs).map_err(wrap_io_err!(&next, "Writing build inputs"))?;
+    fs::rename(&next, file)
 }
 
 fn gnu_target_for(target: &str) -> &str {
