@@ -2,7 +2,7 @@ use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
@@ -561,6 +561,3 @@ fn get_foreground_pgrp(fd: RawFd) -> io::Result<i32> {
     }
     Ok(pgrp)
 }
-
-#[allow(dead_code)]
-type UnusedChildHandles = (Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>);

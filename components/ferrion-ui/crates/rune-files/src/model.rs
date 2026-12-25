@@ -358,13 +358,6 @@ impl FileBrowser {
         self.recompute_visible();
     }
 
-    pub fn set_show_hidden(&mut self, show: bool) {
-        if self.show_hidden != show {
-            self.show_hidden = show;
-            self.recompute_visible();
-        }
-    }
-
     pub fn toggle_hidden(&mut self) {
         self.show_hidden = !self.show_hidden;
         self.recompute_visible();
