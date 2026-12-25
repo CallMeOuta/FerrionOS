@@ -1,14 +1,16 @@
-# The Linux layer's LC3 root (plans/linux-compat.md, "The Linux root"): a subset of the minimal
-# lock of LC0, the closure of Depends and Pre-Depends of libc6, dash, coreutils, findutils, grep,
-# tar, gzip and base-files. Each line is copied from that lock, which lists the package index's
-# SHA-256 for the file; the index is named by the signed InRelease below.
-# snapshot 20260913T000000Z
+# Debian 13 packages for the Linux layer. Each path and hash comes from the signed
+# amd64 index of its archive. Use the higher version, keeping main on a tie.
+# snapshot 20261224T000000Z
 # suite trixie
-# inrelease-sha256 0584fba32e13e0ab8285fb16c27adea1ec03a73669c18702821094fd6ca86675
-# index-sha256 7778d3e3f303b7ddb8ce0fe7c8d57473a076c6bf2e8f241f75421d2396352498
+# inrelease-sha256 bfacad4ca61899ce20d4a0d439f29339f66541561b67506364efb88e27dee870
+# index-sha256 be3d7d96a040eda0505c1808cccc67f183bbc05dff0842c50f88e6c396557412
+# security-snapshot 20261224T000000Z
+# security-suite trixie-security
+# security-inrelease-sha256 5e86dfecb465252095829c1e237fc96d956dba1b14873dd36a9c5b8f8be80a6a
+# security-index-sha256 de6529e3f3e248437a1d892ea59a4cf7ce5d11acae0629b86a1d1527459649b0
 # source-date-epoch 1794787200
 # name	version	architecture	path	size	sha256
-base-files	13.8+deb13u7	amd64	pool/main/b/base-files/base-files_13.8+deb13u7_amd64.deb	88296	fcd42bb5cb63f7bfc4326a92541247872206d60a192fdff65ca14eb83ed408b9
+base-files	13.8+deb13u8	amd64	pool/main/b/base-files/base-files_13.8+deb13u8_amd64.deb	88324	f5a0546098f38bad5843380521781fe7214e5a283d3bed63f79c505545f262af
 coreutils	9.7-3	amd64	pool/main/c/coreutils/coreutils_9.7-3_amd64.deb	3023556	1299ab6f9389a288eb2f5f3dd222c26cc777b9a2d5ecb6ee4cbd340cebcdada2
 dash	0.5.12-12	amd64	pool/main/d/dash/dash_0.5.12-12_amd64.deb	98504	a8902cb6d8650134764a25fb80aec8589d858ef71ece1680a62e84816c37bb04
 debianutils	5.23.2	amd64	pool/main/d/debianutils/debianutils_5.23.2_amd64.deb	92360	720e43fda316676076498b4224ad3318049deafe60cc7c601011048de03ee97d
@@ -18,28 +20,26 @@ grep	3.11-4	amd64	pool/main/g/grep/grep_3.11-4_amd64.deb	431488	2d78ed07d86a530e
 gzip	1.13-1+deb13u1	amd64	pool/main/g/gzip/gzip_1.13-1+deb13u1_amd64.deb	138608	74cf12212beee4ab8d473bdc0107abf9e8cef737492198e2f4944a19f142b0ac
 libacl1	2.3.2-2+b1	amd64	pool/main/a/acl/libacl1_2.3.2-2+b1_amd64.deb	32860	08074f01e384bc07c0c2d79a58cf4a6523f71cf75d1808101c79617656c9a39d
 libattr1	1:2.5.2-3	amd64	pool/main/a/attr/libattr1_2.5.2-3_amd64.deb	22876	606b5ee12ea2786be607a17f40c1fb5e65c76ceaff66665bdf8f8c6c1b71d1fb
-libc6	2.41-12+deb13u4	amd64	pool/main/g/glibc/libc6_2.41-12+deb13u4_amd64.deb	2846580	967aa62605721081c3eb2a17650611a792aa802d76a6511d1840242623d204c9
+libc6	2.41-12+deb13u6	amd64	pool/updates/main/g/glibc/libc6_2.41-12+deb13u6_amd64.deb	2852508	e9bb3497fa0def62266ef6300d07ce830ef52d52922352723417d3719ef87f0e
 libcap2	1:2.75-10+deb13u1+b3	amd64	pool/main/libc/libcap2/libcap2_2.75-10+deb13u1+b3_amd64.deb	28988	89fc4d34fc7a28ad6f0fcd0c561ab253b9dedf6f77f5a000b47c276c8295bf67
 libgcc-s1	14.2.0-19	amd64	pool/main/g/gcc-14/libgcc-s1_14.2.0-19_amd64.deb	72772	3c71917b490d1a17aed43196a2787a256ecf060526cdb20216a74bedc061b150
 libgmp10	2:6.3.0+dfsg-3	amd64	pool/main/g/gmp/libgmp10_6.3.0+dfsg-3_amd64.deb	560220	d0d0265eb01770f17afd0f7c8c0622f80479dcfbbe13653a0debeec61464e622
-libpcre2-8-0	10.46-1~deb13u2	amd64	pool/main/p/pcre2/libpcre2-8-0_10.46-1~deb13u2_amd64.deb	298872	1252b96a5bc44bb5db982bef8eb18e54f5047cede2aff641bce4f8e1edb91c3e
+libpcre2-8-0	10.46-1~deb13u3	amd64	pool/main/p/pcre2/libpcre2-8-0_10.46-1~deb13u3_amd64.deb	299148	e226f661d918f04daf38cdbc4806b7ed7d6ef95c7eb0ade692fc350e31970040
 libselinux1	3.8.1-1	amd64	pool/main/libs/libselinux/libselinux1_3.8.1-1_amd64.deb	84680	68bb8d32bd8d6d7d2f5952a169db03d1484b46ae1e52abccdec42a19dccea5d5
-libssl3t64	3.5.7-1~deb13u2	amd64	pool/main/o/openssl/libssl3t64_3.5.7-1~deb13u2_amd64.deb	2453872	916f7f40b34a06e6ebfaefcdab331bff458328411da672598f126a760472467d
+libssl3t64	3.5.10-1~deb13u1	amd64	pool/updates/main/o/openssl/libssl3t64_3.5.10-1~deb13u1_amd64.deb	2472404	0637cf06d62cb22ef7b285b2e9b43a2ad6c27efcd6cc477e4b17115ded573031
 libsystemd0	257.13-1~deb13u1	amd64	pool/main/s/systemd/libsystemd0_257.13-1~deb13u1_amd64.deb	454648	ab0d4127b5e46e6f8c015a1db15a62ba9ae274cdefa150083adf90ada0600ea1
-libzstd1	1.5.7+dfsg-1	amd64	pool/main/libz/libzstd/libzstd1_1.5.7+dfsg-1_amd64.deb	303836	2f6a2aeacfc925eba8b00ac9139bc4bfccf8cacb09eb93de067074b26948eef9
-openssl-provider-legacy	3.5.7-1~deb13u2	amd64	pool/main/o/openssl/openssl-provider-legacy_3.5.7-1~deb13u2_amd64.deb	316132	f155c8191ae6d41da73d792f4182680aeafeb85c3dd223934ee9fdd115c4f1fa
+libzstd1	1.5.7+dfsg-1+deb13u1	amd64	pool/updates/main/libz/libzstd/libzstd1_1.5.7+dfsg-1+deb13u1_amd64.deb	304140	23a6f8a774d5dceda5f759b4ecdcdd652dfbefbf8271912e6a7ab0ee3250dc75
+openssl-provider-legacy	3.5.10-1~deb13u1	amd64	pool/updates/main/o/openssl/openssl-provider-legacy_3.5.10-1~deb13u1_amd64.deb	325656	15c713d20c7a6793d71cd1fc701410d4dd263ca4dd993361387dce1d48bb0bda
 tar	1.35+dfsg-3.1	amd64	pool/main/t/tar/tar_1.35+dfsg-3.1_amd64.deb	814968	214c02e1aa291076a3147b8a4c4cae02fadf4c67df629186e3e313726faef1de
-zlib1g	1:1.3.dfsg+really1.3.1-1+b1	amd64	pool/main/z/zlib/zlib1g_1.3.dfsg+really1.3.1-1+b1_amd64.deb	88892	015be740d6236ad114582dea500c1d907f29e16d6db00566ca32fb68d71ac90d
-# LC4 (plans/linux-compat.md): the closure of Depends and Pre-Depends of python3 and python3-venv
-# that the lines above lack, read from the same signed index (Packages.xz, index-sha256 above).
-ca-certificates	20250419	all	pool/main/c/ca-certificates/ca-certificates_20250419_all.deb	161704	ef590f89563aa4b46c8260d49d1cea0fc1b181d19e8df3782694706adf05c184
+zlib1g	1:1.3.dfsg+really1.3.1-1+deb13u1	amd64	pool/main/z/zlib/zlib1g_1.3.dfsg+really1.3.1-1+deb13u1_amd64.deb	88720	8c27c342230503b73dfde629642c3b352e87b554e06d60cf58772f236a305ceb
+ca-certificates	20250419+deb13u1	all	pool/main/c/ca-certificates/ca-certificates_20250419+deb13u1_all.deb	160720	c10585ac22c7f617a73d394eea29ba71d0356f350ae973b19043d1b017f80f54
 debconf	1.5.91	all	pool/main/d/debconf/debconf_1.5.91_all.deb	121088	1ddc7e6c5925f748eefb7ca811d98e049f18c158bb21fbc7e122262ce6011e49
 dpkg	1.22.22	amd64	pool/main/d/dpkg/dpkg_1.22.22_amd64.deb	1537216	3e800c6d75e8e709007ed1c356e5fa8509a75c1694fb0a1183709abc9cfdc1f3
 libbz2-1.0	1.0.8-6	amd64	pool/main/b/bzip2/libbz2-1.0_1.0.8-6_amd64.deb	37912	cba4cda04244b5e481bb15524bc3c983a7d1b6f330013b9b381706a2fcb65310
 libdb5.3t64	5.3.28+dfsg2-9	amd64	pool/main/d/db5.3/libdb5.3t64_5.3.28+dfsg2-9_amd64.deb	703676	18d02510ee78b67e4504ba050176797a200ff24214a7cd318082ab60ad7bf3fc
-libexpat1	2.8.3-1~deb13u1	amd64	pool/main/e/expat/libexpat1_2.8.3-1~deb13u1_amd64.deb	122672	38abe0e710a07688e9c149d74536e67cfee0364bdb64dd6d644c32a1cfad389f
+libexpat1	2.9.0-1~deb13u1	amd64	pool/main/e/expat/libexpat1_2.9.0-1~deb13u1_amd64.deb	125744	feff874772cae904ae4d24e917b35664952bec4b4ae9100a4edda5a7fa746832
 libffi8	3.4.8-2	amd64	pool/main/libf/libffi/libffi8_3.4.8-2_amd64.deb	24144	0ebdc340de33333639c3c63874cd4b15ac2e83dfa1ef3053b7eefaf4919f4f68
-liblzma5	5.8.1-1+deb13u1	amd64	pool/main/x/xz-utils/liblzma5_5.8.1-1+deb13u1_amd64.deb	309492	1cfcc6e0dc36f438a79b6e2189facdb9d150b08f57d190a60e01c98075c7f896
+liblzma5	5.8.1-1+deb13u2	amd64	pool/main/x/xz-utils/liblzma5_5.8.1-1+deb13u2_amd64.deb	309696	b38acab30f295bf1066a6632e31cbd0a1980f2924b38040cda131d5dea5384ec
 libmd0	1.1.0-2+b1	amd64	pool/main/libm/libmd/libmd0_1.1.0-2+b1_amd64.deb	36272	7244ec3839b61fac0c1884fe08aaa040f26e8f1f35f1f5d3482eacefd30d1b44
 libncursesw6	6.5+20250216-2	amd64	pool/main/n/ncurses/libncursesw6_6.5+20250216-2_amd64.deb	135484	47baa2e11579583654583a066b69bd5a5d2f22423081f707ed6c0c3ba6d538b7
 libpython3-stdlib	3.13.5-1	amd64	pool/main/p/python3-defaults/libpython3-stdlib_3.13.5-1_amd64.deb	10180	7e142ed64a81ccdd39714f213467bd365736ef341adb2be11be981f638b9175f
@@ -51,7 +51,7 @@ libtinfo6	6.5+20250216-2	amd64	pool/main/n/ncurses/libtinfo6_6.5+20250216-2_amd6
 libuuid1	2.41.5-0+deb13u1	amd64	pool/main/u/util-linux/libuuid1_2.41.5-0+deb13u1_amd64.deb	37848	c1bf4c4c3ff48c57fabf93307dfb56996b60cfa33927afc4158b5db36fb2721e
 media-types	13.0.0	all	pool/main/m/media-types/media-types_13.0.0_all.deb	29336	0788e4b0b72db1bcf74a19cb24c3511e7770ad0b341f0f30e361701c3072f53e
 netbase	6.5	all	pool/main/n/netbase/netbase_6.5_all.deb	12436	76bafa92947ebd37b0a6f9ec6570412041f56edebc1c66d323731216d318471e
-openssl	3.5.7-1~deb13u2	amd64	pool/main/o/openssl/openssl_3.5.7-1~deb13u2_amd64.deb	1507300	4ff006f431d8c2e69fa736885a3b6e779f2448535f69dbde821d9f0ff87ad8ea
+openssl	3.5.10-1~deb13u1	amd64	pool/updates/main/o/openssl/openssl_3.5.10-1~deb13u1_amd64.deb	1524276	e525d011b6f9911b831260b9204e421c0fc1c3bf007b0070d4928ee7f7f4b890
 python3	3.13.5-1	amd64	pool/main/p/python3-defaults/python3_3.13.5-1_amd64.deb	28244	c1388174dc7140e6c19a6dd39f8a0dcb38a835cd66c65644e0dded43d5223cb0
 python3-minimal	3.13.5-1	amd64	pool/main/p/python3-defaults/python3-minimal_3.13.5-1_amd64.deb	27248	a5d2371bebf3689f676e3f3bae800371bcc4392a8a51269e23d528249b399615
 python3-pip-whl	25.1.1+dfsg-1	all	pool/main/p/python-pip/python3-pip-whl_25.1.1+dfsg-1_all.deb	1507328	e65351935aa4af2b10ae2abb5744f5059e9abad51aea6cd0cb825702010763f7
@@ -61,24 +61,22 @@ python3.13	3.13.5-2+deb13u5	amd64	pool/main/p/python3.13/python3.13_3.13.5-2+deb
 python3.13-minimal	3.13.5-2+deb13u5	amd64	pool/main/p/python3.13/python3.13-minimal_3.13.5-2+deb13u5_amd64.deb	2224552	c1fda9e7b1bf15b2fa75a238d8a8710e142fe14c722fc650c5fc614f078c9073
 python3.13-venv	3.13.5-2+deb13u5	amd64	pool/main/p/python3.13/python3.13-venv_3.13.5-2+deb13u5_amd64.deb	5476	b079db533ff9d9d11585d06c3b2a5c034d01453a1e915502ffece42fb0ce4a3f
 readline-common	8.2-6	all	pool/main/r/readline/readline-common_8.2-6_all.deb	69360	f77e8aa0bf0de618f11cb0b21658a4ed60f177d63b3cf26d7fc3706b6d0eaaa9
-tzdata	2026c-0+deb13u1	all	pool/main/t/tzdata/tzdata_2026c-0+deb13u1_all.deb	264156	813b9bbbe14ccda2b24617b8bade0ade4d745957e75921766c153d249886bd4c
-# LC5 (plans/linux-compat.md): the closure of Depends and Pre-Depends of curl that the lines above
-# lack, read from the same signed index (Packages.xz, index-sha256 above).
-curl	8.14.1-2+deb13u5	amd64	pool/main/c/curl/curl_8.14.1-2+deb13u5_amd64.deb	270064	ebb7e0cbe30ad23bce0d28a848ccfeb9b73b82817eb4fe12fa20d2845f62dc73
-libbrotli1	1.1.0-2+b7	amd64	pool/main/b/brotli/libbrotli1_1.1.0-2+b7_amd64.deb	306624	0fb79f88db210afbd69282ab9649e525f393ec6950ca34da1a6b359250b8d7db
+tzdata	2026f-0+deb13u1	all	pool/main/t/tzdata/tzdata_2026f-0+deb13u1_all.deb	267528	2c1c561091402883430d0d47c57a3c0aa00b44afc8a6239265065a87211a5c11
+curl	8.14.1-2+deb13u7	amd64	pool/main/c/curl/curl_8.14.1-2+deb13u7_amd64.deb	270212	135636bd8b713c582d33e50ec4e36ea55cc3c5da3f12bbeb6b87d2bcbd3a0649
+libbrotli1	1.1.0-2+deb13u1	amd64	pool/main/b/brotli/libbrotli1_1.1.0-2+deb13u1_amd64.deb	303640	db46824c60fee46aff3cc0be3e5f736bc606cae669b1fb17516a41e8073251a9
 libcom-err2	1.47.2-3+b12	amd64	pool/main/e/e2fsprogs/libcom-err2_1.47.2-3+b12_amd64.deb	25036	bd43e020b8fed399db3eebf098111f10fba4c436fff99ccad72cc7e27c9764ec
-libcurl4t64	8.14.1-2+deb13u5	amd64	pool/main/c/curl/libcurl4t64_8.14.1-2+deb13u5_amd64.deb	391492	0dedddfe614fc4a4335c9167b73c64a50136edd76b7991aa851408d0795163eb
+libcurl4t64	8.14.1-2+deb13u7	amd64	pool/main/c/curl/libcurl4t64_8.14.1-2+deb13u7_amd64.deb	391640	4f89bd3e7a33bbd8f7422817a8a8e2233c9e194fda9c331e33bf98705f525bfc
 libgnutls30t64	3.8.9-3+deb13u4	amd64	pool/main/g/gnutls28/libgnutls30t64_3.8.9-3+deb13u4_amd64.deb	1469024	18a8bdfd91c7e3bcb01719d55a2b56849c7160b34f1f52b1c4fdfdd41bf1352b
-libgssapi-krb5-2	1.21.3-5+deb13u1	amd64	pool/main/k/krb5/libgssapi-krb5-2_1.21.3-5+deb13u1_amd64.deb	138356	30847c1fde4240567d7ed3aeab4f655dd591203758b857e85e824045aae70299
+libgssapi-krb5-2	1.21.3-5+deb13u2	amd64	pool/updates/main/k/krb5/libgssapi-krb5-2_1.21.3-5+deb13u2_amd64.deb	139256	92e4d11b61d702ae5bcb4293c9af69625ea1cd62aac0d87db9b0344217d749be
 libhogweed6t64	3.10.1-1	amd64	pool/main/n/nettle/libhogweed6t64_3.10.1-1_amd64.deb	335240	b059ed155115ac09da295322de48ee1ed58ef5fa45edcc9e12ff0e94636ef25f
 libidn2-0	2.3.8-2	amd64	pool/main/libi/libidn2/libidn2-0_2.3.8-2_amd64.deb	109096	90b039bcdc4578f8e1c4935adf8dbb525e36a164deefdbbb8c45bac347d48278
-libk5crypto3	1.21.3-5+deb13u1	amd64	pool/main/k/krb5/libk5crypto3_1.21.3-5+deb13u1_amd64.deb	81152	7da07ee674b47f1f0be7cc89317c25310086a1f1761217d0f72e6ae2c5a69b84
+libk5crypto3	1.21.3-5+deb13u2	amd64	pool/updates/main/k/krb5/libk5crypto3_1.21.3-5+deb13u2_amd64.deb	82028	782e113c8186a413b422ff2bf989874f9a5496002fd6f0ca05bd136eaca4b8b3
 libkeyutils1	1.6.3-6	amd64	pool/main/k/keyutils/libkeyutils1_1.6.3-6_amd64.deb	9456	0b11ad17be0300b63ad4eeb4c6450fed24d34b7b740f23e5363dcb29ee6d5eba
-libkrb5-3	1.21.3-5+deb13u1	amd64	pool/main/k/krb5/libkrb5-3_1.21.3-5+deb13u1_amd64.deb	326056	47d71d6a7f2e59b9bae5f89602397594805113b95889ad18fa703cd53abafc97
-libkrb5support0	1.21.3-5+deb13u1	amd64	pool/main/k/krb5/libkrb5support0_1.21.3-5+deb13u1_amd64.deb	33124	3a0acd8b37955c0e102c756b52c97df2a31f67b96453c35dab70df218d309117
+libkrb5-3	1.21.3-5+deb13u2	amd64	pool/updates/main/k/krb5/libkrb5-3_1.21.3-5+deb13u2_amd64.deb	328056	cf58784dc2160fbab7968edbfa8a789c7149b5c81ae2e8300286f98763c4d92d
+libkrb5support0	1.21.3-5+deb13u2	amd64	pool/updates/main/k/krb5/libkrb5support0_1.21.3-5+deb13u2_amd64.deb	33960	b4e2515f3d5ebda994498cee895d7ba3942ac9182570087acbd1638df2b8acf4
 libldap2	2.6.10+dfsg-1	amd64	pool/main/o/openldap/libldap2_2.6.10+dfsg-1_amd64.deb	193576	60069e4a550ca890113fa89d3001417781b18e146ec5d637d31e368dec9909bd
 libnettle8t64	3.10.1-1	amd64	pool/main/n/nettle/libnettle8t64_3.10.1-1_amd64.deb	305436	1b03d4a9cd9c8143ba50fe6396f36937e901a317d492d179f4596862c1731cfe
-libnghttp2-14	1.64.0-1.1+deb13u1	amd64	pool/main/n/nghttp2/libnghttp2-14_1.64.0-1.1+deb13u1_amd64.deb	76188	896cb217537c09251fb909b8541349010ac279d802d871e98c06a62a2c67ce2c
+libnghttp2-14	1.64.0-1.1+deb13u2	amd64	pool/main/n/nghttp2/libnghttp2-14_1.64.0-1.1+deb13u2_amd64.deb	75412	a5c10b427f9dc625754a9f323b07f2a76932a10161888e6e040c8f9448c13f05
 libnghttp3-9	1.8.0-1	amd64	pool/main/n/nghttp3/libnghttp3-9_1.8.0-1_amd64.deb	67656	388e4c33b72829cbf0d098afdc8539fa5ba7458eddb077f5538fdb4d5538716b
 libp11-kit0	0.25.5-3	amd64	pool/main/p/p11-kit/libp11-kit0_0.25.5-3_amd64.deb	425240	784bf2063e166c8bc851a32623b74ebd85c499043a9d57c5bbd64fa63447f45a
 libpsl5t64	0.21.2-1.1+b1	amd64	pool/main/libp/libpsl/libpsl5t64_0.21.2-1.1+b1_amd64.deb	57188	59d42bb1f9ebc0d1776fe616efb08a7a8568b05982e00f70b03c63863db768ab

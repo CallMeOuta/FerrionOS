@@ -16,17 +16,24 @@ script = """
 lock="${COOKBOOK_RECIPE}/lock.tsv"
 cache="${COOKBOOK_RECIPE}/target/debian-packages"
 snapshot="$(awk '$2 == "snapshot" { print $3 }' "${lock}")"
+security_snapshot="$(awk '$2 == "security-snapshot" { print $3 }' "${lock}")"
+[ -n "${snapshot}" ] && [ "${snapshot}" = "${security_snapshot}" ] || { echo "Debian snapshot timestamps differ" >&2; exit 1; }
 mkdir -p "${cache}"
 while IFS=$'\\t' read -r name version arch path size sha256; do
     [ -z "${name}" ] && continue
     case "${name}" in \\#*) continue ;; esac
+    case "${path}" in
+        pool/main/*) archive=debian ;;
+        pool/updates/main/*) archive=debian-security ;;
+        *) echo "Unknown Debian archive for ${path}" >&2; exit 1 ;;
+    esac
     deb="${cache}/$(basename "${path}")"
     if printf '%s  %s\\n' "${sha256}" "${deb}" | sha256sum --check --quiet - 2>/dev/null; then
         continue
     fi
     rm -f "${deb}" "${deb}.part"
-    curl -fsSL --retry 3 -o "${deb}.part" "https://deb.debian.org/debian/${path}" \
-        || curl -fsSL --retry 3 -o "${deb}.part" "https://snapshot.debian.org/archive/debian/${snapshot}/${path}"
+    curl -fsSL --retry 3 -o "${deb}.part" "https://deb.debian.org/${archive}/${path}" \
+        || curl -fsSL --retry 3 -o "${deb}.part" "https://snapshot.debian.org/archive/${archive}/${snapshot}/${path}"
     printf '%s  %s\\n' "${sha256}" "${deb}.part" | sha256sum --check --quiet -
     mv "${deb}.part" "${deb}"
 done < "${lock}"
