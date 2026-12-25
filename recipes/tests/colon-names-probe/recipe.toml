@@ -1,0 +1,10 @@
+[package]
+description = "Checks slash-only absolute paths and non-UTF-8 path errors"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+COOKBOOK_SOURCE="${COOKBOOK_RECIPE}/crate"
+cookbook_cargo
+"""

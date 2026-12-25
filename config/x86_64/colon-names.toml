@@ -1,0 +1,9 @@
+include = ["../minimal.toml"]
+
+[general]
+filesystem_size = 384
+
+[packages]
+bash = "source"
+git = {}
+colon-names-probe = "source"

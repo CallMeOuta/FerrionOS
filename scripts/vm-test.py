@@ -16019,6 +16019,63 @@ def test_thread_ip(vm, args):
     return True, "out-of-range thread instruction pointers were refused and valid ones accepted, and a system call at the top of user space ended in user mode; kernel up"
 
 
+def test_colon_names(vm, args):
+    """Runs colon-names-probe as user to check which paths are absolute, the errors for names that cannot exist, and standard controls, then ion's random builtin (use --config colon-names)."""
+    ok, note = user_probe(
+        vm,
+        args,
+        "colon-names-probe",
+        (
+            "c-open",
+            "c-openat",
+            "c-stat",
+            "c-access",
+            "c-readlink",
+            "c-chdir",
+            "c-open-creat",
+            "c-mkdir",
+            "c-symlink",
+            "c-rename",
+            "c-link",
+            "c-unlink",
+            "c-execvp",
+            "c-spawn-chdir",
+            "c-exec-script",
+            "c-spawn-hop",
+            "c-open-v1",
+            "c-tty",
+            "c-namespace",
+            "std-bind",
+            "std-read",
+            "std-write",
+            "std-rename",
+            "std-remove-file",
+            "std-create-dir",
+            "missing-none",
+            "missing-head-colon",
+            "missing-stage-colon",
+            "missing-leading-colon",
+            "missing-time-name",
+            "missing-log-colon",
+            "non-utf8-lookup",
+            "non-utf8-create",
+            "scheme-unknown-rel",
+            "control-scheme-null",
+            "control-abs",
+            "control-rel",
+        ),
+        timeout=60,
+    )
+    if not ok:
+        return False, note
+    status, out = fenced_run(vm, 'ion -c "random 1 2"', 30, tag="ion-random")
+    log = vm.out / "ion-random.txt"
+    log.write_text(f"exit {status}\n{out}")
+    if status != 0 or out.split() != ["1"]:
+        return False, f"ion's random builtin failed (exit {status}); see {log}"
+    return True, "colon-names-probe passed all 37 checks and ion's random builtin answered"
+
+
 def test_pty_wake(vm, args):
     """Checks that both ends of a pseudoterminal report a second arrival while the first packet is unread."""
     if not user_bash(vm, args.timeout):
@@ -16830,6 +16887,7 @@ TESTS["sudo-notty"] = test_sudo_notty
 TESTS["sudo-stdin"] = test_sudo_stdin
 TESTS["sudo-pty"] = test_sudo_pty
 TESTS["pty-wake"] = test_pty_wake
+TESTS["colon-names"] = test_colon_names
 TESTS["scheme-short-read"] = test_scheme_short_read
 TESTS["event-poll"] = test_event_poll
 TESTS["epoll-shared-fd"] = test_epoll_shared_fd
