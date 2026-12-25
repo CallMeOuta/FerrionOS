@@ -227,7 +227,7 @@ Some environment variables can also be set for the lifetime of the current shell
 export ARCH=x86_64; make all
 ```
 
-Overriding settings in this way is only temporary, however. Additionally, a [Podman Build](./podman-build.md) passes only these variables from the command line or the environment on to the container (`PODMAN_CONFIG` in `mk/podman.mk`): `ARCH`, `BOARD`, `CONFIG_NAME`, `FILESYSTEM_CONFIG`, `PREFIX_BINARY`, `CI`, `COOKBOOK_MAKE_JOBS`, `COOKBOOK_LOGS`, `COOKBOOK_COMPRESSED`, `COOKBOOK_VERBOSE`, `COOKBOOK_VERBOSE_CMD`, `COOKBOOK_CLEAN_TARGET`, `REPO_APPSTREAM`, `REPO_BINARY`, `REPO_NONSTOP`, `REPO_OFFLINE`, `TESTBIN`, `HOSTED_REDOX`, `PREFIX_USE_UPSTREAM_RUST_COMPILER`, `VERIFIED_BOOT`, `VERIFIED_BOOT_KEYS` and `VERIFIED_BOOT_SIGNER`. Every other setting that the build in the container reads must be set in [`.config`](#config), which is read in the container too.
+Overriding settings in this way is only temporary, however. Additionally, a [Podman Build](./podman-build.md) passes only these variables from the command line or the environment on to the container (`PODMAN_CONFIG` in `mk/podman.mk`): `ARCH`, `BOARD`, `CONFIG_NAME`, `FILESYSTEM_CONFIG`, `PREFIX_BINARY`, `CI`, `COOKBOOK_MAKE_JOBS`, `COOKBOOK_LOGS`, `COOKBOOK_COMPRESSED`, `COOKBOOK_VERBOSE`, `COOKBOOK_VERBOSE_CMD`, `COOKBOOK_CLEAN_TARGET`, `COOKBOOK_CLEAN_BUILD`, `REPO_APPSTREAM`, `REPO_BINARY`, `REPO_NONSTOP`, `REPO_OFFLINE`, `TESTBIN`, `HOSTED_REDOX`, `PREFIX_USE_UPSTREAM_RUST_COMPILER`, `VERIFIED_BOOT`, `VERIFIED_BOOT_SIGNER`, `FFMPEG_AAC_LC` and `HOST_RUST_BACKEND`. Every other setting that the build in the container reads must be set in [`.config`](#config), which is read in the container too.
 
 ### mk/config.mk
 
