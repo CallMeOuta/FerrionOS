@@ -1,0 +1,15 @@
+[package]
+description = "Check archive extraction with the COSMIC Files archive module"
+
+[source]
+same_as = "../../cosmic/cosmic-files"
+
+[build]
+template = "custom"
+script = """
+COOKBOOK_SOURCE="${COOKBOOK_RECIPE}/crate"
+cookbook_cargo_fetch_locked "${COOKBOOK_SOURCE}/Cargo.toml"
+cookbook_cargo
+mkdir -p "${COOKBOOK_STAGE}/usr/share/licenses/extract-probe"
+cp "${COOKBOOK_RECIPE}/source/LICENSE" "${COOKBOOK_STAGE}/usr/share/licenses/extract-probe/LICENSE"
+"""

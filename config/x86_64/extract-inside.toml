@@ -1,0 +1,5 @@
+include = ["desktop.toml"]
+
+[packages]
+cosmic-files = "source"
+extract-probe = "source"

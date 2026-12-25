@@ -11024,6 +11024,40 @@ def test_resolver(vm, args):
     return True, f"hosts names resolve without DNS; user query captured to DHCP server {server}"
 
 
+def test_extract_inside(vm, args):
+    """Check tar, unzip and the Files archive module on generated archives with --config extract-inside."""
+    import gzip
+    from extract_inside import CHUNK, MAX_UPLOAD, make_script
+
+    if not root_shell(vm, args.timeout):
+        return False, "no root shell on the serial console"
+    rc, out = run_status(vm, "mktemp -d /tmp/ferrion-extract.XXXXXXXX")
+    directory = out.strip()
+    if rc != 0 or not re.fullmatch(r"/tmp/ferrion-extract\.[a-zA-Z0-9]{8}", directory):
+        return False, "could not create the archive check directory"
+    try:
+        script, labels = make_script(directory, ramfs=True)
+        encoded = base64.b64encode(gzip.compress(script.encode(), mtime=0)).decode()
+        if len(encoded) > MAX_UPLOAD:
+            return False, "archive fixtures exceed serial transfer limit"
+        for pos in range(0, len(encoded), CHUNK):
+            rc, _ = run_status(vm, f"printf %s {encoded[pos:pos + CHUNK]} >> {directory}/cases.b64", 30)
+            if rc != 0:
+                return False, f"archive fixture upload stopped at {pos}"
+        cmd = f"cd {directory} && base64 -d cases.b64 > cases.sh.gz && gunzip cases.sh.gz && bash cases.sh"
+        status, output = guest_run(vm, "archives", cmd, args.timeout)
+        log = vm.out / "extract-inside.txt"
+        log.write_text(output)
+        passed = re.findall(r"(?m)^PASS ([a-z0-9-]+) rc=\d+$", output)
+        if status != 0 or passed != labels:
+            return False, f"archive check exit {status}, {len(passed)}/{len(labels)} passed, see {log}"
+    finally:
+        cleanup, _ = run_status(vm, f"rm -rf {directory}", 30)
+    if cleanup != 0:
+        return False, "could not remove the archive check directory"
+    return True, f"{len(labels)} archive cases passed"
+
+
 def test_cli_tools(vm, args):
     """Issue 12 + sm-core-patches 07: desktop text filters and tar options match host GNU tar."""
     if not root_shell(vm, args.timeout):
@@ -16809,6 +16843,7 @@ TESTS["shm-read-back"] = test_shm_read_back
 TESTS["borrow-rights"] = test_borrow_rights
 TESTS["resolver"] = test_resolver
 TESTS["cli-tools"] = test_cli_tools
+TESTS["extract-inside"] = test_extract_inside
 TESTS["dlopen-ctor"] = test_dlopen_ctor
 TESTS["dlopen-tls"] = test_dlopen_tls
 TESTS["cond-clock"] = test_cond_clock
