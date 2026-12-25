@@ -123,7 +123,7 @@ pub fn fetch_offline(recipe: &CookRecipe, logger: &PtyOut) -> Result<FetchResult
                             );
                         }
                         create_dir(&source_dir)?;
-                        fetch_extract_tar(source_tar, &source_dir, logger)?;
+                        fetch_extract_archive(source_tar, &source_dir, logger)?;
                         fetch_apply_patches(recipe_dir, patches, script, &source_dir, logger)?;
                     } else {
                         // need to trust this tar file
