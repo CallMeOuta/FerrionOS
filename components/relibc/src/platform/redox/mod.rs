@@ -32,8 +32,8 @@ use crate::{
     header::{
         bits_sigset_t::sigset_t,
         errno::{
-            EAGAIN, EBADF, EBADFD, EFAULT, EFBIG, EINTR, EINVAL, EIO, EMFILE, ENAMETOOLONG, ENOENT,
-            ENOEXEC, ENOMEM, ENOSYS, ENOTDIR, EOPNOTSUPP, EOVERFLOW, EWOULDBLOCK,
+            EAGAIN, EBADF, EBADFD, EFAULT, EFBIG, EILSEQ, EINTR, EINVAL, EIO, EMFILE, ENAMETOOLONG,
+            ENOENT, ENOEXEC, ENOMEM, ENOSYS, ENOTDIR, EOPNOTSUPP, EOVERFLOW, EWOULDBLOCK,
         },
         fcntl::{
             self, AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, F_GETLK,
@@ -233,7 +233,7 @@ impl Pal for Sys {
     }
 
     fn chdir(path: CStr) -> Result<()> {
-        let path = path::parse_cstr(path.to_cstr()).ok_or(Errno(EINVAL))?;
+        let path = path::parse_cstr(path.to_cstr()).ok_or(Errno(ENOENT))?;
         path::chdir(path)?;
         Ok(())
     }
@@ -910,7 +910,7 @@ impl Pal for Sys {
 
         let file = File::openat(fd1, oldpath, oflags)?;
 
-        let new_path = path::parse_cstr(newpath.to_cstr()).ok_or(Error::new(EINVAL))?;
+        let new_path = path::parse_cstr(newpath.to_cstr()).ok_or(Errno(EILSEQ))?;
         let (new_dfd, new_target) = path::resolve_open_to_dir(fd2, &new_path)?;
 
         let r = redox_rt::sys::flinkat(
@@ -1106,7 +1106,12 @@ impl Pal for Sys {
     }
 
     fn openat(dirfd: c_int, path: CStr, oflag: c_int, mode: mode_t) -> Result<c_int> {
-        let path = path::parse_cstr(path.to_cstr()).ok_or(Errno(EINVAL))?;
+        let bad_utf8 = if oflag & fcntl::O_CREAT != 0 {
+            EILSEQ
+        } else {
+            ENOENT
+        };
+        let path = path::parse_cstr(path.to_cstr()).ok_or(Errno(bad_utf8))?;
 
         // POSIX states that umask should affect the following:
         //
@@ -1304,8 +1309,8 @@ impl Pal for Sys {
             return Err(Errno(EOPNOTSUPP));
         }
 
-        let oldpath = path::parse_cstr(old_path.to_cstr()).ok_or(Error::new(EINVAL))?;
-        let newpath = path::parse_cstr(new_path.to_cstr()).ok_or(Error::new(EINVAL))?;
+        let oldpath = path::parse_cstr(old_path.to_cstr()).ok_or(Errno(ENOENT))?;
+        let newpath = path::parse_cstr(new_path.to_cstr()).ok_or(Errno(EILSEQ))?;
         let (old_dfd, old_target) = path::resolve_open_to_dir(old_dir, &oldpath)?;
         let (new_dfd, new_target) = path::resolve_open_to_dir(new_dir, &newpath)?;
 
@@ -1492,7 +1497,7 @@ impl Pal for Sys {
                         cloexec_fds.retain(|&x| x != fd as usize);
                     }
                     crate::header::spawn::Action::Chdir(path) => {
-                        let target = path::parse_cstr(path.as_c_str()).ok_or(Errno(EINVAL))?;
+                        let target = path::parse_cstr(path.as_c_str()).ok_or(Errno(ENOENT))?;
                         if target.is_empty() {
                             return Err(Errno(ENOENT));
                         }
@@ -1998,7 +2003,7 @@ impl Pal for Sys {
         if (flags & !AT_REMOVEDIR) != 0 {
             return Err(Errno(EINVAL));
         }
-        let target = path::parse_cstr(path.to_cstr()).ok_or(Errno(EINVAL))?;
+        let target = path::parse_cstr(path.to_cstr()).ok_or(Errno(ENOENT))?;
         let target = openat2_path(fd, target, 0)?.to_standard();
         let flags = flags.try_into().map_err(|_| Errno(EINVAL))?;
         let r = redox_rt::sys::unlink(target.as_ref(), flags).map(|_| ());

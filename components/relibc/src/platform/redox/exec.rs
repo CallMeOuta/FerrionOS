@@ -188,7 +188,7 @@ pub fn execve(
 
     if let Some(interpreter) = &interpreter_path {
         exec_fd_guard = FdGuard::new(path::open(
-            path::parse_cstr(interpreter.as_c_str()).ok_or(Error::new(EINVAL))?,
+            path::parse_cstr(interpreter.as_c_str()).ok_or(Error::new(ENOENT))?,
             O_RDONLY,
             true,
         )?)

@@ -17,7 +17,7 @@ use crate::{
         bits_safamily_t::sa_family_t,
         bits_ucred::ucred,
         errno::{
-            EAFNOSUPPORT, EDOM, EFAULT, EINPROGRESS, EINVAL, EMSGSIZE, ENOMEM, ENOPROTOOPT,
+            EAFNOSUPPORT, EDOM, EFAULT, EILSEQ, EINPROGRESS, EINVAL, EMSGSIZE, ENOMEM, ENOPROTOOPT,
             ENOTSOCK, EOPNOTSUPP, EPIPE, EPROTONOSUPPORT,
         },
         fcntl,
@@ -594,7 +594,7 @@ impl PalSocket for Sys {
                     .iter()
                     .position(|c| *c == 0)
                     .unwrap_or(path_bytes.len());
-                let path = str::from_utf8(&path_bytes[..path_len]).map_err(|_| Errno(EINVAL))?;
+                let path = str::from_utf8(&path_bytes[..path_len]).map_err(|_| Errno(EILSEQ))?;
 
                 log::trace!("bind(): path: {:?}", path);
 

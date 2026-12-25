@@ -13,7 +13,11 @@ use syscall::{
 
 use crate::{
     header::{
-        errno::EINVAL, fcntl::AT_FDCWD, signal::sigaction, sys_stat, sys_statvfs, sys_uio::iovec,
+        errno::{EILSEQ, EINVAL, ENOENT},
+        fcntl::{AT_FDCWD, O_CREAT},
+        signal::sigaction,
+        sys_stat, sys_statvfs,
+        sys_uio::iovec,
         time::timespec,
     },
     out::Out,
@@ -297,7 +301,14 @@ pub unsafe extern "C" fn redox_open_v1(
     flags: u32,
     mode: u16,
 ) -> RawResult {
-    let path = unsafe { str::from_utf8_unchecked(slice::from_raw_parts(path_base, path_len)) };
+    let Ok(path) = str::from_utf8(unsafe { slice::from_raw_parts(path_base, path_len) }) else {
+        let err = if (flags as c_int) & O_CREAT != 0 {
+            EILSEQ
+        } else {
+            ENOENT
+        };
+        return Error::mux(Err(Error::new(err)));
+    };
     let Some(path) = super::path::parse_str(path) else {
         return Error::mux(Err(Error::new(EINVAL)));
     };
