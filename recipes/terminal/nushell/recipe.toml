@@ -25,5 +25,6 @@ DYNAMIC_INIT
 export OPENSSL_DIR="${COOKBOOK_SYSROOT}"
 export CARGO_NET_OFFLINE=true
 cargo tree --frozen --manifest-path "${COOKBOOK_SOURCE}/Cargo.toml" --target "${TARGET}" -p nu-cmd-lang >/dev/null
+cargo tree --frozen --manifest-path "${COOKBOOK_SOURCE}/Cargo.toml" --target "${TARGET}" -p nu -e normal,build -Z avoid-dev-deps >/dev/null
 cookbook_cargo
 """
