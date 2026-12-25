@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -195,7 +196,13 @@ impl OperationTable {
 }
 
 pub fn load_table(path: &Path) -> Result<OperationTable, OpsError> {
-    let bytes = fs::read(path).map_err(|err| OpsError::new("io-error", err.to_string()))?;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| {
+            file.take(MAX_TABLE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|err| OpsError::new("io-error", err.to_string()))?;
     parse_table_bytes(&bytes)
 }
 
@@ -211,13 +218,7 @@ pub fn parse_table_bytes(bytes: &[u8]) -> Result<OperationTable, OpsError> {
     parse_table_str(text)
 }
 
-pub fn parse_table_str(text: &str) -> Result<OperationTable, OpsError> {
-    if text.len() > MAX_TABLE_BYTES {
-        return Err(OpsError::new(
-            "too-large",
-            format!("table exceeds {MAX_TABLE_BYTES} bytes"),
-        ));
-    }
+fn parse_table_str(text: &str) -> Result<OperationTable, OpsError> {
     let table: OperationTable =
         serde_json::from_str(text).map_err(|err| OpsError::new("invalid-json", err.to_string()))?;
     validate_table(&table)?;
