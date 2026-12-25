@@ -1176,12 +1176,15 @@ impl SchemeSync for Scheme<'_> {
     }
     fn fevent(
         &mut self,
-        _inode: usize,
+        fd: usize,
         _flags: syscall::EventFlags,
         _ctx: &CallerCtx,
     ) -> Result<syscall::EventFlags> {
         // TODO?
-        Err(Error::new(ENOSYS))
+        match self.handles.get(fd)? {
+            Handle::Inode(_) => Err(Error::new(EPERM)),
+            Handle::Ring(_) => Err(Error::new(ENOSYS)),
+        }
     }
     fn fpath(&mut self, fd: usize, buf: &mut [u8], _ctx: &CallerCtx) -> Result<usize> {
         FpathWriter::with(buf, &self.scheme_name, |w| {

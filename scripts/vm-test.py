@@ -3985,6 +3985,18 @@ def test_event_del_purge(vm, args):
     return True, summary.group(0).strip()
 
 
+def test_event_always_ready(vm, args):
+    """Check poll and epoll_ctl on null, zero and a ramfs file with --config event-readiness."""
+    if not root_shell(vm, args.timeout):
+        return False, "no root serial login"
+    status, output = fenced_run(vm, "event-readiness-probe --always-ready", 30, tag="always-ready")
+    log = vm.out / "event-always-ready.txt"
+    log.write_text(f"exit {status}\n{output}\n")
+    if status != 0 or "event-readiness-probe: PASS always-ready failed=0" not in output:
+        return False, f"probe exit {status}, see {log}"
+    return True, "poll reports read and write and epoll_ctl returns EPERM for all three files"
+
+
 def test_event_poll(vm, args):
     """Logs in as `user` on the serial console and runs event-poll-probe: zero-timeout polls of 200 empty pipes, kept open, do not grow the kernel's event subscriber count in /scheme/sys/stat."""
     if not vm.wait_serial(r"login: ", args.timeout):
@@ -16894,6 +16906,7 @@ TESTS["pty-wake"] = test_pty_wake
 TESTS["colon-names"] = test_colon_names
 TESTS["scheme-short-read"] = test_scheme_short_read
 TESTS["event-poll"] = test_event_poll
+TESTS["event-always-ready"] = test_event_always_ready
 TESTS["epoll-shared-fd"] = test_epoll_shared_fd
 TESTS["event-readiness"] = test_event_readiness
 TESTS["event-readiness-flip"] = test_event_readiness_flip

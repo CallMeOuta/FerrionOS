@@ -14,6 +14,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
@@ -2536,6 +2537,54 @@ static int case_same_batch_duplicate_id(void) {
     return failed;
 }
 
+static int check_always_ready(const char *path, int create) {
+    int flags = O_RDWR | O_CLOEXEC;
+    if (create) {
+        flags |= O_CREAT | O_EXCL;
+    }
+    int fd = open(path, flags, 0600);
+    if (fd < 0) {
+        printf("event-readiness-probe: open %s failed errno=%d\n", path, errno);
+        return 1;
+    }
+    if (create) {
+        CHECK(unlink(path) == 0);
+    }
+
+    struct pollfd pfd = { .fd = fd, .events = POLLIN | POLLOUT };
+    int ready = poll(&pfd, 1, IDLE_POLL_MS);
+    int poll_err = ready < 0 ? errno : 0;
+    fd_set readable;
+    fd_set writable;
+    FD_ZERO(&readable);
+    FD_ZERO(&writable);
+    FD_SET(fd, &readable);
+    FD_SET(fd, &writable);
+    struct timeval idle = { .tv_usec = IDLE_POLL_MS * 1000 };
+    int selected = select(fd + 1, &readable, &writable, NULL, &idle);
+    int select_ok = selected > 0 && FD_ISSET(fd, &readable) && FD_ISSET(fd, &writable);
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    CHECK(ep >= 0);
+    struct epoll_event ev = { .events = EPOLLIN | EPOLLOUT };
+    int add = epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+    int add_err = add < 0 ? errno : 0;
+    CHECK(close(ep) == 0);
+    CHECK(close(fd) == 0);
+    printf("event-readiness-probe: %s poll=%d errno=%d bits=%#x select=%d add=%d errno=%d\n",
+           path, ready, poll_err, pfd.revents, select_ok, add, add_err);
+    return ready != 1 || pfd.revents != pfd.events || !select_ok || add != -1 || add_err != EPERM;
+}
+
+static int run_always_ready_mode(void) {
+    int failed = check_always_ready("/dev/null", 0);
+    failed += check_always_ready("/dev/zero", 0);
+#ifdef __redox__
+    failed += check_always_ready("/scheme/logging/event-readiness-probe", 1);
+#endif
+    printf("event-readiness-probe: %s always-ready failed=%d\n", failed ? "FAIL" : "PASS", failed);
+    return failed != 0;
+}
+
 static int run_display_vblank_mode(void) {
     int c9 = case_display_vblank_poll_guard();
     int c10 = case_display_subscribe_steals_post();
@@ -2553,6 +2602,9 @@ int main(int argc, char **argv) {
     signal(SIGALRM, timed_out);
     alarm(ALARM_SECONDS);
 
+    if (argc == 2 && strcmp(argv[1], "--always-ready") == 0) {
+        return run_always_ready_mode();
+    }
     if (argc == 2 && strcmp(argv[1], "--display-flip") == 0) {
 #ifdef __redox__
         return run_display_flip_mode();

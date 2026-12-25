@@ -9,6 +9,7 @@ use crate::Ty;
 
 pub struct ZeroScheme(pub Ty);
 
+const DEVICE_ID: usize = 0;
 const SCHEME_ROOT_ID: usize = 1;
 
 impl SchemeSync for ZeroScheme {
@@ -27,9 +28,20 @@ impl SchemeSync for ZeroScheme {
             return Err(Error::new(EACCES));
         }
         Ok(OpenResult::ThisScheme {
-            number: 0,
+            number: DEVICE_ID,
             flags: NewFdFlags::empty(),
         })
+    }
+    fn fevent(
+        &mut self,
+        id: usize,
+        _flags: syscall::EventFlags,
+        _ctx: &CallerCtx,
+    ) -> Result<syscall::EventFlags> {
+        if id != DEVICE_ID {
+            return Err(Error::new(EBADF));
+        }
+        Err(Error::new(EPERM))
     }
     fn read(
         &mut self,
