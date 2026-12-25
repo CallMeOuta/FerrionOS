@@ -99,7 +99,9 @@ pub(super) fn init(madt: Madt) {
 
         let pcr_ptr = crate::arch::gdt::allocate_and_init_pcr(cpu_id, stack_end);
 
-        let idt_ptr = crate::arch::idt::allocate_and_init_idt(cpu_id, ApicId::new(apic_id));
+        let idt_ptr = unsafe {
+            crate::arch::idt::allocate_and_init_idt(cpu_id, pcr_ptr, ApicId::new(apic_id))
+        };
 
         let mut args = KernelArgsAp {
             stack_end: stack_end as *mut u8,

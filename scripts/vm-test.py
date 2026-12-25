@@ -6078,6 +6078,49 @@ def user_bash(vm, timeout):
     return enter_shell(vm, "bash --norc --noprofile --noediting", r"bash-[0-9.]+\$ ", timeout)
 
 
+def test_ist_stacks(vm, args):
+    """Read IST1 in each x86_64 CPU's TSS after boot with --make QEMU_SMP=4."""
+    if args.arch != "x86_64":
+        raise Blocked("IST1 requires x86_64")
+    if not user_bash(vm, args.timeout):
+        return False, "no user Bash prompt after login"
+    vm.monitor.settimeout(args.timeout)
+    registers = vm.command("info registers -a")
+    (vm.out / "registers.txt").write_text(registers)
+    blocks = re.split(r"(?m)^CPU\s*#(\d+)\b", registers)
+    cpus = dict(zip(blocks[1::2], blocks[2::2]))
+    expected = {"0", "1", "2", "3"}
+    if len(blocks) != 1 + 2 * len(expected) or set(cpus) != expected:
+        raise Blocked("expected registers for CPUs 0 through 3, see registers.txt")
+    ist1_offset = 0x24
+    rows = []
+    for cpu in sorted(expected):
+        block = cpus[cpu]
+        tr = re.search(r"(?m)^TR\s*=\s*[\da-fA-F]+\s+([\da-fA-F]{16})\b", block)
+        if not tr or not int(tr[1], 16):
+            raise Blocked(f"missing TSS base for CPU {cpu}, see registers.txt")
+        base = int(tr[1], 16)
+        address = base + ist1_offset
+        vm.command(f"cpu {cpu}")
+        reply = vm.command(f"x /1gx {address:#x}")
+        (vm.out / f"ist1-{cpu}.txt").write_text(reply)
+        word = re.search(r"(?mi)^\s*(?:0x)?([\da-f]+):\s*0x([\da-f]{16})\b", reply)
+        if not word or int(word[1], 16) != address:
+            raise Blocked(f"could not read IST1 on CPU {cpu}, see ist1-{cpu}.txt")
+        lapic = vm.command(f"info lapic {cpu}")
+        (vm.out / f"lapic-{cpu}.txt").write_text(lapic)
+        lint1 = re.search(r"LVT1\s+0x([0-9a-fA-F]+)", lapic)
+        lvt = int(lint1[1], 16) if lint1 else None
+        rows.append({"cpu": int(cpu), "tr": hex(base), "ist1": hex(int(word[2], 16)),
+                     "lint1": hex(lvt) if lvt is not None else None,
+                     "nmi_enabled": lvt & 0x10700 == 0x400 if lvt is not None else None})
+    (vm.out / "ist-stacks.json").write_text(json.dumps(rows, indent=2) + "\n")
+    if len({row["tr"] for row in rows}) != len(rows):
+        return False, "CPUs share a TSS, see ist-stacks.json"
+    stacks = {row["ist1"] for row in rows} - {"0x0"}
+    return len(stacks) == len(rows), f"{len(stacks)}/{len(rows)} distinct nonzero IST1 values, see ist-stacks.json"
+
+
 def x2apic_boot(args, out, expected_entries, fixture=None):
     out.mkdir(parents=True, exist_ok=True)
     initial_cpus = len(expected_entries) - 1
@@ -16890,6 +16933,7 @@ TESTS = {"boot": test_boot, "shells": test_shells, "logout": test_logout, "ls-lo
          "app-undeclared": test_app_undeclared,
          "app-declared": test_app_declared}
 TESTS["hw-live"] = test_hw_live
+TESTS["ist-stacks"] = test_ist_stacks
 TESTS["ferrion-cli"] = test_ferrion_cli
 TESTS["ops-table"] = test_ops_table
 TESTS["update-today"] = test_update_today
