@@ -12,6 +12,7 @@ use syscall::{
 };
 
 pub use redox_path::RedoxPath;
+use redox_path::RedoxReference;
 
 use crate::{
     DYNAMIC_PROC_INFO, DynamicProcInfo, RtTcb, Tcb,
@@ -674,7 +675,9 @@ pub fn getns() -> Result<usize> {
 pub fn open<T: AsRef<str>>(path: T, flags: usize) -> Result<usize> {
     let _siglock = tmp_disable_signals();
     let fcntl_flags = flags & syscall::O_FCNTL_MASK;
-    let redox_path = RedoxPath::from_absolute(path.as_ref()).ok_or(Error::new(EINVAL))?;
+    let redox_path = RedoxReference::new(path.as_ref())
+        .and_then(RedoxPath::from_reference)
+        .ok_or(Error::new(EINVAL))?;
     let (_, reference) = redox_path.as_parts().ok_or(Error::new(EINVAL))?;
     let root_fd = FdGuard::new(openat_into_upper(
         crate::current_namespace_fd()?,
@@ -721,7 +724,9 @@ fn openat_into_posix<T: AsRef<str>>(
 pub fn open_into_upper<T: AsRef<str>>(path: T, flags: usize) -> Result<usize> {
     let _siglock = tmp_disable_signals();
     let fcntl_flags = flags & syscall::O_FCNTL_MASK;
-    let redox_path = RedoxPath::from_absolute(path.as_ref()).ok_or(Error::new(EINVAL))?;
+    let redox_path = RedoxReference::new(path.as_ref())
+        .and_then(RedoxPath::from_reference)
+        .ok_or(Error::new(EINVAL))?;
     let (_, reference) = redox_path.as_parts().ok_or(Error::new(EINVAL))?;
     let root_fd = FdGuard::new(openat_into_upper(
         crate::current_namespace_fd()?,
@@ -871,7 +876,9 @@ pub fn fdcntl(
 pub fn unlink<T: AsRef<str>>(path: T, flags: usize) -> Result<usize> {
     let _siglock = tmp_disable_signals();
     let path = path.as_ref();
-    let redox_path = RedoxPath::from_absolute(path).ok_or(Error::new(EINVAL))?;
+    let redox_path = RedoxReference::new(path)
+        .and_then(RedoxPath::from_reference)
+        .ok_or(Error::new(EINVAL))?;
     let (_, reference) = redox_path.as_parts().ok_or(Error::new(EINVAL))?;
     let root_fd = FdGuard::new(openat_into_upper(
         crate::current_namespace_fd()?,

@@ -12,7 +12,6 @@ use crate::{
     platform::{sys::path, types::*},
 };
 
-use redox_path::RedoxStr;
 use redox_rt::{
     RtTcb,
     proc::{ExtraInfo, FdGuard, FdGuardUpper, FexecResult, InterpOverride},
@@ -189,7 +188,7 @@ pub fn execve(
 
     if let Some(interpreter) = &interpreter_path {
         exec_fd_guard = FdGuard::new(path::open(
-            RedoxStr::new_from_c(interpreter.as_c_str()).ok_or(Error::new(EINVAL))?,
+            path::parse_cstr(interpreter.as_c_str()).ok_or(Error::new(EINVAL))?,
             O_RDONLY,
             true,
         )?)

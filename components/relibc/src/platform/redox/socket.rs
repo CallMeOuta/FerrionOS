@@ -1,6 +1,5 @@
 use alloc::{borrow::Cow, string::ToString, vec::Vec};
 use core::{cell::RefCell, cmp, mem, ptr, slice, str};
-use redox_path::RedoxStr;
 use redox_protocols::protocol::{O_CLOEXEC, SocketCall};
 use redox_rt::{proc::FdGuard, signal::tmp_disable_signals};
 use syscall::{self, flag::*};
@@ -599,7 +598,7 @@ impl PalSocket for Sys {
 
                 log::trace!("bind(): path: {:?}", path);
 
-                let path = RedoxStr::new(path).ok_or(Errno(EINVAL))?;
+                let path = super::path::parse_str(path).ok_or(Errno(EINVAL))?;
                 let (dir_path, fd_path) = dir_path_and_fd_path(path)?;
 
                 redox_rt::sys::sys_call_wo(

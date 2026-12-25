@@ -233,7 +233,7 @@ impl Pal for Sys {
     }
 
     fn chdir(path: CStr) -> Result<()> {
-        let path = RedoxStr::new_from_c(path.to_cstr()).ok_or(Errno(EINVAL))?;
+        let path = path::parse_cstr(path.to_cstr()).ok_or(Errno(EINVAL))?;
         path::chdir(path)?;
         Ok(())
     }
@@ -910,7 +910,7 @@ impl Pal for Sys {
 
         let file = File::openat(fd1, oldpath, oflags)?;
 
-        let new_path = RedoxStr::new_from_c(newpath.to_cstr()).ok_or(Error::new(EINVAL))?;
+        let new_path = path::parse_cstr(newpath.to_cstr()).ok_or(Error::new(EINVAL))?;
         let (new_dfd, new_target) = path::resolve_open_to_dir(fd2, &new_path)?;
 
         let r = redox_rt::sys::flinkat(
@@ -1106,7 +1106,7 @@ impl Pal for Sys {
     }
 
     fn openat(dirfd: c_int, path: CStr, oflag: c_int, mode: mode_t) -> Result<c_int> {
-        let path = RedoxStr::new_from_c(path.to_cstr()).ok_or(Errno(EINVAL))?;
+        let path = path::parse_cstr(path.to_cstr()).ok_or(Errno(EINVAL))?;
 
         // POSIX states that umask should affect the following:
         //
@@ -1304,8 +1304,8 @@ impl Pal for Sys {
             return Err(Errno(EOPNOTSUPP));
         }
 
-        let oldpath = RedoxStr::new_from_c(old_path.to_cstr()).ok_or(Error::new(EINVAL))?;
-        let newpath = RedoxStr::new_from_c(new_path.to_cstr()).ok_or(Error::new(EINVAL))?;
+        let oldpath = path::parse_cstr(old_path.to_cstr()).ok_or(Error::new(EINVAL))?;
+        let newpath = path::parse_cstr(new_path.to_cstr()).ok_or(Error::new(EINVAL))?;
         let (old_dfd, old_target) = path::resolve_open_to_dir(old_dir, &oldpath)?;
         let (new_dfd, new_target) = path::resolve_open_to_dir(new_dir, &newpath)?;
 
@@ -1976,7 +1976,7 @@ impl Pal for Sys {
         if (flags & !AT_REMOVEDIR) != 0 {
             return Err(Errno(EINVAL));
         }
-        let target = RedoxStr::new_from_c(path.to_cstr()).ok_or(Errno(EINVAL))?;
+        let target = path::parse_cstr(path.to_cstr()).ok_or(Errno(EINVAL))?;
         let target = openat2_path(fd, target, 0)?.to_standard();
         let flags = flags.try_into().map_err(|_| Errno(EINVAL))?;
         let r = redox_rt::sys::unlink(target.as_ref(), flags).map(|_| ());

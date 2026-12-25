@@ -298,7 +298,7 @@ pub unsafe extern "C" fn redox_open_v1(
     mode: u16,
 ) -> RawResult {
     let path = unsafe { str::from_utf8_unchecked(slice::from_raw_parts(path_base, path_len)) };
-    let Some(path) = RedoxStr::new(path) else {
+    let Some(path) = super::path::parse_str(path) else {
         return Error::mux(Err(Error::new(EINVAL)));
     };
     Error::mux(openat(AT_FDCWD, path, flags as c_int, mode as mode_t))

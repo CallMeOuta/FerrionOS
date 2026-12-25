@@ -24,6 +24,14 @@ use crate::{
 
 pub use redox_path::RedoxPath;
 
+pub fn parse_cstr<'a>(path: &'a core::ffi::CStr) -> Option<RedoxStr<'a>> {
+    RedoxReference::new_from_c(path).map(RedoxStr::from)
+}
+
+pub fn parse_str<'a>(path: &'a str) -> Option<RedoxStr<'a>> {
+    RedoxReference::new(path).map(RedoxStr::from)
+}
+
 // POSIX states chdir is both thread-safe and signal-safe. Thus we need to synchronize access to CWD, but at the
 // same time forbid signal handlers from running in the meantime, to avoid reentrant deadlock.
 pub fn chdir(path: RedoxStr<'_>) -> Result<()> {

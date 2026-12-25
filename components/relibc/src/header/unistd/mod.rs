@@ -386,7 +386,7 @@ pub unsafe extern "C" fn execvp(file: *const c_char, argv: *const *mut c_char) -
     let file = unsafe { CStr::from_ptr(file) };
     let file_bytes = file.to_bytes();
 
-    if file_bytes.contains(&b'/') || (cfg!(target_os = "redox") && file_bytes.contains(&b':')) {
+    if file_bytes.contains(&b'/') {
         unsafe { execv(file.as_ptr(), argv) }
     } else {
         let mut error = errno::ENOENT;
