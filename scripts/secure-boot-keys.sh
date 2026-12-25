@@ -107,12 +107,6 @@ create() {
         boot_refuse_container_key_files
         boot_refuse_in_checkout "$KEYS"
         resolved="$(boot_resolve_path "$KEYS")"
-        if [ ! -f "$resolved/db.key" ] && [ -f "build/secure-boot-keys/db.key" ]; then
-            BOOT_EXIT=2 boot_die "old checkout keys found in build/secure-boot-keys while $resolved/db.key is missing; move them rather than generating new keys: install -d -m 0700 \"$(dirname "$resolved")\" && mv build/secure-boot-keys \"$resolved\" && chmod 0700 \"$resolved\" && chmod 0600 \"$resolved\"/*.key"
-        fi
-        if [ -f "$resolved/db.key" ] && [ -f "build/secure-boot-keys/db.key" ]; then
-            echo "secure-boot-keys: warning: old key copy still exists in build/secure-boot-keys (active keys are in $resolved)" >&2
-        fi
         boot_ensure_key_dir_0700 "$resolved"
         KEYS="$resolved"
     else
