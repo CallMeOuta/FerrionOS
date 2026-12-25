@@ -122,9 +122,11 @@ pub fn fetch_offline(recipe: &CookRecipe, logger: &PtyOut) -> Result<FetchResult
                                 "The downloaded tar blake3 {source_tar_blake3:?} is not equal to blake3 in recipe.toml"
                             );
                         }
-                        create_dir(&source_dir)?;
-                        fetch_extract_archive(source_tar, &source_dir, logger)?;
-                        fetch_apply_patches(recipe_dir, patches, script, &source_dir, logger)?;
+                        let source_dir_tmp = recipe_dir.join("source.tmp");
+                        create_dir_clean(&source_dir_tmp)?;
+                        fetch_extract_archive(source_tar, &source_dir_tmp, logger)?;
+                        fetch_apply_patches(recipe_dir, patches, script, &source_dir_tmp, logger)?;
+                        rename(&source_dir_tmp, &source_dir)?;
                     } else {
                         // need to trust this tar file
                         bail_other_err!(
