@@ -5,7 +5,7 @@ FerrionOS change to pkgutils 0.3.3 (MIT license, kept):
 - Cargo.lock updated for offline --locked builds.
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 9ff63fa..a835d20 100644
+index 9ff63fa..53156cd 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -58,12 +58,24 @@ version = "0.7.8"
@@ -215,6 +215,16 @@ index 9ff63fa..a835d20 100644
  dependencies = [
   "log",
   "once_cell",
+@@ -825,7 +936,7 @@
+ [[package]]
+ name = "rustls-webpki"
+-version = "0.103.15"
++version = "0.103.17"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "f3c3cf1d8b1e7d4927e2d154c3fcb02979afb9939629c62cd9048d4f07b60ac2"
++checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
+ dependencies = [
+  "ring",
 @@ -925,12 +1033,33 @@ dependencies = [
   "sponge-cursor",
  ]
@@ -249,6 +259,16 @@ index 9ff63fa..a835d20 100644
  [[package]]
  name = "sponge-cursor"
  version = "0.1.0"
+@@ -1178,7 +1310,7 @@
+ [[package]]
+ name = "webpki-roots"
+-version = "1.0.9"
++version = "1.0.12"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "7dcd9d09a39985f5344844e66b0c530a33843579125f23e21e9f0f220850f22a"
++checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+ dependencies = [
+  "rustls-pki-types",
 diff --git a/pkg-lib/Cargo.toml b/pkg-lib/Cargo.toml
 index 1ac9d8d..9e21589 100644
 --- a/pkg-lib/Cargo.toml
