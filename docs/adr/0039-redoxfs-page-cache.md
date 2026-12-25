@@ -26,6 +26,6 @@ A shared mapping of a file on RedoxFS is made of pages RedoxFS owns: for `mmap`,
 
 ## Where
 
-- `recipes/core/redoxfs/ferrion-map-coherence.patch`: `src/page_cache.rs`, `src/mount/redox/resource.rs` (`MappedPages`, `FileResource`), `src/mount/redox/scheme.rs` (`open`, `write`, `ftruncate`, `on_close`)
+- `components/redoxfs/`: `src/page_cache.rs`, `src/mount/redox/resource.rs` (`MappedPages`, `FileResource`), `src/mount/redox/scheme.rs` (`open`, `write`, `ftruncate`, `on_close`)
 - `sim/redoxfs/src/maps.rs` (`run.sh maps`), with write errors during commits from `SimDisk::arm_write_error` in `sim/redoxfs/src/disk.rs`
 - `recipes/tests/shm-reuse-probe`, `scripts/vm-test.py` `test_shm_reuse` and `test_shm_read_back`

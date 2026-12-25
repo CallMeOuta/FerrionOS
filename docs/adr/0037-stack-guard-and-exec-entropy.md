@@ -31,7 +31,7 @@ FerrionOS's relibc previously defined `__stack_chk_guard` as an immutable consta
 
 ## Where
 
-- `recipes/core/relibc/recipe.toml`, `recipes/core/relibc/ferrion-stack-guard.patch`, `recipes/core/relibc/ferrion-fortify-chk.patch`
+- `recipes/core/relibc/recipe.toml`, `components/relibc/` (`redox-rt/src/proc.rs`, `src/ld_so/dso.rs`, `src/start.rs`, `src/fortify.rs`, `include/features.h`)
 - `recipes/tests/stack-guard-probe/`, `recipes/tests/fortify-probe/`, `config/stack-guard.toml`
 - `scripts/vm-test.py`: `test_canary_random`, `test_stack_smash_aborts`, `test_fortify_chk_aborts`
 - `.scratch/sec-s8/issues/01-spawner-without-rand.md`

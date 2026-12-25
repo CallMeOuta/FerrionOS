@@ -32,6 +32,6 @@ Linux answers `EINVAL` when a binary sync object holds no fence or a timeline po
 
 ## Where
 
-- `recipes/core/base/ferrion-gpu-syncobj.patch` (`driver-graphics/src/syncobj.rs`), `ferrion-gpu-fences.patch`
-- `recipes/core/relibc/ferrion-gpu-syncobj.patch` (`redox-ioctl/src/sync.rs`, `src/header/sys_ioctl/redox/sync.rs`), `ferrion-gpu-fences.patch`
+- `drivers/graphics/` in `ferrion-hardware` (`driver-graphics/src/syncobj.rs`, `driver-graphics/src/submit.rs`)
+- `components/relibc/` (`redox-ioctl/src/sync.rs`, `src/header/sys_ioctl/redox/sync.rs`)
 - `recipes/tests/gpu-probe-syncobj/`, `scripts/vm-test.py` `test_gpu_syncobj`

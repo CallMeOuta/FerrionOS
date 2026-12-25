@@ -15,7 +15,7 @@ A filesystem config under `config/` lists an image's packages, files and account
 
 ### Built from source
 
-- Packages whose prebuilt builds link X11 are built from source with X11 disabled: the display packages in `x86_64/full.toml`, `sys-build.toml`, `wayland.toml` and `x86_64/demo.toml` (gtk3 and webkitgtk3 included), and `libxkbcommon` in `desktop.toml`, which the COSMIC apps need.
+- Packages whose prebuilt builds link X11 are built from source with X11 disabled: the display packages in `sys-build.toml` and `wayland.toml` (gtk3 included), and `libxkbcommon` in `desktop.toml`, which the COSMIC apps need.
 - orbdata and orbutils are built from source in `desktop-minimal.toml`: orbdata's recipe lays FerrionOS's login background, wallpaper, launcher button and window-server background over upstream's, and orbutils carries a patch that draws the login box in FerrionOS's colors. Upstream's builds have neither.
 - extrautils is built from source in `minimal.toml` for the tar fixes in `ferrion-tar-options.patch`; redoxfs and the installer in `disk-encryption-test.toml` for FerrionOS's patches that add `redoxfs-key` and the installer's recovery key.
 
@@ -48,5 +48,5 @@ Launcher entries that name an OS are replaced by files the config writes with `p
 - `config/desktop-minimal.toml`: `/usr/lib/init.d/20_orbital`, `/usr/lib/init.d/30_console_switch`, `/usr/share/ui/apps/60_viewer`, `orbdata`, `orbutils`
 - `config/desktop.toml`, `config/desktop-contain.toml`, `config/wayland.toml`, `config/redoxer.toml`, `config/redoxer-gui.toml`
 - `config/minimal.toml`: `extrautils`; `config/disk-encryption-test.toml`; `config/dev-accounts.toml`; `config/login-namespace.toml`; `config/lockdown.toml`
-- `config/sys-build.toml`, `config/x86_64/full.toml`, `config/x86_64/demo.toml`, `config/auto-test.toml`, `config/os-test.toml`
+- `config/sys-build.toml`, `config/auto-test.toml`, `config/os-test.toml`
 - `config/x86_64/dev-parity.toml`: `[general] filesystem_size`; `config/x86_64/firefox-window.toml`, `config/x86_64/firefox-wayland.toml`

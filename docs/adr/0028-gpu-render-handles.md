@@ -45,7 +45,7 @@ Slice GP3 of the GPU work gives FerrionOS's virtio-gpu driver a render side: Mes
 
 ## Where
 
-- `recipes/core/base/ferrion-virtio-gpu-render.patch` (new files `driver-graphics/src/render.rs`, `driver-graphics/src/ioctl/virtgpu.rs`, `virtio-gpud/src/render.rs`), `recipes/core/base/recipe.toml`
-- `recipes/core/relibc/ferrion-virtgpu-requests.patch`
+- `drivers/graphics/` in `ferrion-hardware` (`driver-graphics/src/render.rs`, `driver-graphics/src/ioctl/virtgpu.rs`, `virtio-gpud/src/render.rs`), `recipes/core/base/recipe.toml`
+- `components/relibc/` (`redox-ioctl/src/virtgpu.rs`, `src/header/sys_ioctl/redox/drm.rs`)
 - `recipes/tests/gpu-probe-context/`, `config/x86_64/desktop.toml`
 - `scripts/vm-test.py`, `test_gpu_context` and `reference_venus_capset`

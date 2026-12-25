@@ -24,6 +24,6 @@ In `relibc` (`redox-rt` and `src/platform/redox`), `fork`, `exec`, and `posix_sp
 
 ## Where
 
-- `recipes/core/relibc/ferrion-fork-filetable.patch`, `recipes/core/relibc/ferrion-fork-grants.patch`, `recipes/core/relibc/recipe.toml`
+- `components/relibc/` (`redox-rt/src/proc.rs`, `redox-rt/src/sys.rs`, `src/platform/redox/mod.rs`), `recipes/core/relibc/recipe.toml`
 - `recipes/tests/fork-filetable-probe/fork-filetable-probe.c`, `recipes/tests/fork-filetable-probe/fork-filetable-checker.c`, `recipes/tests/fork-filetable-probe/recipe.toml`
 - `config/x86_64/desktop.toml`, `scripts/vm-test.py` (`test_fork_filetable`)

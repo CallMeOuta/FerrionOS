@@ -38,8 +38,7 @@ The compilers and language runtimes FerrionOS ships (GCC, binutils, LLVM, Rust, 
 - `libgmp` is built from a copy of its source, and its autotools are regenerated only for the target build: regenerating them for a `host:` build fails.
 - `git` is built with `NO_IPV6` (not implemented), `NO_MMAP` (mmap writes extra null padding), `NO_SETITIMER` (deprecated) and `NO_UNIX_SOCKETS` (its socket use needs inotify).
 - `php84`'s cleanup tolerates a missing `phar` link, which exists only with shells other than bash.
-- `python312` replaces its second, identical `libpython3.12.a` with a symlink (about 60 MB) and rewrites the cross-compiled `sysconfigdata` paths so they work on the target; the wip `python315` does the same (about 73 MB).
-- The wip `python39` builds the same Python version for the build machine first, as Python's cross-compilation requires, with `env -i` so the FerrionOS toolchain variables do not reach it, and removes that build by hand on a fresh target build, because the cookbook's clean does not.
+- `python312` replaces its second, identical `libpython3.12.a` with a symlink (about 60 MB) and rewrites the cross-compiled `sysconfigdata` paths so they work on the target.
 - The wip `go` copies its source into the build directory, because Go does not build out of tree, and writes the `VERSION` file before `make.bash` so `-trimpath` works.
 - The wip `perl5` builds in a copy of the source, because perl-cross's out-of-tree build is broken, and calls perl-cross's `./configure` directly, whose familiar-looking flags can mean something else.
 
@@ -51,4 +50,4 @@ Leaving the target variables set for a stage-1 build, or `--enable-shared` on a 
 
 - `bin/x86_64-unknown-redox-llvm-config`
 - `recipes/dev/gcc13`, `recipes/dev/binutils-gdb`, `recipes/libs/libstdcxx`, `recipes/dev/llvm-rt21`, `recipes/dev/llvm21`, `recipes/dev/llvm18`, `recipes/dev/rust`: `[build] script` of each
-- `recipes/dev/libtool`, `recipes/libs/libgmp`, `recipes/dev/git`, `recipes/dev/php84`, `recipes/dev/python312`, `recipes/wip/dev/python315`, `recipes/wip/dev/lang/python39`, `recipes/wip/dev/lang/go`, `recipes/wip/dev/lang/perl5`
+- `recipes/dev/libtool`, `recipes/libs/libgmp`, `recipes/dev/git`, `recipes/dev/php84`, `recipes/dev/python312`, `recipes/wip/dev/lang/go`, `recipes/wip/dev/lang/perl5`

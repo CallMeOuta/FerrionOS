@@ -34,6 +34,6 @@ Slice GP4 makes the render handle submit work: Venus sends its command streams w
 
 ## Where
 
-- `recipes/core/base/ferrion-gpu-submit.patch` (`driver-graphics/src/submit.rs`, `virtio-gpud/src/submit.rs`), `ferrion-gpu-fences.patch`, `ferrion-gpu-blob-submit.patch`, `ferrion-gpu-queue-order.patch`
-- `recipes/core/relibc/ferrion-gpu-submit.patch`, `ferrion-gpu-fences.patch`
+- `drivers/graphics/` in `ferrion-hardware` (`driver-graphics/src/submit.rs`, `driver-graphics/src/render.rs`, `virtio-gpud/src/submit.rs`)
+- `components/relibc/` (`redox-ioctl/src/virtgpu.rs`, `src/header/sys_ioctl/redox/drm.rs`)
 - `recipes/tests/gpu-probe-submit/`, `scripts/vm-test.py` `test_gpu_submit`

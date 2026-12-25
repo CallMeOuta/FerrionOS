@@ -23,6 +23,6 @@ Slice GP6 puts a rendered buffer on the screen the way Linux compositors do it: 
 
 ## Where
 
-- `recipes/core/base/ferrion-drm-page-flip.patch` (`driver-graphics/src/flip.rs`, `virtio-gpud/src/flip.rs`, inputd)
-- `recipes/core/relibc/ferrion-drm-page-flip.patch` (the `WAIT_VBLANK` payload and translation)
+- `drivers/graphics/` in `ferrion-hardware` (`driver-graphics/src/flip.rs`, `virtio-gpud/src/flip.rs`), `components/base/inputd/src/main.rs`
+- `components/relibc/` (the `WAIT_VBLANK` payload in `redox-ioctl/src/drm.rs`, its translation in `src/header/sys_ioctl/redox/drm.rs`)
 - `recipes/tests/gpu-probe-flip/`, `scripts/vm-test.py` `test_gpu_flip`, and the PPM header fix in `Frame.from_ppm`

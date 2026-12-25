@@ -26,7 +26,7 @@ GrapheneOS `hardened_malloc` reserves 32 GiB per size class across 49 classes an
 ## Where
 
 - `recipes/core/kernel/recipe.toml`
-- `recipes/core/kernel/ferrion-sparse-page-tables.patch`
-- `recipes/core/kernel/ferrion-defer-pt-free.patch`
+- `components/kernel/` (the walkers in `rmm/src/page/mapper.rs`, `src/context/memory.rs`)
+- `components/kernel/` (the deferred free in `src/context/memory.rs`, `src/memory/mod.rs`, `src/percpu.rs`)
 - `recipes/tests/hardened-malloc-probe/hardened-malloc-probe.c`
 - `scripts/vm-test.py` (`test_hardened_malloc_sparse`, `test_hardened_malloc_pt_order`)

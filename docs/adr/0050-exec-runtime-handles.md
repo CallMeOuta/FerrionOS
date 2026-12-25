@@ -22,6 +22,6 @@ On FerrionOS, the kernel file table is split into a POSIX lower table and a runt
 
 ## Where
 
-- `recipes/core/relibc/ferrion-exec-handles.patch`, `recipes/core/relibc/recipe.toml`
+- `components/relibc/` (`redox-rt/src/proc.rs`, `src/platform/redox/mod.rs`), `recipes/core/relibc/recipe.toml`
 - `recipes/tests/exec-handles-probe/exec-handles-probe.c`, `recipes/tests/exec-handles-probe/exec-handles-checker.c`, `recipes/tests/exec-handles-probe/recipe.toml`
 - `config/x86_64/desktop.toml`, `scripts/vm-test.py` (`test_exec_handles`)

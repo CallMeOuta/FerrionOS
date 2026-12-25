@@ -17,7 +17,6 @@ A host gets its build tools from `podman_bootstrap.sh` or `native_bootstrap.sh` 
 
 ### Containers
 
-- `podman/redox-toolchain-containerfile` builds the Linux toolchain against an older glibc, so the binaries it produces run on older hosts.
 - `podman/redox-toolchain.toml` lists packages that help a build server compile `host:` recipes found in many recipes' dev-dependencies and distribute them, such as Go or Zig. It does not replace the cross compilers of the prebuilt prefix: GCC, Rust, LLVM and Clang.
 
 ### The Nix flake
@@ -33,5 +32,5 @@ Adding a tool means adding it to every package manager's function, the container
 ## Where
 
 - `podman_bootstrap.sh`: `archLinux`, `ubuntu`, `suse`, `solus`
-- `podman/redox-toolchain-containerfile`, `podman/redox-toolchain.toml`
+- `podman/redox-toolchain.toml`
 - `flake.nix`: the `podman` and `native` shells

@@ -48,7 +48,7 @@ The kernel exposes a single direct system call `SYS_MADVISE = 219` (`address`, `
 
 ## Where
 
-- `recipes/core/kernel/ferrion-madvise-discard.patch` (`syscall/src/number.rs`, `src/syscall/mod.rs`, `src/syscall/process.rs`, `src/context/memory.rs`)
-- `recipes/core/relibc/ferrion-madvise.patch` (`src/header/sys_mman/mod.rs`, `src/platform/redox/mod.rs`)
-- `recipes/core/relibc/ferrion-abort-sigabrt.patch` (`src/header/stdlib/mod.rs`)
+- `components/kernel/` (`syscall/src/number.rs`, `src/syscall/mod.rs`, `src/syscall/process.rs`, `src/context/memory.rs`)
+- `components/relibc/` (`src/header/sys_mman/mod.rs`, `src/platform/redox/mod.rs`)
+- `components/relibc/src/header/stdlib/mod.rs` (`abort`)
 - `recipes/tests/hardened-malloc-probe/hardened-malloc-probe.c` (`discard` subcommand) and `scripts/vm-test.py` (`test_hardened_malloc_discard`)

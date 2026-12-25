@@ -25,6 +25,6 @@ Profiling `hardened_malloc` against Linux on FerrionOS showed that `relibc`'s `R
 
 ## Where
 
-- `recipes/core/relibc/ferrion-pthread-mutex-fastpath.patch`, `recipes/core/relibc/ferrion-pthread-mutex-const-owner.patch`, `recipes/core/relibc/recipe.toml`
-- `recipes/core/kernel/ferrion-futex-wake-fastpath.patch`, `recipes/core/kernel/recipe.toml`
+- `components/relibc/src/sync/pthread_mutex.rs`, `recipes/core/relibc/recipe.toml`
+- `components/kernel/src/syscall/futex.rs`, `recipes/core/kernel/recipe.toml`
 - `recipes/tests/hardened-malloc-probe/hardened-malloc-probe.c`, `scripts/vm-test.py` (`test_hardened_malloc_hotpath`)

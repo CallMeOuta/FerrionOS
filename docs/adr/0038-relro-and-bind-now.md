@@ -23,6 +23,6 @@ Rust's target specification requests full RELRO for FerrionOS executables, and C
 
 ## Where
 
-- `recipes/core/relibc/recipe.toml`, `recipes/core/relibc/ferrion-relro-bind-now.patch`
+- `recipes/core/relibc/recipe.toml`, `components/relibc/` (`src/ld_so/dso.rs`, `src/ld_so/mod.rs`)
 - `scripts/security-audit.py` (`check_files`, `parse_elf`)
 - `recipes/tests/relro-got-readonly/`, `config/relro.toml`, `scripts/vm-test.py` `test_relro_got_readonly`

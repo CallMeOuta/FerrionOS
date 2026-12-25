@@ -63,7 +63,7 @@ Item S18 of the security roadmap puts DMA remapping in the kernel. The kernel fr
 
 ## Where
 
-- `recipes/core/kernel/ferrion-iommu.patch` (new `src/iommu/mod.rs`, `dmar.rs`, `vtd.rs`; hooks in `Cargo.toml`, `src/main.rs`, `src/arch/x86_shared/start.rs`, `src/scheme/sys/mod.rs`)
-- `recipes/core/kernel/ferrion-iommu-dma-handle.patch` (new `src/iommu/handle.rs`; `src/iommu/mod.rs`, `vtd.rs`, `src/scheme/memory.rs`)
+- `components/kernel/` (`src/iommu/mod.rs`, `dmar.rs`, `vtd.rs`; hooks in `Cargo.toml`, `src/main.rs`, `src/arch/x86_shared/start.rs`, `src/scheme/sys/mod.rs`)
+- `components/kernel/` (the DMA handle in `src/iommu/handle.rs`; `src/iommu/mod.rs`, `vtd.rs`, `src/scheme/memory.rs`)
 - `recipes/tests/iommu-probe/`, `config/x86_64/iommu-test.toml`, `mk/qemu.mk` (`iommu=test`)
 - `scripts/vm-test.py`, `test_iommu` and `test_dma_outside_grant`

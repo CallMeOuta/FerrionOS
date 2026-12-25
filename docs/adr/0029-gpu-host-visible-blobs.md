@@ -36,6 +36,6 @@ Slice GP4 of the GPU work lets Mesa's Venus driver share memory with the host: i
 
 ## Where
 
-- `recipes/core/base/ferrion-gpu-blob.patch` (virtio-core's shared-memory capability, `driver-graphics/src/blob.rs`, `virtio-gpud/src/blob.rs`), `ferrion-gpu-blob-submit.patch`, `ferrion-gpu-queue-order.patch`
-- `recipes/core/relibc/ferrion-gpu-blob.patch` (map, resource info and blob create in the DRM translation)
+- `drivers/` in `ferrion-hardware` (the shared-memory capability in `virtio-core/src/probe.rs`, `graphics/driver-graphics/src/blob.rs`, `graphics/virtio-gpud/src/blob.rs`, `graphics/virtio-gpud/src/submit.rs`)
+- `components/relibc/src/header/sys_ioctl/redox/drm.rs` (map, resource info and blob create in the DRM translation)
 - `recipes/tests/gpu-probe-blob/`, `scripts/vm-test.py` `test_gpu_blob`
