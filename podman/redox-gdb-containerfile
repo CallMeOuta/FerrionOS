@@ -17,7 +17,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY gdbgui-requirements.txt /tmp/gdbgui-requirements.txt
-RUN pip3 install --no-deps --require-hashes --break-system-packages -r /tmp/gdbgui-requirements.txt \
+RUN echo "The lock uses newer versions of some packages than gdbgui requests." && \
+    pip3 install --no-deps --require-hashes --break-system-packages -r /tmp/gdbgui-requirements.txt \
     && rm -f /tmp/gdbgui-requirements.txt
 
 EXPOSE 5000
