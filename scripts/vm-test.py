@@ -3978,6 +3978,8 @@ def test_event_del_purge(vm, args):
     if results["probe"][0] != 0 or not summary or summary.group(1) != "PASS":
         detail = summary.group(0).strip() if summary else "no PASS/FAIL line"
         return False, f"probe exit {results['probe'][0]}: {detail}; see {log}"
+    if "event-del-purge-probe: poll hup=true exact=true rollback=true" not in results["probe"][1]:
+        return False, f"missing poll checks in {log}"
     if results["after"][0] != 0:
         return False, f"the shell could not run `ls /` afterwards (exit {results['after'][0]}); see {log}"
     return True, summary.group(0).strip()
@@ -4018,7 +4020,7 @@ def test_epoll_shared_fd(vm, args):
 
 
 def test_event_readiness(vm, args):
-    """Logs in as `user` on the serial console and runs event-readiness-probe: verifies epoll and poll do not report stale readiness on drained pipes across threads or sequential fds."""
+    """Logs in as `user` on the serial console and runs event-readiness-probe: checks regular file readiness and stale events on drained pipes."""
     if not vm.wait_serial(r"login: ", args.timeout):
         return False, f"no serial login prompt within {args.timeout}s"
     vm.type("user\n")
@@ -4033,6 +4035,8 @@ def test_event_readiness(vm, args):
     detail = line.group(0).strip() if line else "no result line"
     if status != 0:
         return False, f"probe exit {status}: {detail}; see {log}"
+    if "event-readiness-probe: case poll-file alone=" not in output:
+        return False, f"missing regular file poll result; see {log}"
     return True, detail
 
 

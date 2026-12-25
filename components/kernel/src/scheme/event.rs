@@ -98,7 +98,7 @@ impl KernelScheme for EventScheme {
 
         let (input_slice, output_slice) = payload.split_at(write_len).ok_or(Error::new(EINVAL))?;
 
-        let mut nval_count = 0;
+        let mut immediate_count = 0;
         let mut output_remain = output_slice.into_wo()?;
 
         if write_len > 0 {
@@ -113,39 +113,37 @@ impl KernelScheme for EventScheme {
                     }
                 };
 
-                match queue.write(&[event], token) {
-                    Ok(_) => {
-                        processed += 1;
+                let flags = match queue.write(&[event], token) {
+                    Ok(_) => EventFlags::empty(),
+                    Err(Error { errno: EBADF }) => EventFlags::EVENT_NVAL,
+                    Err(Error { errno: ENODEV }) => EventFlags::EVENT_HUP,
+                    Err(Error { errno: EPERM }) => {
+                        event.flags & (EventFlags::EVENT_READ | EventFlags::EVENT_WRITE)
                     }
-                    Err(e) if e.errno == EBADF => {
-                        let nval_event = Event {
-                            id: event.id,
-                            flags: EventFlags::EVENT_NVAL,
-                            data: event.data,
-                        };
-
-                        let Some(chunk_wo) = output_remain.limit(size_of::<Event>()) else {
-                            subscribe_err = Some(Error::new(EFAULT));
-                            break;
-                        };
-                        if let Err(err) = unsafe { chunk_wo.copy_from_slice(&nval_event) } {
-                            subscribe_err = Some(err);
-                            break;
-                        }
-
-                        let Some(next_remain) = output_remain.advance(size_of::<Event>()) else {
-                            subscribe_err = Some(Error::new(EFAULT));
-                            break;
-                        };
-                        output_remain = next_remain;
-                        nval_count += 1;
-                        processed += 1;
-                    }
-                    Err(e) => {
-                        subscribe_err = Some(e);
+                    Err(err) => {
+                        subscribe_err = Some(err);
                         break;
                     }
+                };
+                if !flags.is_empty() {
+                    let ready = Event { flags, ..event };
+                    let Some(chunk_wo) = output_remain.limit(size_of::<Event>()) else {
+                        subscribe_err = Some(Error::new(EFAULT));
+                        break;
+                    };
+                    if let Err(err) = unsafe { chunk_wo.copy_from_slice(&ready) } {
+                        subscribe_err = Some(err);
+                        break;
+                    }
+
+                    let Some(next_remain) = output_remain.advance(size_of::<Event>()) else {
+                        subscribe_err = Some(Error::new(EFAULT));
+                        break;
+                    };
+                    output_remain = next_remain;
+                    immediate_count += 1;
                 }
+                processed += 1;
             }
 
             if let Some(err) = subscribe_err {
@@ -164,7 +162,7 @@ impl KernelScheme for EventScheme {
         }
 
         // nval must be reported immediately
-        let block = read_flags & O_NONBLOCK == 0 && nval_count == 0;
+        let block = read_flags & O_NONBLOCK == 0 && immediate_count == 0;
 
         let read_result = queue.read(output_remain, block, token);
 
@@ -185,7 +183,7 @@ impl KernelScheme for EventScheme {
             Err(Error { errno: EAGAIN }) => 0,
             Err(e) => return Err(e),
         };
-        Ok((nval_count * size_of::<Event>()) + bytes_read)
+        Ok((immediate_count * size_of::<Event>()) + bytes_read)
     }
 
     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {

@@ -29,7 +29,8 @@ enum {
     SUBSCRIBE_ROUNDS = 20,
     POLL_LEAK_ROUNDS = 50,
     DRAINED_EPOLL_ROUNDS = 20,
-    POLL_ERROR_ROUNDS = 10,
+    POLL_FILE_ROUNDS = 10,
+    PIPE_FILL_BYTES = 4096,
     PTY_RACE_ROUNDS = 200,
     DISPLAY_GUARD_ROUNDS = 20,
     DISPLAY_RACE_ROUNDS = 200,
@@ -529,12 +530,66 @@ static int case_epoll_arm_only_still_reported(void) {
 #endif
 }
 
-static int case_poll_error_leaks_subscription(void) {
+static int64_t monotonic_ms(void);
+
+static int case_poll_regular_file(void) {
     int reg_fd = open("/etc/os-release", O_RDONLY | O_CLOEXEC);
     CHECK(reg_fd >= 0);
 
+    int pipe_fd[2];
+    make_nb_pipe(pipe_fd);
+    const short both = POLLIN | POLLOUT;
+    struct pollfd file = { .fd = reg_fd, .events = both };
+    struct pollfd mixed[2] = {
+        { .fd = pipe_fd[0], .events = POLLIN },
+        { .fd = reg_fd, .events = both },
+    };
+    int alone = poll(&file, 1, -1);
+    int alone_errno = alone < 0 ? errno : 0;
+    int together = poll(mixed, 2, -1);
+    int together_errno = together < 0 ? errno : 0;
+    printf("event-readiness-probe: case poll-file alone=%d errno=%d file=%#x "
+           "mixed=%d errno=%d file=%#x pipe=%#x\n",
+           alone, alone_errno, file.revents, together, together_errno, mixed[1].revents, mixed[0].revents);
+    CHECK(alone == 1 && file.revents == both);
+    CHECK(together == 1 && mixed[1].revents == both && mixed[0].revents == 0);
+    mixed[0] = file;
+    mixed[1] = (struct pollfd){ .fd = pipe_fd[0], .events = POLLIN };
+    CHECK(poll(mixed, 2, -1) == 1 && mixed[0].revents == both && mixed[1].revents == 0);
+
+    uint8_t bytes[PIPE_FILL_BYTES] = {0};
+    int full = 0;
+    for (int i = 0; i < MAX_DRAIN_ITERS; i++) {
+        ssize_t n = write(pipe_fd[1], bytes, sizeof bytes);
+        if (n < 0 && errno == EAGAIN) {
+            full = 1;
+            break;
+        }
+        CHECK(n > 0 || (n < 0 && errno == EINTR));
+    }
+    CHECK(full);
+    CHECK(poll(mixed, 2, -1) == 2 && mixed[0].revents == both && mixed[1].revents == POLLIN);
+    CHECK(close(pipe_fd[0]) == 0 && close(pipe_fd[1]) == 0);
+    CHECK(poll(mixed, 2, -1) == 2 && mixed[0].revents == both && mixed[1].revents == POLLNVAL);
+
+    mixed[0].events = POLLIN;
+    mixed[1] = (struct pollfd){ .fd = reg_fd, .events = POLLOUT };
+    CHECK(poll(mixed, 2, -1) == 2 && mixed[0].revents == POLLIN && mixed[1].revents == POLLOUT);
+    file.events = POLLOUT;
+    CHECK(poll(&file, 1, 0) == 1 && file.revents == POLLOUT);
+    file.events = 0;
+    int64_t start = monotonic_ms();
+    CHECK(poll(&file, 1, IDLE_POLL_MS) == 0 && file.revents == 0);
+    CHECK(monotonic_ms() - start >= IDLE_POLL_MS - 1);
+
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    CHECK(ep >= 0);
+    struct epoll_event reg = { .events = EPOLLIN | EPOLLOUT };
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, reg_fd, &reg) == -1 && errno == EPERM);
+    CHECK(close(ep) == 0);
+
     int leaked = 0;
-    for (int i = 0; i < POLL_ERROR_ROUNDS; i++) {
+    for (int i = 0; i < POLL_FILE_ROUNDS; i++) {
         int pa[2];
         int pb[2];
         make_nb_pipe(pa);
@@ -546,9 +601,8 @@ static int case_poll_error_leaks_subscription(void) {
             { .fd = pa[0], .events = POLLIN, .revents = 0 },
             { .fd = reg_fd, .events = POLLIN, .revents = 0 },
         };
-        errno = 0;
-        int rc = poll(pair, 2, 0);
-        CHECK(rc >= 0 || errno == EPERM);
+        CHECK(poll(pair, 2, 0) == 2);
+        CHECK(pair[0].revents == POLLIN && pair[1].revents == POLLIN);
 
         CHECK(drain_nonblocking(pa[0]) == 1);
         write_byte(pa[1], 0x62);
@@ -573,8 +627,8 @@ static int case_poll_error_leaks_subscription(void) {
     }
 
     CHECK(close(reg_fd) == 0);
-    printf("event-readiness-probe: case poll-error-leaks-subscription leaked=%d/%d\n",
-           leaked, POLL_ERROR_ROUNDS);
+    printf("event-readiness-probe: case poll-file-subscription leaked=%d/%d\n",
+           leaked, POLL_FILE_ROUNDS);
     return leaked;
 }
 
@@ -2525,7 +2579,7 @@ int main(int argc, char **argv) {
     int c4t = case_epoll_drained_timerfd();
     int c5 = case_poll_subscribe_retrigger();
     int c6 = case_epoll_arm_only_still_reported();
-    int c7 = case_poll_error_leaks_subscription();
+    int c7 = case_poll_regular_file();
     int c8 = case_pty_subscribe_steals_post();
     int c9 = 0;
     int c10 = 0;

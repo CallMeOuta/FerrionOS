@@ -5,13 +5,14 @@ use std::ptr;
 
 use redox_scheme::scheme::{SchemeState, SchemeSync};
 use redox_scheme::{CallerCtx, OpenResult, RequestKind, Response, SignalBehavior, Socket};
-use syscall::error::{Error, Result, EACCES, EIO, ENOENT};
+use syscall::error::{Error, Result, EACCES, EIO, ENODEV, ENOENT};
 use syscall::flag::EventFlags;
 use syscall::schemev2::NewFdFlags;
 
 const ROOT_ID: usize = 1;
 const DEL_FAIL_ID: usize = 2;
 const MOD_FAIL_ID: usize = 3;
+const GONE_ID: usize = 4;
 const ROUNDS: usize = 10;
 const MAX_DRAIN: usize = 8;
 const MAX_SERVER_REQUESTS: usize = 4096;
@@ -54,6 +55,7 @@ impl SchemeSync for ProbeScheme {
         let number = match path {
             "del_fail" => DEL_FAIL_ID,
             "mod_fail" => MOD_FAIL_ID,
+            "gone" => GONE_ID,
             _ => return Err(Error::new(ENOENT)),
         };
         Ok(OpenResult::ThisScheme {
@@ -64,6 +66,7 @@ impl SchemeSync for ProbeScheme {
 
     fn fevent(&mut self, id: usize, flags: EventFlags, _ctx: &CallerCtx) -> Result<EventFlags> {
         match id {
+            GONE_ID => Err(Error::new(ENODEV)),
             DEL_FAIL_ID => {
                 if flags.is_empty() {
                     Err(Error::new(EIO))
@@ -266,6 +269,75 @@ fn run_s3_round(cap: usize) -> bool {
     queued_ok && restored_ok
 }
 
+fn check_poll(cap: usize) -> libredox::error::Result<bool> {
+    use libredox::Fd;
+    use syscall::{CallFlags, Event};
+
+    const SIZE: usize = mem::size_of::<Event>();
+    const MAX_INPUT_EVENTS: usize = 3;
+    const HUP_TIMEOUT_MS: i32 = 100;
+    let open = |path: &str| libredox::call::openat(cap, path, libc::O_RDWR, 0).map(Fd::new);
+    let gone = open("gone")?;
+    let mut pfd = libc::pollfd {
+        fd: gone.raw() as i32,
+        events: 0,
+        revents: 0,
+    };
+    let count = unsafe { libc::poll(&mut pfd, 1, HUP_TIMEOUT_MS) };
+    let hup = count == 1 && pfd.revents == libc::POLLHUP;
+
+    let queue = Fd::open("/scheme/event", libc::O_RDWR | libc::O_NONBLOCK, 0)?;
+    let file = Fd::open("/etc/os-release", libc::O_RDONLY, 0)?;
+    let live = open("del_fail")?;
+    let fail = open("mod_fail")?;
+    let regular = Event {
+        id: file.raw(),
+        flags: EventFlags::EVENT_READ,
+        data: 1,
+    };
+    let subscribed = Event {
+        id: live.raw(),
+        flags: EventFlags::EVENT_READ,
+        data: 2,
+    };
+    let fatal = Event {
+        id: fail.raw(),
+        flags: EventFlags::EVENT_WRITE,
+        data: 3,
+    };
+    let poll = |input: &[Event]| {
+        assert!(input.len() <= MAX_INPUT_EVENTS);
+        let mut payload = [0u8; (MAX_INPUT_EVENTS + 1) * SIZE];
+        let len = mem::size_of_val(input);
+        for (slot, event) in payload.chunks_exact_mut(SIZE).zip(input) {
+            slot.copy_from_slice(event);
+        }
+        let rc = syscall::call_rw(
+            queue.raw(),
+            &mut payload[..len + SIZE],
+            CallFlags::empty(),
+            &[0, len as u64, 0],
+        );
+        let mut output = Event::default();
+        output.copy_from_slice(&payload[len..len + SIZE]);
+        (rc, output)
+    };
+    let mut exact = true;
+    for input in [&[regular][..], &[regular, subscribed]] {
+        let (rc, output) = poll(input);
+        exact &= rc == Ok(SIZE) && output[..] == regular[..];
+    }
+    let mut rollback = true;
+    for flags in [EventFlags::EVENT_READ, EventFlags::empty()] {
+        let (rc, _) = poll(&[Event { flags, ..regular }, subscribed, fatal]);
+        rollback &= rc == Err(Error::new(EIO))
+            && trigger_server_event(live.raw() as i32)
+            && matches!(queue.read(&mut Event::default()), Err(e) if e.is_wouldblock());
+    }
+    println!("event-del-purge-probe: poll hup={hup} exact={exact} rollback={rollback}");
+    Ok(hup && exact && rollback)
+}
+
 fn client(cap: usize) -> ! {
     let mut s1_stale_failed = 0usize;
     let mut s1_reg_failed = 0usize;
@@ -287,12 +359,16 @@ fn client(cap: usize) -> ! {
         }
     }
 
+    let poll_ok = check_poll(cap).unwrap_or_else(|err| {
+        println!("event-del-purge-probe: poll setup failed {err}");
+        false
+    });
     unsafe { libc::close(cap as i32) };
 
     println!(
         "event-del-purge-probe: s1_stale={s1_stale_failed}/{ROUNDS} s1_reg={s1_reg_failed}/{ROUNDS} s3={s3_failed}/{ROUNDS}"
     );
-    if s1_stale_failed == 0 && s1_reg_failed == 0 && s3_failed == 0 {
+    if s1_stale_failed == 0 && s1_reg_failed == 0 && s3_failed == 0 && poll_ok {
         println!("event-del-purge-probe: PASS s1_stale=0/{ROUNDS} s1_reg=0/{ROUNDS} s3=0/{ROUNDS}");
         exit(0);
     }
