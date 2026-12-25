@@ -1,6 +1,6 @@
 [source]
-tar = "https://www.kernel.org/pub/software/scm/git/git-2.56.0.tar.xz"
-blake3 = "596b02fea3d67e2ca45208aabebc92d2c14e7f2827f82cba59a630d55eea0854"
+tar = "https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz"
+blake3 = "5e2bf88828f5eecf963b2df85fc5d7959025154879c1ace4787f4db3c4884125"
 
 [build]
 dependencies=[
