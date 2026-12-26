@@ -149,54 +149,24 @@ impl Allocator {
 
     /// Deallocate the given block, marking it "free" so that it can be re-used later.
     pub fn deallocate(&mut self, addr: BlockAddr) {
-        // When we deallocate, we check if block we're deallocating has a free sibling.
-        // If it does, we join the two to create one free block in the next (higher) level.
-        //
-        // We repeat this until we no longer have a sibling to join.
+        const MAX_LEVELS: usize = u64::BITS as usize;
         let mut index = addr.index();
-        let mut level = addr.level().0;
-        loop {
-            while level >= self.levels.len() {
-                self.levels.push(BTreeSet::new());
+        for level in addr.level().0..MAX_LEVELS {
+            if level >= self.levels.len() {
+                self.levels.resize_with(level + 1, BTreeSet::new);
             }
-
-            let level_size = 1 << level;
-            let next_size = level_size << 1;
-
-            let mut found = false;
-            // look at all free blocks in the current level...
-            for &level_index in self.levels[level].iter() {
-                #[cfg(feature = "sim-counters")]
-                crate::counters::update(|c| c.entries_scanned += 1);
-                // - the block we just freed aligns with the next largest block, and
-                // - the second block we're looking at is the right sibling of this block
-                if index % next_size == 0 && index + level_size == level_index {
-                    // "alloc" the next highest block, repeat deallocation process.
-                    self.levels[level].remove(&level_index);
-                    found = true;
-                    break;
-                // - the index of this block doesn't align with the next largest block, and
-                // - the block we're looking at is the left neighbor of this block
-                } else if level_index % next_size == 0 && level_index + level_size == index {
-                    // "alloc" the next highest block, repeat deallocation process.
-                    self.levels[level].remove(&level_index);
-                    index = level_index; // index moves to left block
-                    found = true;
-                    break;
-                }
-            }
-
-            // We couldn't find a higher block,
-            // deallocate this one and finish
-            if !found {
+            let size = 1u64 << level;
+            let buddy = index ^ size;
+            let aligned = index.is_multiple_of(size);
+            #[cfg(feature = "sim-counters")]
+            crate::counters::update(|c| c.buddy_lookups += u64::from(aligned));
+            if !aligned || !self.levels[level].remove(&buddy) {
                 self.levels[level].insert(index);
                 return;
             }
-
-            // repeat deallocation process on the
-            // higher-level block we just created.
-            level += 1;
+            index = index.min(buddy);
         }
+        unreachable!("free range exceeds the block address space");
     }
 }
 

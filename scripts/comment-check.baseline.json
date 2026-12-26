@@ -2468,7 +2468,7 @@
   "components/redoxfs/fuzz/.gitignore": 0,
   "components/redoxfs/fuzz/Cargo.toml": 0,
   "components/redoxfs/fuzz/fuzz_targets/fuse_fuzz_target.rs": 12,
-  "components/redoxfs/src/allocator.rs": 67,
+  "components/redoxfs/src/allocator.rs": 51,
   "components/redoxfs/src/archive.rs": 21,
   "components/redoxfs/src/bin/ar.rs": 0,
   "components/redoxfs/src/bin/clone.rs": 2,

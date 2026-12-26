@@ -8,7 +8,6 @@ pub struct Counters {
     pub cache_blocks: u64,
     pub disk_blocks: u64,
     pub bytes_decompressed: u64,
-    pub entries_scanned: u64,
     pub buddy_lookups: u64,
 }
 

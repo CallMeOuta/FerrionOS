@@ -30,14 +30,13 @@ fn measure<T>(fs: &mut Volume, name: &str, op: impl FnOnce(&mut Volume) -> Resul
         assert_eq!(c.entries_copied, entries as u64, "{name}");
     }
     println!(
-        "{name} {entries} {} {} {} {} {} {} {} {}",
+        "{name} {entries} {} {} {} {} {} {} {}",
         c.entries_copied,
         c.hash_calls,
         c.blocks_hashed,
         c.cache_blocks,
         c.disk_blocks,
         c.bytes_decompressed,
-        c.entries_scanned,
         c.buddy_lookups
     );
     Ok(result)
@@ -155,7 +154,7 @@ fn workload(fragmented: bool) -> Result<()> {
 }
 
 pub fn run() -> Result<()> {
-    println!("op entries copied hashes blocks_hashed cache disk decompressed scanned lookups");
+    println!("op entries copied hashes blocks_hashed cache disk decompressed lookups");
     for fragmented in [false, true] {
         println!("fragmented={fragmented}");
         workload(fragmented)?;
