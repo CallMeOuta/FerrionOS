@@ -1782,6 +1782,9 @@ impl UserScheme {
         let ctx = { context::current().read(token.token()).caller_ctx() };
 
         let mut sqe_flags = SqeFlags::empty();
+        if !WRITE && address.len() != 0 {
+            sqe_flags |= SqeFlags::PAYLOAD_READ_ONLY;
+        }
         let mut last_arg = 0;
         if fds.len() == 2 {
             sqe_flags |= SqeFlags::MULTIPLE_IDS;

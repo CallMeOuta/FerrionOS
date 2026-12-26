@@ -50,6 +50,8 @@ bitflags! {
         // If this flag is set, index 0 of Sqe's args stores the IDs buffer address,
         // and index 1 stores the IDs buffer length.
         const MULTIPLE_IDS = 1 << 1;
+
+        const PAYLOAD_READ_ONLY = 1 << 2;
     }
 }
 
