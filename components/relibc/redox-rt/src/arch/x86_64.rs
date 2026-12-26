@@ -504,7 +504,34 @@ __relibc_internal_sigentry_crit_second:
 
     // move saved RIP away from control, allowing arch_pre to save us if interrupted.
     mov rax, fs:[{tcb_sc_off} + {sc_saved_rip}]
+    lea rdx, [rip + __relibc_internal_sigentry_crit_first]
+    cmp rax, rdx
+    je 73f
+    lea rdx, [rip + __relibc_internal_excpentry_crit_first]
+    cmp rax, rdx
+    je 73f
+    lea rdx, [rip + __relibc_internal_sigentry_crit_second]
+    cmp rax, rdx
+    je 75f
+    lea rdx, [rip + __relibc_internal_sigentry_crit_third]
+    cmp rax, rdx
+    je 75f
+    lea rdx, [rip + __relibc_internal_sigentry_crit_fourth]
+    cmp rax, rdx
+    je 75f
+    lea rdx, [rip + __relibc_internal_excpentry_crit_second]
+    cmp rax, rdx
+    je 75f
+    jmp 74f
+
+73:
+    mov rdx, fs:[{tcb_sa_off} + {sa_tmp_rsp}]
+    mov rax, [rdx - 8]
+    mov rdx, [rdx]
+    mov fs:[{tcb_sa_off} + {sa_tmp_rsp}], rdx
+74:
     mov fs:[{tcb_sa_off} + {sa_tmp_rip}], rax
+75:
 
     // restore regs
     mov rax, fs:[{tcb_sa_off} + {sa_tmp_rax}]
