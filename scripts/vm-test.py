@@ -16249,6 +16249,18 @@ def test_init_reap(vm, args):
     return ok, note or "all ten PIDs disappeared, the nested owner collected its child, and the user's process count returned to baseline"
 
 
+def test_exit_waits(vm, args):
+    """Checks, as user, that a wait request made through a handle to a process is answered when that process exits or is killed (use --config desktop)."""
+    ok, note = user_probe(
+        vm,
+        args,
+        "exit-waits",
+        ("any-child", "one-child", "same-group", "one-group", "killed"),
+        timeout=120,
+    )
+    return ok, note or "all five waits were answered when their process ended"
+
+
 def test_syscall_flags(vm, args):
     """Logs in as `user` and runs syscall-flags-probe: a program's own flag settings cannot make the kernel fail across system calls, and the program gets its own flags back (use --config desktop)."""
     start = vm.mark()
@@ -17331,6 +17343,7 @@ TESTS["handle-charge"] = test_handle_charge
 TESTS["proc-handle-paths"] = test_proc_handle_paths
 TESTS["addrspace-release"] = test_addrspace_release
 TESTS["init-reap"] = test_init_reap
+TESTS["exit-waits"] = test_exit_waits
 TESTS["float-switch"] = test_float_switch
 TESTS["float-control"] = test_float_control
 TESTS["thread-regs"] = test_thread_regs

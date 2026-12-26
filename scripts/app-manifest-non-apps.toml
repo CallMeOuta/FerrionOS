@@ -75,6 +75,9 @@ reason = "In-OS test probe for pending signal preservation across exec."
 [non_app.exec-sig-probe]
 reason = "In-OS test probe for signal disposition and mask inheritance across dynamic and static exec."
 
+[non_app.exit-waits]
+reason = "In-OS test probe for the wait requests of exited processes."
+
 [non_app.extrautils]
 reason = "Base system utilities including tar and archive tools."
 

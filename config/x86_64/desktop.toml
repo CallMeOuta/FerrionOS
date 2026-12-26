@@ -107,6 +107,7 @@ rlimit-nofile-probe = {}
 handle-charge = "source"
 addrspace-release = "source"
 init-reap = "source"
+exit-waits = "source"
 float-switch = "source"
 float-control = "source"
 thread-regs-probe = "source"
