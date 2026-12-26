@@ -543,6 +543,8 @@ impl Pal for Sys {
         if matches!(r, Ok(0)) {
             HOLDS_PROCESS_LOCKS.store(false, Ordering::Relaxed);
             unsafe { crate::pthread::reset_after_fork(tid_guard) };
+            timer::reset_after_fork();
+            crate::header::unistd::alarm::reset_after_fork();
             poll::reset_after_fork();
         } else {
             drop(tid_guard);

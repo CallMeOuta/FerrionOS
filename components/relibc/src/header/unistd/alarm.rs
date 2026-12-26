@@ -22,6 +22,17 @@ unsafe impl Send for AlarmTimer {}
 /// ensure only one alarm is active at a time (POSIX requirement).
 static ALARM_TIMER: Mutex<Option<AlarmTimer>> = Mutex::new(None);
 
+pub(crate) fn reset_after_fork() {
+    if let Some(mut guard) = ALARM_TIMER.try_lock() {
+        *guard = None;
+    } else {
+        unsafe {
+            ALARM_TIMER.as_ptr().write(None);
+            ALARM_TIMER.manual_unlock();
+        }
+    }
+}
+
 /// Internal helper that arms/disarms the process-global alarm timer.
 /// Accepts a full timespec so sub-second timers (ualarm) can reuse this later.
 /// Returns the number of seconds remaining on the previous alarm (rounded up),

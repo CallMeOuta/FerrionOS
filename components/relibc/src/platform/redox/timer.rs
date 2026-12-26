@@ -24,6 +24,19 @@ use core::{
 
 pub(crate) static TIMERS: Mutex<BTreeMap<usize, RlctTimer>> = Mutex::new(BTreeMap::new());
 
+pub(crate) fn reset_after_fork() {
+    if let Some(mut guard) = TIMERS.try_lock() {
+        let old_timers = core::mem::take(&mut *guard);
+        drop(guard);
+        drop(old_timers);
+    } else {
+        unsafe {
+            TIMERS.as_ptr().write(BTreeMap::new());
+            TIMERS.manual_unlock();
+        }
+    }
+}
+
 static TIMER_ID: AtomicUsize = AtomicUsize::new(1);
 
 /// timer_t internal data, ABI unstable
@@ -97,31 +110,38 @@ pub extern "C" fn timer_routine(arg: *mut c_void) -> *mut c_void {
             break;
         }
 
-        let mut timers = TIMERS.lock();
-        let Some(timer_st) = timers.get_mut(&arg.addr()) else {
-            return ptr::null_mut();
-        };
-        if timer_version == timer_st.next_wake_version {
-            if timer_st.evp.sigev_notify == signal::SIGEV_THREAD {
-                if let Some(fun) = timer_st.evp.sigev_notify_function {
-                    fun(timer_st.evp.sigev_value);
+        let (callback, next_ok) = {
+            let mut timers = TIMERS.lock();
+            let Some(timer_st) = timers.get_mut(&arg.addr()) else {
+                return ptr::null_mut();
+            };
+            let mut callback = None;
+            if timer_version == timer_st.next_wake_version {
+                let evp = &timer_st.evp;
+                if evp.sigev_notify == signal::SIGEV_THREAD {
+                    callback = evp.sigev_notify_function.map(|fun| (fun, evp.sigev_value));
+                } else if evp.sigev_notify == signal::SIGEV_SIGNAL
+                    && Sys::sigqueue(timer_st.process_pid, evp.sigev_signo as _, evp.sigev_value)
+                        .is_err()
+                {
+                    break;
                 }
-            } else if timer_st.evp.sigev_notify == signal::SIGEV_SIGNAL
-                && Sys::sigqueue(
-                    timer_st.process_pid,
-                    timer_st.evp.sigev_signo as _,
-                    timer_st.evp.sigev_value,
-                )
-                .is_err()
-            {
+            }
+            let next_ok = timer_next_event(timer_st).is_ok();
+            timer_version = timer_st.next_wake_version;
+            (callback, next_ok)
+        };
+
+        if let Some((fun, value)) = callback {
+            fun(value);
+            if !TIMERS.lock().contains_key(&arg.addr()) {
                 break;
             }
         }
 
-        if timer_next_event(timer_st).is_err() {
+        if !next_ok {
             break;
         }
-        timer_version = timer_st.next_wake_version;
     }
     ptr::null_mut()
 }
