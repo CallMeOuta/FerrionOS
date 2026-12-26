@@ -15957,7 +15957,7 @@ def test_float_control(vm, args):
     """Checks, as user holding handles only to its own threads, that regs/float accepts and applies
     a legitimate MXCSR and refuses with EINVAL any MXCSR with bits the CPU does not define, for a
     thread blocked in a system call and for one stopped while running (use --config desktop)."""
-    return fp_fault_probe(vm, args, "float-control", ("valid", "blocked", "preempted"))
+    return fp_fault_probe(vm, args, "float-control", ("initial", "valid", "blocked", "preempted"))
 
 
 def test_init_reap(vm, args):

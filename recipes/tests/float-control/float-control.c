@@ -10,6 +10,8 @@
 
 
 #define ERRNO_CUTOFF ((size_t)-4096)
+#define THREAD_CALL_DISCARD_UNSTARTED 0x46450005ULL
+#define FCW_DEFAULT 0x037FU
 #define FX_SIZE 416
 #define MXCSR_OFFSET 24
 #define MXCSR_DEFAULT 0x1F80U
@@ -22,6 +24,8 @@ extern size_t redox_read_v1(size_t fd, uint8_t *buf, size_t len);
 extern size_t redox_write_v1(size_t fd, const uint8_t *buf, size_t len);
 extern size_t redox_close_v1(size_t fd);
 extern size_t redox_cur_thrfd_v0(void);
+extern size_t redox_cur_procfd_v0(void);
+extern size_t redox_sys_call_v0(size_t, uint8_t *, size_t, size_t, const uint64_t *, size_t);
 
 static const uint32_t BAD[] = {0xFFFFFFFFU, MXCSR_DEFAULT | 0x80000000U};
 
@@ -144,6 +148,40 @@ static int wake_blocked(pthread_t t)
     return 0;
 }
 
+static int case_initial(void)
+{
+    const uint64_t discard = THREAD_CALL_DISCARD_UNSTARTED;
+    size_t thread = redox_dup_v1(redox_cur_procfd_v0(), (const uint8_t *)"new-thread", 10);
+    if (is_err(thread)) {
+        printf("float-control: SETUP new-thread errno=%d\n", err_of(thread));
+        return 2;
+    }
+    uint8_t fx[FX_SIZE];
+    size_t fd = redox_dup_v1(thread, (const uint8_t *)"regs/float", 10);
+    size_t n = fd;
+    if (!is_err(fd)) {
+        n = redox_read_v1(fd, fx, sizeof fx);
+        (void)redox_close_v1(fd);
+    }
+    size_t r = redox_sys_call_v0(thread, NULL, 0, 0, &discard, 1);
+    (void)redox_close_v1(thread);
+    if (n != sizeof fx || is_err(r)) {
+        printf("float-control: SETUP initial read=%zd discard=%zd\n", (ssize_t)n, (ssize_t)r);
+        return 2;
+    }
+    uint16_t cw;
+    uint32_t mx;
+    memcpy(&cw, fx, sizeof cw);
+    memcpy(&mx, fx + MXCSR_OFFSET, sizeof mx);
+    printf("float-control: initial fcw=0x%x mxcsr=0x%x\n", (unsigned)cw, (unsigned)mx);
+    if (cw != FCW_DEFAULT || mx != MXCSR_DEFAULT) {
+        printf("float-control: FAIL initial\n");
+        return 1;
+    }
+    printf("float-control: pass initial\n");
+    return 0;
+}
+
 static int case_valid(void)
 {
     pthread_t t;
@@ -254,6 +292,7 @@ static const struct {
     const char *name;
     int (*run)(void);
 } CASES[] = {
+    {"initial", case_initial},
     {"valid", case_valid},
     {"blocked", case_blocked},
     {"preempted", case_preempted},
