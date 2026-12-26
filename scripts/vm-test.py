@@ -10579,6 +10579,37 @@ def test_key_slot_roll(args, out):
             return None, f"{cmd} produced no exit status; see {vm.out / transcript_name}"
         return int(status.group(1)), text
 
+    def delete_account(vm, uname, disk_pass, tag):
+        code, err = run_prompts(
+            vm,
+            f"userdel {uname}",
+            ((r"disk password or recovery key: ", disk_pass),),
+            r"root:.*# ",
+            f"{tag}-rc",
+            f"{tag}.txt",
+        )
+        if code != 0:
+            return f"userdel {uname} failed ({code}): {err}"
+        in_passwd = run_status(vm, f"grep '^{uname};' /etc/passwd")
+        in_slots = run_status(vm, f"grep ' {uname}$' /etc/unlock-slots")
+        if not refused(in_passwd) or not refused(in_slots):
+            return f"userdel {uname} left passwd ({in_passwd[0]}) or unlock-slots ({in_slots[0]})"
+        return None
+
+    def record_block_paths(vm):
+        _, context = run_status(vm, "cat /scheme/sys/context")
+        newest = max((int(pid) for pid in re.findall(r"(?m)^\s*(\d+)\s+\d+\s", context)), default=0)
+        return [f"/etc/.unlock-slots.tmp.{pid}" for pid in range(newest + 1, newest + 51)]
+
+    def on_paths(vm, command, paths):
+        for start in range(0, len(paths), 5):
+            run_status(vm, f"{command} " + " ".join(paths[start:start + 5]))
+
+    def holds_bytes(image, slot_bytes):
+        with image.open("rb") as disk_file:
+            with mmap.mmap(disk_file.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                return mm.find(slot_bytes) != -1
+
     def check_boot_budget(image, g0, label):
         _, g_start, _ = raw_header_info(image)
         delta = g_start - g0
@@ -10677,34 +10708,48 @@ def test_key_slot_roll(args, out):
                 "enroll3-rc",
                 "enroll3.txt",
             )
-            if code == 0:
-                return False, f"exhausted-fault passwd --enroll {third_user} succeeded unexpectedly: {err}"
+            if code is None or code == 0:
+                return False, f"exhausted-fault passwd --enroll {third_user} did not fail ({code}): {err}"
+            enroll_stopped = "Writing has stopped" in vm.text(0)
             _, slots_text = run_status(vm, "cat /etc/unlock-slots")
             match3 = re.search(rf"(?m)^(\d+) {third_user}$", slots_text)
             if not match3:
                 return False, f"exhausted-fault enroll left live slot for {third_user} unrecorded in /etc/unlock-slots: {slots_text!r}"
             third_slot = int(match3.group(1))
-            code_del3, err_del3 = run_prompts(
-                vm,
-                f"userdel {third_user}",
-                ((r"disk password or recovery key: ", inst_pass),),
-                r"root:.*# ",
-                "del3-rc",
-                "del3.txt",
-            )
-            if code_del3 != 0:
-                return False, f"userdel {third_user} after partial enroll failed ({code_del3}): {err_del3}"
-            st_pw3, _ = run_status(vm, f"grep '^{third_user};' /etc/passwd")
-            st_sl3, _ = run_status(vm, f"grep ' {third_user}$' /etc/unlock-slots")
-            if st_pw3 == 0 or st_sl3 == 0:
-                return False, f"userdel {third_user} left passwd ({st_pw3}) or unlock-slots ({st_sl3})"
+            third_slot_bytes = raw_key_slots(target)[third_slot]
+            if third_slot_bytes == bytes(48):
+                return False, f"slot {third_slot} of {third_user} is empty on disk after the exhausted fault"
+            if not enroll_stopped:
+                problem = delete_account(vm, third_user, inst_pass, "del3")
+                if problem:
+                    return False, f"after partial enroll: {problem}"
         finally:
             vm.close()
+        if enroll_stopped:
+            vm = boot_copy(args, out / "enroll-exhaust-recovery", [f"DISK={target}", f"EXTRA_DISK={extra}"])
+            try:
+                if not unlock(vm, inst_pass, 1, args.timeout) or not root_shell(vm, args.timeout * 2):
+                    return False, f"enroll-exhaust recovery did not reach root shell; see {vm.out}"
+                _, slots_text = run_status(vm, "cat /etc/unlock-slots")
+                match3_rec = re.search(rf"(?m)^(\d+) {third_user}$", slots_text)
+                if not match3_rec or int(match3_rec.group(1)) != third_slot:
+                    return False, (
+                        f"enroll-exhaust recovery missing recorded slot {third_slot} for {third_user} "
+                        f"in /etc/unlock-slots: {slots_text!r}"
+                    )
+                problem = delete_account(vm, third_user, inst_pass, "del3")
+                if problem:
+                    return False, f"after stopped-mount restart: {problem}"
+            finally:
+                vm.close()
         g_after = raw_header_info(target)[1]
         if raw_key_slots(target)[third_slot] != bytes(48):
             return False, f"slot {third_slot} not cleared after revoking partially enrolled {third_user}"
+        if holds_bytes(target, third_slot_bytes):
+            return False, f"removed slot {third_slot}'s old bytes remained in image after revoking {third_user}"
+        enroll_way = "mount-stopped, restarted" if enroll_stopped else "mount-writing"
         notes.append(
-            f"enroll-exhaust recorded+revoked (G0={g0}, G_start={g_start}, ring_slot={target_slot_idx}, G_after={g_after})"
+            f"enroll-exhaust [{enroll_way}] recorded+revoked (G0={g0}, G_start={g_start}, ring_slot={target_slot_idx}, G_after={g_after})"
         )
 
         g0 = raw_header_info(target)[1]
@@ -10743,25 +10788,83 @@ def test_key_slot_roll(args, out):
                 "passwd-chg-rc",
                 "passwd-chg.txt",
             )
-            if code_chg != 0:
-                return False, f"passwd did not save new login password on partial disk roll ({code_chg}): {err_chg}"
-            since = vm.mark()
-            vm.type("exit\n")
-            if not vm.wait_serial(r"login: ", args.timeout, since):
-                return False, f"no login prompt after passwd; see {vm.out}"
-            time.sleep(2)
-            since = vm.mark()
-            vm.type("user\n")
-            if not vm.wait_serial(r"(?i)password: ", 20, since):
-                return False, f"no password prompt verifying saved password; see {vm.out}"
-            vm.type(changed_pass + "\n")
-            if not vm.wait_serial(r"user:\S*\$ ", 20, since):
-                return False, f"new login password was rejected after partial disk roll; see {vm.out}"
+            if code_chg is None:
+                return False, f"passwd did not finish on partial disk roll: {err_chg}"
+            change_stopped = "Writing has stopped" in vm.text(0)
+            if not change_stopped:
+                if code_chg != 0:
+                    return False, f"passwd did not save new login password on partial disk roll ({code_chg}): {err_chg}"
+                since = vm.mark()
+                vm.type("exit\n")
+                if not vm.wait_serial(r"login: ", args.timeout, since):
+                    return False, f"no login prompt after passwd; see {vm.out}"
+                time.sleep(2)
+                since = vm.mark()
+                vm.type("user\n")
+                if not vm.wait_serial(r"(?i)password: ", 20, since):
+                    return False, f"no password prompt verifying saved password; see {vm.out}"
+                vm.type(changed_pass + "\n")
+                if not vm.wait_serial(r"user:\S*\$ ", 20, since):
+                    return False, f"new login password was rejected after partial disk roll; see {vm.out}"
         finally:
             vm.close()
+        if change_stopped:
+            vm = boot_copy(args, out / "change-exhaust-recovery", [f"DISK={target}", f"EXTRA_DISK={extra}"])
+            try:
+                if not unlock(vm, changed_pass, 1, args.timeout) or not root_shell(vm, args.timeout * 2):
+                    return False, f"change-exhaust recovery did not unlock with changed_pass or reach root shell; see {vm.out}"
+                if wait_session(vm, args.timeout, proc=session_proc) is None:
+                    return False, f"change-exhaust recovery did not start user session; see {vm.out}"
+                since = vm.mark()
+                vm.type("exit\n")
+                if not vm.wait_serial(r"login: ", args.timeout, since):
+                    return False, f"no login prompt in change-exhaust recovery; see {vm.out}"
+                time.sleep(2)
+                if code_chg != 0:
+                    since = vm.mark()
+                    vm.type("user\n")
+                    if not vm.wait_serial(r"(?i)password: ", 20, since):
+                        return False, f"no password prompt for old login password in change-exhaust recovery; see {vm.out}"
+                    vm.type(inst_pass + "\n")
+                    if not vm.wait_serial(r"user:\S*\$ ", 20, since):
+                        return False, f"old login password rejected before retry passwd in change-exhaust recovery; see {vm.out}"
+                    code_retry, err_retry = run_prompts(
+                        vm,
+                        "passwd",
+                        ((r"current password: ", inst_pass),
+                         (r"new password: ", changed_pass),
+                         (r"confirm password: ", changed_pass),
+                         (r"previous disk password: ", changed_pass)),
+                        r"user:\S*\$ ",
+                        "passwd-retry-rc",
+                        "passwd-retry.txt",
+                    )
+                    if code_retry != 0:
+                        return False, f"retry passwd after stopped-mount change failed ({code_retry}): {err_retry}"
+                    since = vm.mark()
+                    vm.type("exit\n")
+                    if not vm.wait_serial(r"login: ", args.timeout, since):
+                        return False, f"no login prompt after retry passwd; see {vm.out}"
+                    time.sleep(2)
+                since = vm.mark()
+                vm.type("user\n")
+                if not vm.wait_serial(r"(?i)password: ", 20, since):
+                    return False, f"no password prompt verifying changed_pass after recovery; see {vm.out}"
+                vm.type(changed_pass + "\n")
+                if not vm.wait_serial(r"user:\S*\$ ", 20, since):
+                    return False, f"new login password rejected after change-exhaust recovery; see {vm.out}"
+            finally:
+                vm.close()
         g_after = raw_header_info(target)[1]
+        change_way = (
+            "mount-stopped, restarted+retry-passwd"
+            if change_stopped and code_chg != 0
+            else "mount-stopped, restarted+verified"
+            if change_stopped
+            else "mount-writing"
+        )
         notes.append(
-            f"change-exhaust kept login+disk in step (G0={g0}, G_start={g_start}, ring_slot={target_slot_idx}, G_after={g_after})"
+            f"change-exhaust [{change_way}] kept login+disk in step (G0={g0}, G_start={g_start}, ring_slot={target_slot_idx}, G_after={g_after})"
         )
 
         g0 = raw_header_info(target)[1]
@@ -10795,10 +10898,8 @@ def test_key_slot_roll(args, out):
         g_after = raw_header_info(target)[1]
         if raw_key_slots(target)[second_slot] != bytes(48):
             return False, f"slot {second_slot} not cleared after transient-fault userdel"
-        with target.open("rb") as disk_file:
-            with mmap.mmap(disk_file.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-                if mm.find(second_slot_bytes) != -1:
-                    return False, f"removed slot {second_slot}'s old bytes remained in image after transient-fault userdel"
+        if holds_bytes(target, second_slot_bytes):
+            return False, f"removed slot {second_slot}'s old bytes remained in image after transient-fault userdel"
         notes.append(
             f"remove-transient cleared ring (G0={g0}, G_start={g_start}, ring_slot={target_slot_idx}, G_after={g_after})"
         )
@@ -10829,6 +10930,26 @@ def test_key_slot_roll(args, out):
                 )
                 if code_u != 0:
                     return False, f"stale-record-enroll: passwd {uname} failed ({code_u}): {err_u}"
+            block_paths = record_block_paths(vm)
+            on_paths(vm, "mkdir", block_paths)
+            g_blocked = raw_header_info(target)[1]
+            code_rb, err_rb = run_prompts(
+                vm,
+                f"passwd --enroll {stale_a}",
+                ((rf"password for {stale_a}: ", stale_a_pass),
+                 (r"disk password or recovery key: ", changed_pass)),
+                r"root:.*# ",
+                "enroll-blocked-rc",
+                "enroll-blocked.txt",
+            )
+            commits = raw_header_info(target)[1] - g_blocked
+            on_paths(vm, "rmdir", block_paths)
+            if code_rb is None or code_rb == 0 or "could not record disk slot" not in err_rb:
+                return False, f"blocked-record-enroll: passwd --enroll {stale_a} did not refuse ({code_rb}): {err_rb}"
+            if commits >= 256:
+                return False, f"blocked-record-enroll: the disk slot changed before its record ({commits} commits)"
+            notes.append(f"blocked-record-enroll left the key slots alone ({commits} commits)")
+
             code_ea, err_ea = run_prompts(
                 vm,
                 f"passwd --enroll {stale_a}",
@@ -10845,12 +10966,8 @@ def test_key_slot_roll(args, out):
             if not match_a:
                 return False, f"stale-record-enroll: {stale_a} missing from /etc/unlock-slots: {slots_a!r}"
             stale_a_slot = int(match_a.group(1))
-            _, ctx_out = run_status(vm, "cat /scheme/sys/context")
-            pids = [int(m) for m in re.findall(r"(?m)^\s*(\d+)\s+\d+\s", ctx_out)]
-            max_pid = max(pids) if pids else 0
-            block_paths = [f"/etc/.unlock-slots.tmp.{pid}" for pid in range(max_pid + 1, max_pid + 51)]
-            for start in range(0, len(block_paths), 5):
-                run_status(vm, "mkdir " + " ".join(block_paths[start:start + 5]))
+            block_paths = record_block_paths(vm)
+            on_paths(vm, "mkdir", block_paths)
             code_da_blk, err_da_blk = run_prompts(
                 vm,
                 f"userdel {stale_a}",
@@ -10859,8 +10976,7 @@ def test_key_slot_roll(args, out):
                 "del-a-blk-rc",
                 "del-a-blk.txt",
             )
-            for start in range(0, len(block_paths), 5):
-                run_status(vm, "rmdir " + " ".join(block_paths[start:start + 5]))
+            on_paths(vm, "rmdir", block_paths)
             if code_da_blk == 0:
                 return False, f"stale-record-enroll: blocked userdel {stale_a} succeeded unexpectedly: {err_da_blk}"
             code_eb, err_eb = run_prompts(
@@ -10888,22 +11004,64 @@ def test_key_slot_roll(args, out):
                     or not re.search(rf"(?m)^slot {stale_b_slot}: in use\b", out_ls)):
                 return False, (f"stale-record-enroll: unexpected live slots (stale_a={stale_a_slot}, "
                                f"stale_b={stale_b_slot}, rc={st_ls}): {out_ls!r}")
-            for uname in (stale_a, stale_b):
-                code_du, err_du = run_prompts(
-                    vm,
-                    f"userdel {uname}",
-                    ((r"disk password or recovery key: ", changed_pass),),
-                    r"root:.*# ",
-                    f"del-{uname}-rc",
-                    f"del-{uname}.txt",
-                )
-                if code_du != 0:
-                    return False, f"stale-record-enroll: cleanup userdel {uname} failed ({code_du}): {err_du}"
+            problem = delete_account(vm, stale_a, changed_pass, f"del-{stale_a}")
+            if problem:
+                return False, f"stale-record-enroll: cleanup {problem}"
             notes.append(f"stale-record-enroll skipped stale slot {stale_a_slot} and enrolled slot {stale_b_slot}")
         finally:
             vm.close()
-        if raw_key_slots(target)[stale_a_slot] != bytes(48) or raw_key_slots(target)[stale_b_slot] != bytes(48):
-            return False, f"stale-record-enroll: slots {stale_a_slot}/{stale_b_slot} not cleared after cleanup"
+        g0, slots = raw_header_info(target)[1:]
+        stale_b_bytes = slots[stale_b_slot]
+        if slots[stale_a_slot] != bytes(48) or stale_b_bytes == bytes(48):
+            return False, f"stale-record-enroll: slot {stale_a_slot} not cleared or slot {stale_b_slot} empty"
+
+        target_slot_idx = (g0 + 2 * boot_commit_limit) % 256
+        fault_sector = ring_sector + target_slot_idx * 8
+        cfg_remove_exhaust = scratch / "remove-exhaust.conf"
+        write_blkdebug_conf(cfg_remove_exhaust, fault_sector, 4)
+        vm = boot_blkdebug(args, out / "remove-exhaust", target, extra, disk_blk=cfg_remove_exhaust)
+        try:
+            if not unlock(vm, changed_pass, 1, args.timeout) or not root_shell(vm, args.timeout * 2):
+                return False, f"remove-exhaust did not reach root shell; see {vm.out}"
+            g_start, invalid = check_boot_budget(target, g0, "remove-exhaust")
+            if invalid:
+                return False, invalid
+            code_db, err_db = run_prompts(
+                vm,
+                f"userdel {stale_b}",
+                ((r"disk password or recovery key: ", changed_pass),),
+                r"root:.*# ",
+                "del-b-exhaust-rc",
+                "del-b-exhaust.txt",
+            )
+            if code_db is None or code_db == 0:
+                return False, f"exhausted-fault userdel {stale_b} did not fail ({code_db}): {err_db}"
+            if not holds_bytes(target, stale_b_bytes):
+                return False, f"remove-exhaust: no header kept slot {stale_b_slot}'s old bytes, so no partial removal was tested"
+            remove_stopped = "Writing has stopped" in vm.text(0)
+            if not remove_stopped:
+                problem = delete_account(vm, stale_b, changed_pass, "del-b-retry")
+                if problem:
+                    return False, f"retry after partial removal: {problem}"
+        finally:
+            vm.close()
+        if remove_stopped:
+            vm = boot_copy(args, out / "remove-exhaust-recovery", [f"DISK={target}", f"EXTRA_DISK={extra}"])
+            try:
+                if not unlock(vm, changed_pass, 1, args.timeout) or not root_shell(vm, args.timeout * 2):
+                    return False, f"remove-exhaust recovery did not reach root shell; see {vm.out}"
+                problem = delete_account(vm, stale_b, changed_pass, "del-b-retry")
+                if problem:
+                    return False, f"retry after stopped-mount restart: {problem}"
+            finally:
+                vm.close()
+        g_after = raw_header_info(target)[1]
+        if raw_key_slots(target)[stale_b_slot] != bytes(48) or holds_bytes(target, stale_b_bytes):
+            return False, f"slot {stale_b_slot}'s old bytes remained in image after retrying userdel {stale_b}"
+        remove_way = "mount-stopped, restarted" if remove_stopped else "mount-writing"
+        notes.append(
+            f"remove-exhaust [{remove_way}] retry cleared ring (G0={g0}, G_start={g_start}, ring_slot={target_slot_idx}, G_after={g_after})"
+        )
 
         for case_name, fault_count, expect_text, expect_cleared in (
             ("install-cleanup-ok", 4, "cleared slot 1", True),
