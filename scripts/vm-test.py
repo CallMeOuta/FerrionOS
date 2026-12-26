@@ -3655,6 +3655,12 @@ SIGCONT_DELIVERY_INFO_CASES = (
 )
 
 
+def test_signal_registers(vm, args):
+    """Checks that two threads keep their registers while another process sends standard and realtime signals."""
+    ok, note = user_probe(vm, args, "signal-registers", ("registers",), timeout=150)
+    return ok, note or "two readers kept their registers across standard and realtime signals"
+
+
 def test_spurious_sig(vm, args):
     """Checks that redox-rt's spurious-signal trampoline path does not cause spurious EINTR on restartable syscalls when another thread claims a process-directed signal."""
     if not root_shell(vm, args.timeout):
@@ -18330,6 +18336,7 @@ TESTS["daemon-continue"] = test_daemon_continue
 TESTS["relibc-signal-wait"] = test_relibc_signal_wait
 TESTS["sigcont-delivery"] = test_sigcont_delivery
 TESTS["spurious-sig"] = test_spurious_sig
+TESTS["signal-registers"] = test_signal_registers
 TESTS["firefox-js"] = test_firefox_js
 TESTS["fd-primitives"] = test_fd_primitives
 TESTS["foreign-call"] = test_foreign_call

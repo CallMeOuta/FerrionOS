@@ -113,6 +113,7 @@ sigkill-exit-probe = {}
 sigcont-probe = {}
 spawn-failure-probe = {}
 spurious-sig-probe = {}
+signal-registers = "source"
 tiocsctty-probe = {}
 pty-wake-probe = {}
 thread-exit-handles-probe = {}

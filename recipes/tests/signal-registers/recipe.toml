@@ -1,0 +1,12 @@
+[package]
+description = "Checks register values across process signals received by two threads"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie \
+    -o "${COOKBOOK_STAGE}/usr/bin/signal-registers" "${COOKBOOK_RECIPE}/signal-registers.c" \
+    "${COOKBOOK_RECIPE}/signal-registers.S" ${LDFLAGS} -lpthread
+"""

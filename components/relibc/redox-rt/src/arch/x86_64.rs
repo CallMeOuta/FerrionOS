@@ -238,10 +238,10 @@ asmfunction!(__relibc_internal_sigentry: ["
     and eax, edx
     bsf eax, eax
     jz 8f
-    lea rdi, [rip + {pctl} + {pctl_off_sender_infos}]
-    mov rdi, [rdi + rax * 8]
+    lea rdx, [rip + {pctl} + {pctl_off_sender_infos}]
+    mov rdx, [rdx + rax * 8]
     lock btr [rip + {pctl} + {pctl_off_pending}], eax
-    mov fs:[{tcb_sa_off} + {sa_tmp_id_inf}], rdi
+    mov fs:[{tcb_sa_off} + {sa_tmp_id_inf}], rdx
     jc 9f
 8:
     // Read second signal word - both process and thread simultaneously.
@@ -484,6 +484,12 @@ __relibc_internal_sigentry_crit_second:
     jmp qword ptr fs:[{tcb_sa_off} + {sa_tmp_rip}]
 7:
     // A spurious signal occurred. Signals are still disabled here, but will need to be re-enabled.
+
+    mov rdi, fs:[{tcb_sa_off} + {sa_tmp_rdi}]
+    mov rsi, fs:[{tcb_sa_off} + {sa_tmp_rsi}]
+    mov r8, fs:[{tcb_sa_off} + {sa_tmp_r8}]
+    mov r10, fs:[{tcb_sa_off} + {sa_tmp_r10}]
+    mov r12, fs:[{tcb_sa_off} + {sa_tmp_r12}]
 
     // restore flags
     mov rax, fs:[0] // load FS base

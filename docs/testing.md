@@ -53,7 +53,7 @@ Names are `scripts/vm-test.py` tests. They come on top of the check that proves 
 | Change | Also run |
 |---|---|
 | Any relibc code | `exec-handles`, `boot`, `shells` |
-| relibc signals | the row above, and `sigcont-delivery --config net-test` |
+| relibc signals | the row above, `signal-registers`, `spurious-sig`, and `sigcont-delivery --config net-test` |
 | Kernel event queue, epoll, poll, or a daemon's `fevent` | `event-readiness`, `event-del-purge`, `event-always-ready`, `event-readiness-flip` on virtio and venus, `epoll-shared-fd` |
 | The same, touching netstack, ptyd or signals | the row above, and `daemon-continue`, `blocked-wait`, `relibc-signal-wait`, `fd-primitives`, `net-lease` |
 | `syscall/futex.rs` in the kernel | `futex-exits`, `fork-wake`, and `hardened-malloc-hotpath` on an otherwise idle host |
