@@ -4103,6 +4103,10 @@ impl<'a> ProcScheme<'a> {
             if old_w1 != 0 {
                 new_ref.word[1].fetch_or(old_w1, Ordering::Release);
             }
+        } else {
+            for word in &thread.sig_ctrl.as_ref().unwrap().word {
+                word.fetch_and(!PENDING_WORD_MASK, Ordering::Release);
+            }
         }
         Ok(())
     }
@@ -4162,6 +4166,9 @@ impl<'a> ProcScheme<'a> {
                     }
                 }
             }
+        } else {
+            let new_ref = proc.sig_pctl.as_ref().unwrap();
+            new_ref.pending.store(0, Ordering::Release);
         }
         Ok(())
     }
