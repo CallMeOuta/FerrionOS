@@ -1913,7 +1913,7 @@ def test_stdio_unbuffered(vm, args):
 
 def test_stdio_pushback(vm, args):
     """Checks pushed-back bytes, stream flags and closing standard input after getline (use --config desktop)."""
-    passes = ("stdin-close", "peek-fgets", "peek-getline", "only-byte", "read-only", "write-only", "lifo")
+    passes = ("stdin-close", "peek-fgets", "peek-getline", "only-byte", "read-only", "write-only", "lifo", "seek")
     ok, note = user_probe(vm, args, "stdio-pushback", passes)
     return ok, note or f"all {len(passes)} stream pushback cases passed"
 

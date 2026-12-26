@@ -123,6 +123,13 @@ int main(void)
     free(line);
 
     report("lifo", order());
+
+    char path[] = "stdio-pushback-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0 || unlink(path) || write(fd, "abcd", 4) != 4 || lseek(fd, 0, SEEK_SET) ||
+        !(f = fdopen(fd, "r"))) setup_error();
+    report("seek", finish(f, getc(f) == 'a' && ungetc('a', f) == 'a' &&
+           fseek(f, 2, SEEK_CUR) == 0 && ftell(f) == 2 && getc(f) == 'c'));
     if (!failed) puts("stdio-pushback: PASS");
     return failed;
 }

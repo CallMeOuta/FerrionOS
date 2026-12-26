@@ -879,7 +879,12 @@ pub unsafe fn fseek_locked(stream: &mut FILE, mut off: off_t, whence: c_int) -> 
     if whence == SEEK_CUR {
         // Since it's a buffered writer, our actual cursor isn't where the user
         // thinks
-        off -= (stream.read_size - stream.read_pos) as off_t;
+        let unread = stream.read_size - stream.read_pos + stream.unget.len();
+        let Some(adjusted) = off.checked_sub(unread as off_t) else {
+            ERRNO.set(errno::EINVAL);
+            return -1;
+        };
+        off = adjusted;
     }
 
     // Flush write buffer before seek
