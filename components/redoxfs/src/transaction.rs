@@ -332,15 +332,23 @@ impl<'a, D: Disk> Transaction<'a, D> {
             assert!(self.header_changed);
             assert!(!self.fs.access.is_read_only(), "write_at under ReadOnly");
 
-            let written = unsafe { self.fs.disk.write_at_batched(&batch)? };
-            if written != expected_written {
-                // Wrote wrong number of bytes
-                #[cfg(feature = "log")]
-                log::error!("SYNC WRITE_CACHE: WRONG NUMBER OF BYTES");
-                return Err(Error::new(EIO));
-            }
-            if barriers == Barriers::EveryCommit {
-                self.fs.disk.flush()?;
+            let written = unsafe { self.fs.disk.write_at_batched(&batch) };
+            let stored = match written {
+                Ok(count) if count != expected_written => {
+                    // Wrote wrong number of bytes
+                    #[cfg(feature = "log")]
+                    log::error!("SYNC WRITE_CACHE: WRONG NUMBER OF BYTES");
+                    Err(Error::new(EIO))
+                }
+                Ok(_) if barriers == Barriers::EveryCommit => self.fs.disk.flush(),
+                Ok(_) => Ok(()),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = stored {
+                for (addr, raw) in self.write_cache.iter_mut() {
+                    self.fs.decrypt(raw, *addr);
+                }
+                return Err(err);
             }
         }
         self.write_cache.clear();

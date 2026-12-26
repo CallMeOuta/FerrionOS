@@ -4,7 +4,9 @@ pub mod disk;
 pub mod rng;
 
 use disk::{BLOCK, Durability, Event, SECTOR, SimDisk, View};
-use redoxfs::{Access, Disk, DiskCache, FileSystem, HEADER_RING, Node, TreePtr};
+use redoxfs::{
+    ALLOC_GC_THRESHOLD, Access, Disk, DiskCache, FileSystem, HEADER_RING, Node, TreePtr,
+};
 use rng::{Rng, seed_entropy};
 use std::{cell::RefCell, rc::Rc};
 use syscall::error::{EIO, Error, Result};
@@ -25,6 +27,7 @@ enum Fault {
     ShortBlock,
     Slots,
     Synced,
+    Retried,
 }
 
 struct Medium {
@@ -98,7 +101,9 @@ impl Disk for Medium {
         }
         let fails = match self.fault {
             Fault::Write | Fault::Short | Fault::Slots => header,
-            Fault::ShortBlock => self.armed && !self.failed && !header && self.headers == 0,
+            Fault::ShortBlock | Fault::Retried => {
+                self.armed && !self.failed && !header && self.headers == 0
+            }
             Fault::Synced => self.armed && !self.failed && !header && self.headers == 1,
             Fault::Flush | Fault::PersistentFlush => false,
         };
@@ -214,6 +219,7 @@ fn carries_on(seed: u64, password: Option<&[u8]>, fault: Fault, stats: &mut Stat
         .zip(bytes.iter().map(|bytes| bytes.as_slice()))
         .collect();
     add(&mut fs, files[0].0, files[0].1)?;
+    let generation = fs.header.generation();
     disk.0.borrow_mut().armed = true;
     let failed = fs.tx(|tx| {
         if fault == Fault::Slots {
@@ -224,11 +230,24 @@ fn carries_on(seed: u64, password: Option<&[u8]>, fault: Fault, stats: &mut Stat
             .create_node(TreePtr::root(), files[1].0, MODE, NOW, 0)?
             .ptr();
         tx.write_node(file, 0, files[1].1, NOW, 0)?;
+        if fault == Fault::Retried {
+            assert_eq!(tx.sync(false).err().unwrap().errno, EIO);
+            return tx.sync(false).map(|_| ());
+        }
         tx.sync(false)?;
         tx.write_node(file, 0, files[2].1, NOW + 1, 0).map(|_| ())
     });
-    let mut ok = failed.is_err_and(|err| err.errno == EIO) && disk.0.borrow().failed;
-    let old = if fault == Fault::Synced { 2 } else { 1 };
+    let mut ok = disk.0.borrow().failed;
+    ok &= match failed {
+        Ok(()) => fault == Fault::Retried,
+        Err(err) => fault != Fault::Retried && err.errno == EIO,
+    };
+    let old = if matches!(fault, Fault::Synced | Fault::Retried) {
+        2
+    } else {
+        1
+    };
+    ok &= fs.header.generation() == generation + old as u64 - 1;
     ok &= !fs.access.is_read_only() && contents(&mut fs, &files[..old])?;
     let media = disk.media();
     disk.record();
@@ -259,6 +278,12 @@ fn run(seed: u64, password: Option<&[u8]>, fault: Fault, stats: &mut Stats) -> R
     rng.fill(&mut older);
     rng.fill(&mut newer);
     let ptr = add(&mut fs, "older", &older)?;
+    while seed % 4 < 2 && fs.header.generation() < ALLOC_GC_THRESHOLD {
+        fs.tx(|tx| {
+            tx.header_changed = true;
+            Ok(())
+        })?;
+    }
     let generation = fs.header.generation();
     let files = [("older", older.as_slice()), ("newer", newer.as_slice())];
     disk.0.borrow_mut().armed = true;
@@ -347,6 +372,7 @@ fn main() {
             Fault::ShortBlock,
             Fault::Slots,
             Fault::Synced,
+            Fault::Retried,
         ] {
             let mut total = Stats::default();
             std::thread::scope(|scope| {
@@ -356,9 +382,10 @@ fn main() {
                         let mut stats = Stats::default();
                         for seed in (first + offset..end).step_by(WORKERS as usize) {
                             match fault {
-                                Fault::ShortBlock | Fault::Slots | Fault::Synced => {
-                                    carries_on(seed, password, fault, &mut stats)
-                                }
+                                Fault::ShortBlock
+                                | Fault::Slots
+                                | Fault::Synced
+                                | Fault::Retried => carries_on(seed, password, fault, &mut stats),
                                 _ => run(seed, password, fault, &mut stats),
                             }
                             .unwrap();
