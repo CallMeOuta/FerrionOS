@@ -84,6 +84,7 @@ pub struct MapStats {
 
 struct Workload {
     fs: FileSystem<SimDisk>,
+    committed: (u64, Vec<BTreeSet<u64>>),
     cache: PageCache<HeapPages>,
     files: Vec<Option<File>>,
     names: [Option<usize>; NAMES],
@@ -121,6 +122,7 @@ impl Workload {
             FileSystem::create(disk, None, START.0, START.1).map_err(|err| errno("mkfs", err))?;
         Ok(Workload {
             fs,
+            committed: (0, Vec::new()),
             cache: PageCache::new(),
             files: (0..MAX_FILES).map(|_| None).collect(),
             names: [None; NAMES],
@@ -152,6 +154,10 @@ impl Workload {
             self.fs
                 .disk
                 .arm_write_error(rng.range(1, MAX_FAILING_WRITE));
+            self.committed = (
+                self.fs.header.generation(),
+                self.fs.allocator().levels().clone(),
+            );
         }
         self.fs.disk.write_errors
     }
@@ -170,6 +176,11 @@ impl Workload {
         match (result, failed) {
             (Err(_), true) => {
                 self.stats.failed_commits += 1;
+                if self.fs.header.generation() != self.committed.0
+                    || self.fs.allocator().levels() != &self.committed.1
+                {
+                    return Err(format!("{what} failed and changed the free table"));
+                }
                 Ok(true)
             }
             (Err(err), false) => Err(errno(what, err.clone())),

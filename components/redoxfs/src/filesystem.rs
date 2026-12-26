@@ -376,9 +376,9 @@ impl<D: Disk> FileSystem<D> {
             tx.header.tree = tx.write_block(tree)?;
             tx.header.alloc = tx.write_block(alloc)?;
             tx.header_changed = true;
+            let allocator = tx.allocator_mut();
             for index in HEADER_RING + 4..fs_blocks {
-                tx.allocator
-                    .deallocate(BlockAddr::new(index, BlockMeta::default()));
+                allocator.deallocate(BlockAddr::new(index, BlockMeta::default()));
             }
 
             let mut root = BlockData::new(

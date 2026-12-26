@@ -69,7 +69,7 @@ pub struct Transaction<'a, D: Disk> {
     pub header: Header,
     //TODO: make private
     pub header_changed: bool,
-    pub(crate) allocator: Allocator,
+    allocator: Option<Allocator>,
     allocator_log: VecDeque<AllocEntry>,
     deallocate: Vec<BlockAddr>,
     pub(crate) write_cache: BTreeMap<BlockAddr, Vec<u8>>,
@@ -78,16 +78,24 @@ pub struct Transaction<'a, D: Disk> {
 impl<'a, D: Disk> Transaction<'a, D> {
     pub(crate) fn new(fs: &'a mut FileSystem<D>) -> Self {
         let header = fs.header;
-        let allocator = fs.allocator.clone();
         Self {
             fs,
             header,
             header_changed: false,
-            allocator,
+            allocator: None,
             allocator_log: VecDeque::new(),
             deallocate: Vec::new(),
             write_cache: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn allocator(&self) -> &Allocator {
+        self.allocator.as_ref().unwrap_or(self.fs.allocator())
+    }
+
+    pub(crate) fn allocator_mut(&mut self) -> &mut Allocator {
+        self.allocator
+            .get_or_insert_with(|| self.fs.allocator.clone())
     }
 
     fn has_changes(&self) -> bool {
@@ -108,12 +116,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
                 }
                 Ok(())
             }
-            Access::ReadWrite { .. } => {
-                self.sync_inner(squash)?;
-                self.fs.header = self.header;
-                self.fs.allocator = self.allocator;
-                Ok(())
-            }
+            Access::ReadWrite { .. } => self.sync(squash).map(|_| ()),
         }
     }
 
@@ -130,14 +133,11 @@ impl<'a, D: Disk> Transaction<'a, D> {
         meta: BlockMeta,
     ) -> Result<BlockAddr> {
         self.fs.check_io()?;
-        match self.allocator.allocate(meta) {
-            Some(addr) => {
-                self.allocator_log.push_back(AllocEntry::allocate(addr));
-                ctx.allocate(addr);
-                Ok(addr)
-            }
-            None => Err(Error::new(ENOSPC)),
-        }
+        let free = self.allocator().find_free(meta).ok_or(Error::new(ENOSPC))?;
+        let addr = self.allocator_mut().take_free(meta, free);
+        self.allocator_log.push_back(AllocEntry::allocate(addr));
+        ctx.allocate(addr);
+        Ok(addr)
     }
 
     /// Deallocate the given block.
@@ -163,7 +163,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
         if found {
             // Deallocate immediately since it is an allocation that was not needed
-            self.allocator.deallocate(addr);
+            self.allocator_mut().deallocate(addr);
         } else {
             // Deallocate later when syncing filesystem, to avoid re-use
             self.deallocate.push(addr);
@@ -195,13 +195,14 @@ impl<'a, D: Disk> Transaction<'a, D> {
     /// This rebuild can be forced by setting `force_squash` to `true`.
     fn sync_allocator(&mut self, force_squash: bool) -> Result<bool> {
         let mut prev_ptr = BlockPtr::default();
+        let allocator = self.allocator.as_ref().unwrap_or(self.fs.allocator());
         let should_gc = self.header.generation() % ALLOC_GC_THRESHOLD == 0
             && self.header.generation() >= ALLOC_GC_THRESHOLD
-            && self.allocator.free() > 0;
+            && allocator.free() > 0;
         if force_squash || should_gc {
             // Clear and rebuild alloc log
             self.allocator_log.clear();
-            let levels = self.allocator.levels();
+            let levels = allocator.levels();
             for level in (0..levels.len()).rev() {
                 let count = (1 << level) as i64;
                 'indexs: for &index in levels[level].iter() {
@@ -262,7 +263,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         // De-allocate old blocks (after allocation to prevent re-use)
         //TODO: optimize allocator log in memory
         while let Some(addr) = self.deallocate.pop() {
-            self.allocator.deallocate(addr);
+            self.allocator_mut().deallocate(addr);
             self.allocator_log.push_back(AllocEntry::deallocate(addr));
         }
 
@@ -290,7 +291,9 @@ impl<'a, D: Disk> Transaction<'a, D> {
         let changed = self.sync_inner(force_squash)?;
         if changed {
             self.fs.header = self.header;
-            self.fs.allocator = self.allocator.clone();
+            if let Some(allocator) = self.allocator.take() {
+                self.fs.allocator = allocator;
+            }
         }
         Ok(changed)
     }

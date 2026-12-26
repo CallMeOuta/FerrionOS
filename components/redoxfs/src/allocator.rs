@@ -68,6 +68,11 @@ impl Allocator {
     /// Find a free block of the given level, mark it as "used", and return its address.
     /// Returns [`None`] if there are no free blocks with this level.
     pub fn allocate(&mut self, meta: BlockMeta) -> Option<BlockAddr> {
+        let free = self.find_free(meta)?;
+        Some(self.take_free(meta, free))
+    }
+
+    pub(crate) fn find_free(&self, meta: BlockMeta) -> Option<(usize, u64)> {
         // First, find the lowest level with a free block
         let mut free_opt = None;
         {
@@ -87,17 +92,22 @@ impl Allocator {
             }
         }
 
+        free_opt
+    }
+
+    pub(crate) fn take_free(&mut self, meta: BlockMeta, free: (usize, u64)) -> BlockAddr {
         // If a free block was found, split it until we find a usable block of the right level.
         // The left side of the split block is kept free, and the right side is allocated.
-        let (mut level, index) = free_opt?;
-        self.levels[level].remove(&index);
+        let (mut level, index) = free;
+        assert!(level >= meta.level.0);
+        assert!(self.levels[level].remove(&index));
         while level > meta.level.0 {
             level -= 1;
             let level_size = 1 << level;
             self.levels[level].insert(index + level_size);
         }
 
-        Some(unsafe { BlockAddr::new(index, meta) })
+        unsafe { BlockAddr::new(index, meta) }
     }
 
     /// Try to allocate the exact block specified, making all necessary splits.

@@ -2,7 +2,7 @@ use crate::{BLOCK_SIZE, Disk, FileSystem, Node, Transaction, TreePtr};
 
 fn tx_progress<D: Disk, F: FnMut(u64)>(tx: &mut Transaction<D>, progress: &mut F) {
     let size = tx.header.size();
-    let free = tx.allocator.free() * BLOCK_SIZE;
+    let free = tx.allocator().free() * BLOCK_SIZE;
     progress(size - free);
 }
 

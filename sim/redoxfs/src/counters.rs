@@ -20,9 +20,15 @@ fn measure<T>(fs: &mut Volume, name: &str, op: impl FnOnce(&mut Volume) -> Resul
         .iter()
         .map(|level| level.len())
         .sum();
+    let generation = fs.header.generation();
     counters::take();
     let result = op(fs)?;
     let c = counters::take();
+    if generation == fs.header.generation() {
+        assert_eq!(c.entries_copied, 0, "{name}");
+    } else {
+        assert_eq!(c.entries_copied, entries as u64, "{name}");
+    }
     println!(
         "{name} {entries} {} {} {} {} {} {} {} {}",
         c.entries_copied,
