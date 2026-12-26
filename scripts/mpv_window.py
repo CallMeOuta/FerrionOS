@@ -647,7 +647,7 @@ def run_single_clip(
                 vm.type(f"bash -c '{line}; echo mw-end-{tag}-$((40+2))-$?'\n")
                 found = vm.wait_serial(rf"(?s)\n(.*)mw-end-{tag}-42-(\d+)", timeout, since)
                 if not found:
-                    timed_out = True
+                    timed_out = vm.no_answer(line, timeout)
                     return None, vm.text(since)
                 return int(found.group(2)), found.group(1)
 

@@ -702,6 +702,7 @@ class VM:
             self.typing = threading.Lock()
             self._cmd_seq = 0
             self.console_desynced = None
+            self.answers_missed = False
             self.reader = threading.Thread(target=self._read_serial, daemon=True)
             self._stack.callback(self._join_reader)
             self._stack.callback(self._close_sockets)
@@ -827,6 +828,13 @@ class VM:
     def mark(self):
         with self.lock:
             return len(self.serial)
+
+    def no_answer(self, line, limit):
+        if not self.answers_missed:
+            self.answers_missed = True
+            command = " ".join(line.split())[:NO_ANSWER_COMMAND_CHARS]
+            NO_ANSWERS.append(f"guest did not answer `{command}` (limit {limit}s), see {self.out / 'serial.log'}")
+        return True
 
     def _next_cmd_seq(self):
         if self.console_desynced is not None:
@@ -2054,6 +2062,8 @@ def test_exec_handles(vm, args):
 
 KERNEL_FAULT_RE = re.compile(r"(?m)^CS:[ \t]+0000000000000008[ \t]*\r?$|KERNEL PANIC: |Double fault[ \t]*\r?$")
 KERNEL_FAULTS = []
+NO_ANSWERS = []
+NO_ANSWER_COMMAND_CHARS = 160
 FIRMWARE_RUNS = []
 
 
@@ -5683,7 +5693,7 @@ def test_lockdown(vm, args):
         vm.type(f"{line}; echo {tag}-$((40+2))\n")
         found = vm.wait_serial(rf"(?s)\n(.*){re.escape(tag)}-42", timeout, since)
         if not found:
-            timed_out = True
+            timed_out = vm.no_answer(line, timeout)
             return None
         return found.group(1)
 
@@ -6290,7 +6300,7 @@ def test_firefox_headless(vm, args):
         found = vm.wait_serial(rf"(?s)\n(.*?){tag}-42=(\d+)\s", timeout, since)
         if found:
             return int(found.group(2)), found.group(1)
-        timed_out = True
+        timed_out = vm.no_answer(line, timeout)
         return None, vm.text(since).partition("\n")[2]
 
     def png_pixels(data):
@@ -6522,7 +6532,7 @@ def test_firefox_js(vm, args):
         found = vm.wait_serial(rf"(?s)\n(.*?){tag}-42=(\d+)\s", timeout, since)
         if found:
             return int(found.group(2)), found.group(1)
-        timed_out = True
+        timed_out = vm.no_answer(line, timeout)
         return None, vm.text(since)
 
     def shell_back():
@@ -6764,7 +6774,7 @@ def test_firefox_cjk(vm, args):
         found = vm.wait_serial(rf"(?s)\n(.*?){tag}-42=(\d+)\s", timeout, since)
         if found:
             return int(found.group(2)), found.group(1)
-        timed_out = True
+        timed_out = vm.no_answer(line, timeout)
         return None, vm.text(since)
 
     directory = "/tmp/firefox-cjk"
@@ -6940,7 +6950,7 @@ def test_firefox_window(vm, args):
         found = vm.wait_serial(rf"(?s)\n(.*?){tag}-42=(\d+)\s", timeout, since)
         if found:
             return int(found.group(2)), found.group(1)
-        timed_out = True
+        timed_out = vm.no_answer(line, timeout)
         return None, vm.text(since)
 
     def keys(text):
@@ -8430,7 +8440,7 @@ def ferrion_cli_checks(vm, args, port, seen):
         found = vm.wait_serial(rf"(?s)\n(.*?){tag}-42=(\d+)\s", timeout, since)
         if found:
             return int(found.group(2)), found.group(1)
-        timed_out = True
+        timed_out = vm.no_answer(line, timeout)
         return None, vm.text(since)
 
     def check_json(command, timeout=60, expect=0):
@@ -8528,7 +8538,7 @@ def test_ops_table(vm, args):
         found = vm.wait_serial(rf"(?s)\n(.*?){tag}-42=(\d+)\s", timeout, since)
         if found:
             return int(found.group(2)), found.group(1)
-        timed_out = True
+        timed_out = vm.no_answer(line, timeout)
         return None, vm.text(since)
 
     def check_json(command, expected_command, expect=0):
@@ -19331,6 +19341,7 @@ def main():
             make = ()
             run_args = args
             KERNEL_FAULTS.clear()
+            NO_ANSWERS.clear()
             FIRMWARE_RUNS.clear()
             if name in ("gpu-context", "gpu-submit"):
                 if not any(assignment.startswith("gpu=") for assignment in args.make):
@@ -19418,6 +19429,8 @@ def main():
             if KERNEL_FAULTS and verdict != "INTERRUPTED":
                 verdict = "FAIL"
                 note = f"kernel fault on serial ({'; '.join(KERNEL_FAULTS)}); {note}"
+            if NO_ANSWERS and verdict != "PASS":
+                note = f"{'; '.join(NO_ANSWERS)}; {note}"
             host["load_average"] = [round(load, 2) for load in os.getloadavg()]
             host["qemu_priority"] = vm.priority if vm is not None else None
             failures += verdict == "FAIL"
