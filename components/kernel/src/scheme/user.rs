@@ -41,6 +41,7 @@ use crate::{
 use super::{CallerCtx, FileHandle, KernelScheme, OpenResult};
 
 const MAX_USER_SCHEME_INFLIGHT: usize = 4096;
+const MAX_LENT_BYTES: usize = 1 << 30;
 
 enum StateEntry {
     Vacant(usize),
@@ -848,6 +849,10 @@ impl UserInner {
                     addrsp: Some(dst_space_lock),
                 },
             });
+        }
+
+        if user_buf.len() > MAX_LENT_BYTES {
+            return Err(Error::new(EMSGSIZE));
         }
 
         let (src_page, page_count, offset) = page_range_containing(user_buf.addr(), user_buf.len());
@@ -2271,6 +2276,9 @@ impl KernelScheme for UserScheme {
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         let ctx = { context::current().read(token.token()).caller_ctx() };
+        let buf = buf
+            .limit(core::cmp::min(buf.len(), MAX_LENT_BYTES))
+            .ok_or(Error::new(EFAULT))?;
 
         let mut address = self.inner.capture_user(buf, token)?;
         let result = self
@@ -2306,6 +2314,9 @@ impl KernelScheme for UserScheme {
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         let ctx = { context::current().read(token.token()).caller_ctx() };
+        let buf = buf
+            .limit(core::cmp::min(buf.len(), MAX_LENT_BYTES))
+            .ok_or(Error::new(EFAULT))?;
 
         let mut address = self.inner.capture_user(buf, token)?;
         let result = self
