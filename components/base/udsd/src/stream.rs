@@ -59,7 +59,7 @@ impl Connection {
         options: BTreeSet<i32>,
     ) -> Result<usize> {
         let mut name: Option<String> = None;
-        let mut payload_buffer: Vec<u8> = Vec::with_capacity(iov_size);
+        let mut payload_buffer: Vec<u8> = Vec::new();
         let mut ancillary_data_buffer: VecDeque<AncillaryData> = VecDeque::new();
         let mut total_copied_len = 0;
         let mut user_buf_offset = 0;
