@@ -1439,17 +1439,11 @@ pub fn create_set_addr_space_buf_for_fork(
 /// descriptors from other schemes are reobtained with `dup`, and grants referencing such file
 /// descriptors are reobtained through `fmap`. Other mappings are kept but duplicated using CoW.
 pub fn fork_impl(args: &ForkArgs<'_>) -> Result<usize> {
-    let old_mask = crate::signal::get_sigmask()?;
-    let pid = unsafe {
+    unsafe {
         Error::demux(__relibc_internal_fork_wrapper(
             core::ptr::from_ref::<ForkArgs>(args) as usize,
-        ))?
-    };
-
-    if pid == 0 {
-        crate::signal::set_sigmask(Some(old_mask), None)?;
+        ))
     }
-    Ok(pid)
 }
 
 pub enum ForkArgs<'a> {

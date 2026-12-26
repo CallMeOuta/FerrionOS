@@ -396,6 +396,8 @@ unsafe fn child_hook_common(args: ChildHookCommonArgs) {
     drop(old_thr_fd);
 
     drop(old_filetable_fd);
+
+    unsafe { crate::signal::release_fork_siglock() };
 }
 
 pub static FILETABLE: FdTbl = FdTbl::new();

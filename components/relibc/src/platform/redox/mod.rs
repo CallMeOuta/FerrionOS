@@ -529,6 +529,7 @@ impl Pal for Sys {
     unsafe fn fork() -> Result<pid_t> {
         ensure_fork_alloc_hooks();
 
+        let _siglock = tmp_disable_signals();
         // TODO: Find way to avoid lock.
         let _guard = CLONE_LOCK.write();
         let tid_guard = crate::pthread::lock_for_fork();
@@ -546,6 +547,9 @@ impl Pal for Sys {
         } else {
             drop(tid_guard);
         }
+        drop(_guard);
+        drop(_siglock);
+        let _ = redox_rt::signal::or_sigmask(Some(0), None);
 
         Ok(r? as pid_t)
     }

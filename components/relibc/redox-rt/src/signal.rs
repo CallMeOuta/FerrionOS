@@ -717,6 +717,26 @@ impl Drop for TmpDisableSignalsGuard {
     }
 }
 
+pub(crate) unsafe fn release_fork_siglock() {
+    if !crate::TLS_ACTIVATED.load(Ordering::Relaxed) {
+        return;
+    }
+    unsafe {
+        let depth =
+            &mut (*Tcb::current().unwrap().os_specific.arch.get()).disable_signals_depth;
+        *depth = depth.saturating_sub(1);
+
+        if *depth == 0 {
+            let ctl = &current_sigctl().control_flags;
+            ctl.store(
+                ctl.load(Ordering::Relaxed) & !syscall::flag::INHIBIT_DELIVERY.bits(),
+                Ordering::Release,
+            );
+            core::sync::atomic::compiler_fence(Ordering::Acquire);
+        }
+    }
+}
+
 bitflags::bitflags! {
     // Some flags are ignored by the rt, but they match relibc's 1:1 to simplify conversion.
     #[derive(Clone, Copy, Default)]
