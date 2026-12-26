@@ -553,7 +553,7 @@ impl UserInner {
                             canceling: true,
                             mut callee_responsible,
                             mut callee_addrsp,
-                            context,
+                            mut context,
                             fds,
                         } => {
                             let current_context = context::current();
@@ -561,6 +561,7 @@ impl UserInner {
                             let is_killed = context_guard.being_sigkilled;
                             if is_killed {
                                 (callee_responsible, callee_addrsp) = caller_responsible.take();
+                                context = Weak::new();
                             } else {
                                 context_guard
                                     .block("UserInner::call (woken up after cancelation request)");
@@ -587,7 +588,7 @@ impl UserInner {
                         State::Waiting {
                             canceling: false,
                             fds,
-                            context,
+                            mut context,
                             mut callee_responsible,
                             mut callee_addrsp,
                         } => {
@@ -615,6 +616,7 @@ impl UserInner {
                             }
                             if is_killed {
                                 (callee_responsible, callee_addrsp) = caller_responsible.take();
+                                context = Weak::new();
                             }
                             drop(context_guard);
 
@@ -668,11 +670,13 @@ impl UserInner {
                                 drop(context_guard);
                                 drop(preempt);
                                 if let State::Waiting {
+                                    context,
                                     callee_responsible,
                                     callee_addrsp,
                                     ..
                                 } = o
                                 {
+                                    *context = Weak::new();
                                     (*callee_responsible, *callee_addrsp) =
                                         caller_responsible.take();
                                 }
