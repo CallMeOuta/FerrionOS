@@ -261,7 +261,7 @@ asmfunction!(__relibc_internal_sigentry: ["
     mov x2, #{RTINF_SIZE}
     adrp x4, {proc_call}
     add x4, x4, :lo12:{proc_call}
-    mov x3, #1
+    mov x3, #{SIGDEQ_CALL_ARG}
     svc 0
     mov x3, x0
     mov x0, x5 // restore TCB pointer
@@ -449,6 +449,7 @@ asmfunction!(__relibc_internal_sigentry: ["
     STACK_ALIGN = const 16,
     REDZONE_SIZE = const 128,
     RTINF_SIZE = const size_of::<RtSigInfo>(),
+    SIGDEQ_CALL_ARG = const 1 | syscall::CallFlags::READ.bits() | syscall::CallFlags::WRITE.bits(),
 ]);
 
 asmfunction!(__relibc_internal_rlct_clone_ret: ["

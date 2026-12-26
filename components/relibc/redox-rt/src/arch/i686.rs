@@ -203,7 +203,7 @@ asmfunction!(__relibc_internal_sigentry: ["
     mov [ecx], eax
     mov gs:[{tcb_sa_off} + {sa_tmp_signo}], eax
     mov edx, {RTINF_SIZE}
-    mov esi, 1
+    mov esi, {SIGDEQ_CALL_ARG}
     lea edi, [{proc_call}]
     mov eax, {SYS_CALL}
     int 0x80
@@ -341,6 +341,7 @@ __relibc_internal_sigentry_crit_third:
     STACK_ALIGN = const 16,
     SYS_CALL = const syscall::SYS_CALL,
     RTINF_SIZE = const size_of::<RtSigInfo>(),
+    SIGDEQ_CALL_ARG = const 1 | syscall::CallFlags::READ.bits() | syscall::CallFlags::WRITE.bits(),
 ]);
 
 asmfunction!(__relibc_internal_excpentry: ["

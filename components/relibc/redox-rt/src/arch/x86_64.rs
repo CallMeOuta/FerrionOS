@@ -271,7 +271,7 @@ asmfunction!(__relibc_internal_sigentry: ["
     mov rdx, {RTINF_SIZE}
     mov [rsi], eax
     lea r8, [rip + {proc_call_sigdeq}]
-    mov r10, 1
+    mov r10, {SIGDEQ_CALL_ARG}
     mov eax, {SYS_CALL}
 
     fxsave64 [rsi+{sa_tmp_fxsave}-{sa_tmp_rt_inf}]
@@ -561,6 +561,7 @@ __relibc_internal_sigentry_crit_third:
     proc_call_sigdeq = sym PROC_CALL_SIGDEQ,
     RTINF_SIZE = const size_of::<RtSigInfo>(),
     proc_fd = sym PROC_FD,
+    SIGDEQ_CALL_ARG = const 1 | syscall::CallFlags::READ.bits() | syscall::CallFlags::WRITE.bits(),
 ]);
 
 asmfunction!(__relibc_internal_excpentry: ["

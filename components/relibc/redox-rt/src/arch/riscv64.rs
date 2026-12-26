@@ -289,7 +289,7 @@ asmfunction!(__relibc_internal_sigentry: ["
     add  a1, t0, {tcb_sa_off} + {sa_tmp_rt_inf} // out pointer of dequeued realtime sig
     sd a2, (a1)
     li a2, {RTINF_SIZE}
-    li a3, 1
+    li a3, {SIGDEQ_CALL_ARG}
 1337:
     auipc a4, %pcrel_hi({proc_fd})
     addi a4, a4, %pcrel_lo(1337b)
@@ -573,6 +573,7 @@ __relibc_internal_sigentry_crit_fifth:
     SYS_CALL = const syscall::SYS_CALL,
     RTINF_SIZE = const size_of::<RtSigInfo>(),
     proc_fd = sym PROC_FD,
+    SIGDEQ_CALL_ARG = const 1 | syscall::CallFlags::READ.bits() | syscall::CallFlags::WRITE.bits(),
 ]);
 
 asmfunction!(__relibc_internal_rlct_clone_ret: ["
