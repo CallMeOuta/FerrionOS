@@ -450,7 +450,14 @@ fn handle_scheme<'a>(
         RequestKind::Cancellation(req) => {
             if let Entry::Occupied(state) = states.entry(VirtualId::KernelId(req.id)) {
                 match state.remove() {
-                    PendingState::AwaitingStatusChange { op, .. } => {
+                    PendingState::AwaitingStatusChange { waiter, op, .. } => {
+                        if let Some(proc_rc) = scheme.processes.get(&waiter) {
+                            let req_vid = VirtualId::KernelId(req.id);
+                            proc_rc
+                                .borrow_mut()
+                                .waitpid_waiting
+                                .retain(|id| *id != req_vid);
+                        }
                         Response::ready_err(ECANCELED, op)
                     }
                     // TODO: Test this by calling exit() on behalf of another process using the IPC
