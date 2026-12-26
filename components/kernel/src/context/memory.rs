@@ -32,6 +32,9 @@ use crate::{
     sync::{CleanLockToken, LockToken, RwLock, RwLockReadGuard, RwLockWriteGuard, L4, L5},
 };
 
+use super::call_pin::{
+    allows_unpin_span, check_mprotect_pinned, check_unpinned_mutation, CallPinList,
+};
 use super::context::HardBlockedReason;
 
 pub const MMAP_MIN_DEFAULT: usize = PAGE_SIZE;
@@ -76,6 +79,7 @@ const MAX_UNMAP_VERIFY_PAGES: usize = 64;
 pub struct ExternalUnpin {
     pub address_space: Arc<AddrSpaceWrapper>,
     pub src_span: PageSpan,
+    pub unpin_call: bool,
 }
 
 #[must_use = "UnmapResult must be completed via unmap() after releasing AddrSpace locks"]
@@ -117,9 +121,13 @@ impl UnmapResult {
         if let Some(ExternalUnpin {
             address_space,
             src_span,
+            unpin_call,
         }) = self.external_unpin.take()
         {
             let mut guard = address_space.acquire_write(token.downgrade());
+            if unpin_call {
+                guard.grants.pinned_calls.unpin(src_span);
+            }
 
             for (_, grant) in guard.grants.conflicts_mut(src_span) {
                 if let Provider::FmapBorrowed {
@@ -382,22 +390,31 @@ impl AddrSpaceWrapper {
         let mapper = &mut guard.table.utable;
         let mut flusher = Flusher::with_cpu_set(&self.used_by, &self.tlb_ack);
 
-        // TODO: Remove allocation (might require BTreeMap::set_key or interior mutability).
-        let regions = guard
-            .grants
-            .conflicts(requested_span)
-            .map(|(base, info)| {
-                if info.is_pinned() {
-                    Err(Error::new(EBUSY))
-                } else {
-                    Ok(PageSpan::new(base, info.page_count))
+        let mut regions = Vec::new();
+        for (base, info) in guard.grants.conflicts(requested_span) {
+            if info.is_pinned() {
+                return Err(Error::new(EBUSY));
+            }
+            let grant_span = PageSpan::new(base, info.page_count);
+            let intersection = grant_span.intersection(requested_span);
+            let new_flags = info
+                .flags()
+                .user(prot_accessible(flags))
+                .execute(flags.contains(MapFlags::PROT_EXEC))
+                .write(flags.contains(MapFlags::PROT_WRITE));
+            if check_mprotect_pinned(
+                &guard.grants.pinned_calls,
+                intersection,
+                new_flags.data() != info.flags().data(),
+            )? {
+                if !info.can_have_flags(flags) {
+                    return Err(Error::new(EACCES));
                 }
-            })
-            .collect::<Vec<_>>();
-
-        for grant_span_res in regions {
-            let grant_span = grant_span_res?;
-
+                continue;
+            }
+            regions.push(grant_span);
+        }
+        for grant_span in regions {
             let grant = guard
                 .grants
                 .remove_containing(grant_span.base)
@@ -505,6 +522,14 @@ impl AddrSpaceWrapper {
             None => None,
         };
         let mut dst_flusher = Flusher::with_cpu_set(&dst_lock.used_by, &dst_lock.tlb_ack);
+
+        {
+            let src_grants = match &src_opt {
+                Some((g, _, _)) => &**g,
+                None => &dst.grants,
+            };
+            check_unpinned_mutation(&src_grants.pinned_calls, src_span)?;
+        }
 
         let dst_base = match requested_dst_base {
             Some(base) if new_flags.contains(MapFlags::MAP_FIXED_NOREPLACE) => {
@@ -740,6 +765,24 @@ impl AddrSpace {
             mmap_min: MMAP_MIN_DEFAULT,
         })
     }
+    pub fn munmap_locked(
+        &mut self,
+        dst_lock: &AddrSpaceWrapper,
+        requested_span: PageSpan,
+        unpin: bool,
+        notify_files: &mut UnmapVec,
+    ) -> Result<()> {
+        assert_eq!(dst_lock.inner.as_mut_ptr(), self as *mut Self);
+        let mut flusher = Flusher::with_cpu_set(&dst_lock.used_by, &dst_lock.tlb_ack);
+        Self::munmap_inner(
+            &mut self.grants,
+            &mut self.table.utable,
+            &mut flusher,
+            requested_span,
+            unpin,
+            notify_files,
+        )
+    }
     fn munmap_inner(
         this_grants: &mut UserGrants,
         this_mapper: &mut PageMapper,
@@ -748,10 +791,19 @@ impl AddrSpace {
         unpin: bool,
         notify_files: &mut UnmapVec,
     ) -> Result<()> {
+        if !unpin {
+            check_unpinned_mutation(&this_grants.pinned_calls, requested_span)?;
+        }
         let mut deferred_count = notify_files.len();
-        for (_, info) in this_grants.conflicts(requested_span) {
+        for (base, info) in this_grants.conflicts(requested_span) {
             if info.is_pinned() && !unpin {
                 return Err(Error::new(EBUSY));
+            }
+            if unpin {
+                let grant_span = PageSpan::new(base, info.page_count);
+                if !allows_unpin_span(grant_span, requested_span, info.pins_source()) {
+                    return Err(Error::new(EINVAL));
+                }
             }
             if !info.can_extract(unpin) {
                 return Err(Error::new(EINVAL));
@@ -934,6 +986,7 @@ impl AddrSpace {
 
     fn inner_drop(&mut self, released: &mut Vec<AddrSpace>, token: &mut CleanLockToken) {
         let mut grants = core::mem::take(&mut self.grants);
+        assert!(grants.pinned_calls.is_empty());
         if grants.dma_exposed_grant_count != 0 {
             for (base, info) in grants.inner.extract_if(.., |_, info| !info.dma_exposed) {
                 let mut grant = Grant { base, info };
@@ -1015,6 +1068,7 @@ impl Deref for AddrSpaceSwitchReadGuard {
 #[derive(Debug)]
 pub struct UserGrants {
     dma_exposed_grant_count: usize,
+    pub(crate) pinned_calls: CallPinList,
     // Using a BTreeMap for its range method.
     inner: BTreeMap<Page, GrantInfo>,
     // Holes ordered by memory address for merging adjacent holes
@@ -1134,6 +1188,7 @@ impl UserGrants {
         Self {
             inner: BTreeMap::new(),
             dma_exposed_grant_count: 0,
+            pinned_calls: CallPinList::new(),
             holes_by_addr,
             holes_by_size,
         }
@@ -1440,6 +1495,7 @@ pub enum Provider {
         address_space: Arc<AddrSpaceWrapper>,
         src_base: Page,
         is_pinned_userscheme_borrow: bool,
+        pins_source: bool,
     },
 
     /// The memory is MAP_SHARED borrowed from a scheme.
@@ -1716,6 +1772,7 @@ impl Grant {
                     src_base,
                     address_space: src_address_space_lock,
                     is_pinned_userscheme_borrow: false,
+                    pins_source: false,
                 },
             },
         })
@@ -1944,6 +2001,18 @@ impl Grant {
                 if !src_grant.has_present_flags(map_flags) {
                     return Err(Error::new(EFAULT));
                 }
+                if matches!(src_grant.provider, Provider::External { .. }) {
+                    for page in grant_span.intersection(src_span).pages() {
+                        if src_address_space
+                            .table
+                            .utable
+                            .translate(page.start_address())
+                            .is_none()
+                        {
+                            return Err(Error::new(EFAULT));
+                        }
+                    }
+                }
             } else if !src_grant.can_have_flags(map_flags) {
                 return Err(Error::new(EPERM));
             }
@@ -1964,6 +2033,9 @@ impl Grant {
         if last_span.end() < src_span.end() {
             warn!("Requested end page too far away from last grant");
             return Err(Error::new(EINVAL));
+        }
+        if is_pinned_userscheme_borrow {
+            src_address_space.grants.pinned_calls.try_reserve()?;
         }
         if eager {
             let mut src_flusher = (flags.has_write() && src_has_cow_fmap).then(|| {
@@ -2077,6 +2149,13 @@ impl Grant {
             }
         }
 
+        if is_pinned_userscheme_borrow {
+            src_address_space
+                .grants
+                .pinned_calls
+                .push_reserved(src_span);
+        }
+
         Ok(Grant {
             base: dst_base,
             info: GrantInfo {
@@ -2088,6 +2167,7 @@ impl Grant {
                     address_space: src_address_space_lock,
                     src_base,
                     is_pinned_userscheme_borrow,
+                    pins_source: is_pinned_userscheme_borrow,
                 },
             },
         })
@@ -2589,12 +2669,14 @@ impl Grant {
             Provider::External {
                 address_space,
                 src_base,
+                pins_source,
                 ..
             } => (
                 None,
                 Some(ExternalUnpin {
                     address_space,
                     src_span: PageSpan::new(src_base, self.info.page_count),
+                    unpin_call: pins_source,
                 }),
             ),
             _ => (None, None),
@@ -2628,6 +2710,7 @@ impl Grant {
         assert!(self.info.can_extract(false));
 
         let (before_span, this_span, after_span) = self.span().slice(span);
+        assert!(!self.info.pins_source() || (before_span.is_none() && after_span.is_none()));
 
         let before_grant = before_span.map(|span| Grant {
             base: span.base,
@@ -2645,6 +2728,7 @@ impl Grant {
                         address_space: Arc::clone(address_space),
                         src_base,
                         is_pinned_userscheme_borrow: false,
+                        pins_source: false,
                     },
                     Provider::Allocated {
                         ref cow_file_ref, ..
@@ -2722,6 +2806,7 @@ impl Grant {
                         address_space: Arc::clone(address_space),
                         src_base,
                         is_pinned_userscheme_borrow: false,
+                        pins_source: false,
                     },
 
                     Provider::PhysBorrowed { base } => Provider::PhysBorrowed {
@@ -2761,6 +2846,15 @@ impl GrantInfo {
         )
     }
 
+    pub fn pins_source(&self) -> bool {
+        matches!(
+            self.provider,
+            Provider::External {
+                pins_source: true,
+                ..
+            }
+        )
+    }
     pub fn is_pinned(&self) -> bool {
         matches!(
             self.provider,
@@ -3859,6 +3953,58 @@ fn discard_present_pages_in_span(
 }
 
 impl AddrSpaceWrapper {
+    pub fn prefault_external_span(
+        self: &Arc<Self>,
+        span: PageSpan,
+        access: AccessMode,
+        token: &mut CleanLockToken,
+    ) -> Result<()> {
+        let mut cursor = span.base;
+        let end = span.end();
+        while cursor < end {
+            let mut next_fault = None;
+            {
+                let mut lock_token = token.token();
+                let guard = self.acquire_read(lock_token.downgrade());
+                let rem = PageSpan::between(cursor, end);
+                for (base, info) in guard.grants.conflicts(rem) {
+                    if !matches!(info.provider, Provider::External { .. }) {
+                        continue;
+                    }
+                    let inter = PageSpan::new(base, info.page_count).intersection(rem);
+                    for page in inter.pages() {
+                        let satisfied = guard
+                            .table
+                            .utable
+                            .translate(page.start_address())
+                            .is_some_and(|(_, flags)| pte_satisfies_access(flags, access));
+                        if !satisfied {
+                            next_fault = Some(page);
+                            break;
+                        }
+                    }
+                    if next_fault.is_some() {
+                        break;
+                    }
+                }
+            }
+            let Some(page) = next_fault else {
+                break;
+            };
+            if let Err(err) = correct_page_fault(self, page, access, 0, token) {
+                return Err(match err {
+                    PfError::Oom => Error::new(ENOMEM),
+                    PfError::Killed => Error::new(EINTR),
+                    PfError::Segv
+                    | PfError::NonfatalInternalError
+                    | PfError::RecursionLimitExceeded => Error::new(EFAULT),
+                });
+            }
+            cursor = page.next();
+        }
+        Ok(())
+    }
+
     pub fn discard_pages(
         &self,
         requested_span: PageSpan,
@@ -3867,6 +4013,8 @@ impl AddrSpaceWrapper {
         let mut token = token.token();
         let mut guard = self.acquire_write(token.downgrade());
         let guard = &mut *guard;
+
+        check_unpinned_mutation(&guard.grants.pinned_calls, requested_span)?;
 
         let mut covered_pages: usize = 0;
         for (grant_base, grant_info) in guard.grants.conflicts(requested_span) {

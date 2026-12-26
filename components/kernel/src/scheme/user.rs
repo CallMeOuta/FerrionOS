@@ -21,8 +21,8 @@ use crate::{
         dma::{CloseAck, DmaTrackTarget, QuarantineTable},
         file::{FileDescriptor, InternalFlags, LockedFileDescription},
         memory::{
-            handle_notify_files, AddrSpace, AddrSpaceWrapper, BorrowedFmapSource, Grant,
-            GrantFileRef, MmapMode, PageSpan, UnmapVec, DANGLING,
+            handle_notify_files, AccessMode, AddrSpace, AddrSpaceWrapper, BorrowedFmapSource,
+            Grant, GrantFileRef, MmapMode, PageSpan, UnmapVec, DANGLING,
         },
         unblock_context, wakeup_context, BorrowedHtBuf, ContextLock, PreemptGuardL1, Status,
     },
@@ -213,11 +213,32 @@ pub struct UserInner {
     pub(crate) quarantined_closes: Option<QuarantineTable>,
 }
 
+struct CalleeHandoff {
+    span: PageSpan,
+    addrsp: Option<Arc<AddrSpaceWrapper>>,
+}
+
+impl CalleeHandoff {
+    fn empty() -> Self {
+        Self {
+            span: PageSpan::empty(),
+            addrsp: None,
+        }
+    }
+
+    fn take(&mut self) -> (PageSpan, Weak<AddrSpaceWrapper>) {
+        let span = mem::replace(&mut self.span, PageSpan::empty());
+        let addrsp = self.addrsp.as_ref().map_or_else(Weak::new, Arc::downgrade);
+        (span, addrsp)
+    }
+}
+
 enum State {
     Waiting {
         context: Weak<ContextLock>,
         fds: Vec<Arc<LockedFileDescription>>,
         callee_responsible: PageSpan,
+        callee_addrsp: Weak<AddrSpaceWrapper>,
         canceling: bool,
     },
     Responded(Response, Vec<Arc<LockedFileDescription>>),
@@ -420,7 +441,7 @@ impl UserInner {
         mut fds: Vec<Arc<LockedFileDescription>>,
         opcode: Opcode,
         args: impl Args,
-        caller_responsible: &mut PageSpan,
+        caller_responsible: &mut CalleeHandoff,
         token: &mut CleanLockToken,
         allow_direct_switch: bool,
     ) -> Result<Response> {
@@ -442,7 +463,7 @@ impl UserInner {
         fds: &mut Vec<Arc<LockedFileDescription>>,
         opcode: Opcode,
         args: impl Args,
-        caller_responsible: &mut PageSpan,
+        caller_responsible: &mut CalleeHandoff,
         token: &mut CleanLockToken,
         allow_direct_switch: bool,
     ) -> Result<Response> {
@@ -470,7 +491,7 @@ impl UserInner {
         &self,
         fds: &mut Vec<Arc<LockedFileDescription>>,
         sqe: Sqe,
-        caller_responsible: &mut PageSpan,
+        caller_responsible: &mut CalleeHandoff,
         token: &mut CleanLockToken,
         allow_direct_switch: bool,
     ) -> Result<Response> {
@@ -502,6 +523,7 @@ impl UserInner {
                     // starts as empty, so the caller can unmap it (optimal for TLB), but is populated
                     // the caller is interrupted by SIGKILL.
                     callee_responsible: PageSpan::empty(),
+                    callee_addrsp: Weak::new(),
                 };
             }
             self.send_with_scoped_slot(sqe, &mut todo_slots, token.token().downgrade());
@@ -529,6 +551,7 @@ impl UserInner {
                         State::Waiting {
                             canceling: true,
                             mut callee_responsible,
+                            mut callee_addrsp,
                             context,
                             fds,
                         } => {
@@ -536,8 +559,7 @@ impl UserInner {
                             let mut context_guard = current_context.write(token.token());
                             let is_killed = context_guard.being_sigkilled;
                             if is_killed {
-                                callee_responsible =
-                                    mem::replace(caller_responsible, PageSpan::empty());
+                                (callee_responsible, callee_addrsp) = caller_responsible.take();
                             } else {
                                 context_guard
                                     .block("UserInner::call (woken up after cancelation request)");
@@ -547,6 +569,7 @@ impl UserInner {
                             *o = State::Waiting {
                                 canceling: true,
                                 callee_responsible,
+                                callee_addrsp,
                                 context,
                                 fds,
                             };
@@ -565,6 +588,7 @@ impl UserInner {
                             fds,
                             context,
                             mut callee_responsible,
+                            mut callee_addrsp,
                         } => {
                             let current_context = context::current();
                             let mut context_guard = current_context.write(token.token());
@@ -583,13 +607,13 @@ impl UserInner {
                                     fds,
                                     context,
                                     callee_responsible,
+                                    callee_addrsp,
                                 };
                                 drop(states);
                                 continue;
                             }
                             if is_killed {
-                                callee_responsible =
-                                    mem::replace(caller_responsible, PageSpan::empty());
+                                (callee_responsible, callee_addrsp) = caller_responsible.take();
                             }
                             drop(context_guard);
 
@@ -598,6 +622,7 @@ impl UserInner {
                                 fds,
                                 context,
                                 callee_responsible,
+                                callee_addrsp,
                             };
 
                             if is_killed {
@@ -642,11 +667,13 @@ impl UserInner {
                                 drop(context_guard);
                                 drop(preempt);
                                 if let State::Waiting {
-                                    callee_responsible, ..
+                                    callee_responsible,
+                                    callee_addrsp,
+                                    ..
                                 } = o
                                 {
-                                    *callee_responsible =
-                                        mem::replace(caller_responsible, PageSpan::empty());
+                                    (*callee_responsible, *callee_addrsp) =
+                                        caller_responsible.take();
                                 }
                                 return Err(Error::new(EINTR));
                             }
@@ -738,11 +765,13 @@ impl UserInner {
                 src: None,
                 dst: None,
             },
-            span: {
-                let (first_page, page_count, _offset) = page_range_containing(base, len);
-                PageSpan::new(first_page, page_count)
+            handoff: CalleeHandoff {
+                span: {
+                    let (first_page, page_count, _offset) = page_range_containing(base, len);
+                    PageSpan::new(first_page, page_count)
+                },
+                addrsp: Some(dst_addr_space),
             },
-            addrsp: Some(dst_addr_space),
         })
     }
 
@@ -781,8 +810,7 @@ impl UserInner {
                     src: None,
                     dst: None,
                 },
-                span: PageSpan::empty(),
-                addrsp: None,
+                handoff: CalleeHandoff::empty(),
             });
         }
 
@@ -815,8 +843,10 @@ impl UserInner {
                     src: None,
                     dst: None,
                 },
-                span: PageSpan::empty(),
-                addrsp: Some(dst_space_lock),
+                handoff: CalleeHandoff {
+                    span: PageSpan::empty(),
+                    addrsp: Some(dst_space_lock),
+                },
             });
         }
 
@@ -874,6 +904,24 @@ impl UserInner {
         } else {
             None
         };
+
+        if middle_page_count > 0 {
+            let first_middle_src = if !head_part_of_buf.is_empty() {
+                src_page.next()
+            } else {
+                src_page
+            };
+            let access = if WRITE {
+                AccessMode::Write
+            } else {
+                AccessMode::Read
+            };
+            cur_space_lock.prefault_external_span(
+                PageSpan::new(first_middle_src, middle_page_count),
+                access,
+                token,
+            )?;
+        }
 
         let (mut dst_space_guard, mut cur_space_guard) = if middle_page_count > 0 {
             let (dst_g, cur_g) = AddrSpaceWrapper::acquire_write_pair(
@@ -944,7 +992,7 @@ impl UserInner {
 
         let head = if let Some(array) = head_buf_opt {
             let frame = array.frame();
-            dst_space.mmap(
+            if let Err(err) = dst_space.mmap(
                 &dst_space_lock,
                 Some(free_span.base),
                 ONE,
@@ -956,7 +1004,20 @@ impl UserInner {
                         frame, dst_page, page_flags, mapper, flusher, is_pinned,
                     )
                 },
-            )?;
+            ) {
+                if middle_page_count > 0 {
+                    let _ = dst_space.munmap_locked(
+                        &dst_space_lock,
+                        PageSpan::new(first_middle_dst_page, middle_page_count),
+                        true,
+                        &mut notify_files,
+                    );
+                }
+                drop(cur_space_guard);
+                drop(dst_space_guard);
+                handle_notify_files(notify_files, token);
+                return Err(err);
+            }
             assert!(notify_files.is_empty());
 
             CopyInfo {
@@ -974,7 +1035,7 @@ impl UserInner {
             let tail_dst_page = first_middle_dst_page.next_by(middle_page_count);
             let frame = array.frame();
 
-            dst_space.mmap(
+            if let Err(err) = dst_space.mmap(
                 &dst_space_lock,
                 Some(tail_dst_page),
                 ONE,
@@ -986,7 +1047,28 @@ impl UserInner {
                         frame, dst_page, page_flags, mapper, flusher, is_pinned,
                     )
                 },
-            )?;
+            ) {
+                if head.src.is_some() {
+                    let _ = dst_space.munmap_locked(
+                        &dst_space_lock,
+                        PageSpan::new(free_span.base, 1),
+                        true,
+                        &mut notify_files,
+                    );
+                }
+                if middle_page_count > 0 {
+                    let _ = dst_space.munmap_locked(
+                        &dst_space_lock,
+                        PageSpan::new(first_middle_dst_page, middle_page_count),
+                        true,
+                        &mut notify_files,
+                    );
+                }
+                drop(cur_space_guard);
+                drop(dst_space_guard);
+                handle_notify_files(notify_files, token);
+                return Err(err);
+            }
             assert!(notify_files.is_empty());
 
             CopyInfo {
@@ -1010,11 +1092,14 @@ impl UserInner {
             len: user_buf.len(),
             head,
             tail,
-            span: {
-                let (first_page, page_count, _offset) = page_range_containing(base, user_buf.len());
-                PageSpan::new(first_page, page_count)
+            handoff: CalleeHandoff {
+                span: {
+                    let (first_page, page_count, _offset) =
+                        page_range_containing(base, user_buf.len());
+                    PageSpan::new(first_page, page_count)
+                },
+                addrsp: Some(dst_space_lock),
             },
-            addrsp: Some(dst_space_lock),
         })
     }
 
@@ -1276,6 +1361,7 @@ impl UserInner {
                         fds,
                         canceling,
                         callee_responsible,
+                        callee_addrsp,
                     } => {
                         // Convert ECANCELED to EINTR if a request was being canceled (currently always
                         // due to signals).
@@ -1330,11 +1416,15 @@ impl UserInner {
 
                         drop(states_lock);
 
-                        if !callee_responsible.is_empty() {
+                        if !callee_responsible.is_empty()
+                            && let Some(addrsp) = callee_addrsp.upgrade()
+                        {
                             let unpin = true;
-                            let res =
-                                AddrSpace::current()?.munmap(callee_responsible, unpin, token)?;
+                            let res = addrsp.munmap(callee_responsible, unpin, token)?;
                             handle_notify_files(res, token);
+                            if let Some(addrsp) = Arc::into_inner(addrsp) {
+                                addrsp.into_drop(token);
+                            }
                         }
                     }
                 },
@@ -1429,7 +1519,7 @@ impl UserInner {
                     map.flags.bits() as u64,
                     map.offset as u64,
                 ],
-                &mut PageSpan::empty(),
+                &mut CalleeHandoff::empty(),
                 token,
                 DEF_ALLOW_DIRECT_SWITCH,
             )?;
@@ -1641,11 +1731,10 @@ pub struct CaptureGuard<const READ: bool, const WRITE: bool> {
     destroyed: bool,
     base: usize,
     len: usize,
-    span: PageSpan,
 
     head: CopyInfo<READ, WRITE>,
     tail: CopyInfo<READ, WRITE>,
-    addrsp: Option<Arc<AddrSpaceWrapper>>,
+    handoff: CalleeHandoff,
 }
 impl<const READ: bool, const WRITE: bool> CaptureGuard<READ, WRITE> {
     fn base(&self) -> usize {
@@ -1654,8 +1743,8 @@ impl<const READ: bool, const WRITE: bool> CaptureGuard<READ, WRITE> {
     fn len(&self) -> usize {
         self.len
     }
-    fn span(&mut self) -> &mut PageSpan {
-        &mut self.span
+    fn span(&mut self) -> &mut CalleeHandoff {
+        &mut self.handoff
     }
 }
 struct CopyInfo<const READ: bool, const WRITE: bool> {
@@ -1668,9 +1757,9 @@ impl<const READ: bool, const WRITE: bool> CaptureGuard<READ, WRITE> {
     fn release_inner_drop(&mut self, token: &mut CleanLockToken) -> Result<()> {
         let mut res = Ok(());
         let unpin = true;
-        if let Some(addrsp) = self.addrsp.take() {
-            if !self.span.is_empty() {
-                res = addrsp.munmap(self.span, unpin, token).map(|res| {
+        if let Some(addrsp) = self.handoff.addrsp.take() {
+            if !self.handoff.span.is_empty() {
+                res = addrsp.munmap(self.handoff.span, unpin, token).map(|res| {
                     handle_notify_files(res, token);
                 });
             }
@@ -1967,7 +2056,7 @@ impl KernelScheme for UserScheme {
                 Vec::new(),
                 Opcode::Fsize,
                 [file],
-                &mut PageSpan::empty(),
+                &mut CalleeHandoff::empty(),
                 token,
                 DEF_ALLOW_DIRECT_SWITCH,
             )?
@@ -1991,7 +2080,7 @@ impl KernelScheme for UserScheme {
                 Vec::new(),
                 Opcode::Fchown,
                 [file, uid as usize, gid as usize],
-                &mut PageSpan::empty(),
+                &mut CalleeHandoff::empty(),
                 token,
                 DEF_ALLOW_DIRECT_SWITCH,
             )?
@@ -2013,7 +2102,7 @@ impl KernelScheme for UserScheme {
                 Vec::new(),
                 Opcode::Fcntl,
                 [file, cmd, arg],
-                &mut PageSpan::empty(),
+                &mut CalleeHandoff::empty(),
                 token,
                 DEF_ALLOW_DIRECT_SWITCH,
             )?
@@ -2033,7 +2122,7 @@ impl KernelScheme for UserScheme {
                 Vec::new(),
                 Opcode::Fevent,
                 [file, flags.bits()],
-                &mut PageSpan::empty(),
+                &mut CalleeHandoff::empty(),
                 token,
                 DEF_ALLOW_DIRECT_SWITCH,
             )?
@@ -2107,7 +2196,7 @@ impl KernelScheme for UserScheme {
                 Vec::new(),
                 Opcode::Fsync,
                 [file],
-                &mut PageSpan::empty(),
+                &mut CalleeHandoff::empty(),
                 token,
                 DEF_ALLOW_DIRECT_SWITCH,
             )?
@@ -2310,7 +2399,7 @@ impl KernelScheme for UserScheme {
             Vec::new(),
             Opcode::Munmap,
             [number, size, flags.bits(), offset],
-            &mut PageSpan::empty(),
+            &mut CalleeHandoff::empty(),
             token,
             DEF_ALLOW_DIRECT_SWITCH,
         )?;
@@ -2421,7 +2510,7 @@ impl KernelScheme for UserScheme {
                 *metadata.first().unwrap_or(&0) as usize,
                 initial_len,
             ],
-            &mut PageSpan::empty(),
+            &mut CalleeHandoff::empty(),
             token,
             DEF_ALLOW_DIRECT_SWITCH,
         )?;
@@ -2459,7 +2548,7 @@ impl KernelScheme for UserScheme {
                 *metadata.first().unwrap_or(&0) as usize,
                 *metadata.get(1).unwrap_or(&0) as usize,
             ],
-            &mut PageSpan::empty(),
+            &mut CalleeHandoff::empty(),
             token,
             DEF_ALLOW_DIRECT_SWITCH,
         )?;
