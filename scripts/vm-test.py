@@ -1904,6 +1904,13 @@ def test_stack_guard_page(vm, args):
     return True, "dynamic and static main and pthread stacks have inaccessible guards, overflow faults, and zero leaked grants"
 
 
+def test_stdio_unbuffered(vm, args):
+    """Checks the data, file offsets, EOF and error flags of unbuffered input, a pipe shared with another reader, and a switch to unbuffered with input pending (use --config desktop)."""
+    passes = ("fread", "getc", "fgets", "getdelim", "getline", "pipe", "error", "switch")
+    ok, note = user_probe(vm, args, "stdio-unbuffered", passes)
+    return ok, note or f"all {len(passes)} unbuffered stream cases passed"
+
+
 def test_exec_handles(vm, args):
     """Checks that an exec'd or spawned program from a single-threaded or multithreaded parent, or through ferrion-run and ferrion-scoped, holds only the runtime handles exec gives it and that exec ends sibling threads before the new program runs (use --config desktop)."""
     passes = (
@@ -17034,6 +17041,7 @@ TESTS["jit-signal"] = test_jit_signal
 TESTS["fdtable-race"] = test_fdtable_race
 TESTS["fork-filetable"] = test_fork_filetable
 TESTS["exec-handles"] = test_exec_handles
+TESTS["stdio-unbuffered"] = test_stdio_unbuffered
 TESTS["thread-exit-handles"] = test_thread_exit_handles
 TESTS["stack-info"] = test_stack_info
 TESTS["unhandled-excp"] = test_unhandled_excp

@@ -94,6 +94,7 @@ fork-filetable-probe = {}
 borrow-rights = "source"
 futex-exits-probe = {}
 exec-handles-probe = {}
+stdio-unbuffered = "source"
 exec-sig-probe = {}
 exec-pending-sig-probe = {}
 pthread-sigmask-probe = {}

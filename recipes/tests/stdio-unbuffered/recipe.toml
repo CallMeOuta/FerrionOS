@@ -1,0 +1,11 @@
+[package]
+description = "Checks stream reads with buffering disabled"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie \
+    -o "${COOKBOOK_STAGE}/usr/bin/stdio-unbuffered" "${COOKBOOK_RECIPE}/stdio-unbuffered.c" ${LDFLAGS}
+"""

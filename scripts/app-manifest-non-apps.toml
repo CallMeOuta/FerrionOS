@@ -330,6 +330,9 @@ reason = "In-OS test probe for redox-rt spurious-signal trampoline restart check
 [non_app.stack-info-probe]
 reason = "In-OS test probe for pthread stack bounds checks."
 
+[non_app.stdio-unbuffered]
+reason = "In-OS test probe for unbuffered stream reads."
+
 [non_app.syscall-flags-probe]
 reason = "In-OS test probe for system-call flag-register handling checks."
 
