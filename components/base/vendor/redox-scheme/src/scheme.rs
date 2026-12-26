@@ -56,11 +56,63 @@ impl<Flags: Debug> Debug for OpFdPathLike<Flags> {
     }
 }
 
+const SQE_FLAG_PAYLOAD_READ_ONLY: u8 = 1 << 2;
+const MAX_RO_CALL_PAYLOAD: usize = 64 * 1024;
+
+enum CallPayload {
+    Borrowed(*mut [u8]),
+    Owned {
+        words: alloc::vec::Vec<u64>,
+        len: usize,
+    },
+}
+
+impl CallPayload {
+    unsafe fn from_sqe(sqe: &Sqe, base: usize, len: usize) -> core::result::Result<Self, i32> {
+        if (sqe.sqe_flags.bits() & SQE_FLAG_PAYLOAD_READ_ONLY) == 0 || len == 0 {
+            return Ok(Self::Borrowed(unsafe {
+                core::slice::from_raw_parts_mut(base as *mut u8, len)
+            }));
+        }
+        if len > MAX_RO_CALL_PAYLOAD {
+            return Err(EMSGSIZE);
+        }
+        let word_len = len.div_ceil(size_of::<u64>());
+        let mut words = alloc::vec::Vec::new();
+        words.try_reserve_exact(word_len).map_err(|_| ENOMEM)?;
+        words.resize(word_len, 0);
+        let src = unsafe { core::slice::from_raw_parts(base as *const u8, len) };
+        let dst = unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), len) };
+        dst.copy_from_slice(src);
+        Ok(Self::Owned { words, len })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Borrowed(ptr) => unsafe { &mut **ptr },
+            Self::Owned { words, len } => unsafe {
+                core::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), *len)
+            },
+        }
+    }
+}
+
+impl Debug for CallPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Borrowed(ptr) => ptr.fmt(f),
+            Self::Owned { words, len } => {
+                core::ptr::slice_from_raw_parts(words.as_ptr().cast::<u8>(), *len).fmt(f)
+            }
+        }
+    }
+}
+
 pub struct OpCall {
     req: Tag,
     fds: [usize; 2],
     num_fds: usize,
-    payload: *mut [u8], // &req
+    payload: CallPayload,
     metadata: [u64; 3],
 }
 impl OpCall {
@@ -71,17 +123,14 @@ impl OpCall {
         &self.fds[..self.num_fds]
     }
     pub fn fds_and_payload_and_metadata(&mut self) -> (&[usize], &mut [u8], &[u64]) {
-        unsafe {
-            (
-                &self.fds[..self.num_fds],
-                &mut *self.payload,
-                &self.metadata,
-            )
-        }
+        (
+            &self.fds[..self.num_fds],
+            self.payload.as_mut_slice(),
+            &self.metadata,
+        )
     }
     pub fn payload_and_metadata(&mut self) -> (&mut [u8], &[u64]) {
-        // SAFETY: borrows &self.req
-        unsafe { (&mut *self.payload, &self.metadata) }
+        (self.payload.as_mut_slice(), &self.metadata)
     }
     pub fn payload(&mut self) -> &mut [u8] {
         self.payload_and_metadata().0
@@ -417,12 +466,16 @@ impl Op {
             }
 
             Opcode::Call => {
+                let payload = match unsafe { CallPayload::from_sqe(sqe, b, c) } {
+                    Ok(payload) => payload,
+                    Err(errno) => return Some(Op::ParseError { req, errno }),
+                };
                 if sqe.sqe_flags.contains(SqeFlags::MULTIPLE_IDS) {
                     Op::Call(OpCall {
                         req,
                         fds: [a, f],
                         num_fds: 2,
-                        payload: unsafe { slice::from_raw_parts_mut(b as *mut u8, c) },
+                        payload,
                         metadata: [sqe.args[3], sqe.args[4], 0],
                     })
                 } else {
@@ -430,7 +483,7 @@ impl Op {
                         req,
                         fds: [a, 0],
                         num_fds: 1,
-                        payload: unsafe { slice::from_raw_parts_mut(b as *mut u8, c) },
+                        payload,
                         metadata: [sqe.args[3], sqe.args[4], sqe.args[5]],
                     })
                 }
@@ -491,17 +544,23 @@ impl Op {
                         StdFsCallKind::Frenameat | StdFsCallKind::Flinkat | StdFsCallKind::Unlinkat,
                     ) => Op::ParseError { req, errno: EINVAL },
                     // TODO: Decode the remaining stdfscall into their corresponding Op variants.
-                    _ => Op::StdFsCall(OpCall {
-                        req,
-                        fds: [a, if multiple_ids { f } else { 0 }],
-                        num_fds: if multiple_ids { 2 } else { 1 },
-                        payload: unsafe { slice::from_raw_parts_mut(b as *mut u8, c) },
-                        metadata: [
-                            sqe.args[3],
-                            sqe.args[4],
-                            if multiple_ids { 0 } else { sqe.args[5] },
-                        ],
-                    }),
+                    _ => {
+                        let payload = match unsafe { CallPayload::from_sqe(sqe, b, c) } {
+                            Ok(payload) => payload,
+                            Err(errno) => return Some(Op::ParseError { req, errno }),
+                        };
+                        Op::StdFsCall(OpCall {
+                            req,
+                            fds: [a, if multiple_ids { f } else { 0 }],
+                            num_fds: if multiple_ids { 2 } else { 1 },
+                            payload,
+                            metadata: [
+                                sqe.args[3],
+                                sqe.args[4],
+                                if multiple_ids { 0 } else { sqe.args[5] },
+                            ],
+                        })
+                    }
                 }
             }
             Opcode::Getdents => Op::Getdents(OpGetdents {

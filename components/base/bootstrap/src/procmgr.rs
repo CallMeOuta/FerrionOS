@@ -440,6 +440,7 @@ fn handle_scheme<'a>(
                     }
                     Ready(Op::StdFsCall(call).handle_sync(caller, scheme, &mut SchemeState::new()))
                 }
+                Op::ParseError { req, errno } => Response::ready_err(errno, req),
                 _ => {
                     log::trace!("UNKNOWN: {op:?}");
                     Response::ready_err(ENOSYS, op)
@@ -863,6 +864,9 @@ impl RawEventQueue {
 }
 
 const PS_INODE: u64 = 2;
+const MAX_CALL_PAYLOAD: usize = 256;
+const _: () = assert!(size_of::<ProcMeta>() <= MAX_CALL_PAYLOAD);
+const _: () = assert!(size_of::<RtSigInfo>() <= MAX_CALL_PAYLOAD);
 
 impl SchemeSync for ProcScheme<'_> {
     fn fsize(&mut self, id: usize, _ctx: &CallerCtx) -> Result<u64> {
@@ -1804,6 +1808,9 @@ impl<'a> ProcScheme<'a> {
     ) -> Poll<Response> {
         let id = op.fd();
         let (payload, metadata) = op.payload_and_metadata();
+        if payload.len() > MAX_CALL_PAYLOAD {
+            return Response::ready_err(syscall::EMSGSIZE, op);
+        }
         match self.handles[id] {
             Handle::Init => Response::ready_err(EBADF, op),
             Handle::Thread(ref thr_weak) => {
