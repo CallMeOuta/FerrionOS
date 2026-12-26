@@ -15950,7 +15950,7 @@ def test_float_switch(vm, args):
     raised as an exception in kernel mode, across blocking calls, preemption and the end of the
     program, and that the x87 control word and MXCSR a program sets survive blocking calls
     (use --config desktop)."""
-    return fp_fault_probe(vm, args, "float-switch", ("control", "switch", "preempt", "exit"))
+    return fp_fault_probe(vm, args, "float-switch", ("control", "fork", "switch", "preempt", "exit"))
 
 
 def test_float_control(vm, args):

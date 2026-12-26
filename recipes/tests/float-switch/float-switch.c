@@ -157,6 +157,36 @@ static int case_control(void)
     return 0;
 }
 
+static int case_fork(void)
+{
+    unsigned short old_cw = read_fcw();
+    uint32_t old_mx = read_mxcsr();
+    write_fcw(FCW_TEST);
+    write_mxcsr(MXCSR_TEST);
+    pid_t pid = fork();
+    unsigned short cw = read_fcw();
+    uint32_t mx = read_mxcsr() & ~MXCSR_FLAGS;
+    write_fcw(old_cw);
+    write_mxcsr(old_mx);
+    if (pid < 0) {
+        printf("float-switch: SETUP fork errno=%d\n", errno);
+        return 2;
+    }
+    if (pid == 0) {
+        printf("float-switch: child fcw=0x%x mxcsr=0x%x\n", (unsigned)cw, (unsigned)mx);
+        _exit(cw != FCW_TEST || mx != MXCSR_TEST);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+        cw != FCW_TEST || mx != MXCSR_TEST) {
+        printf("float-switch: FAIL fork status=0x%x parent fcw=0x%x mxcsr=0x%x\n",
+               (unsigned)status, (unsigned)cw, (unsigned)mx);
+        return 1;
+    }
+    printf("float-switch: pass fork\n");
+    return 0;
+}
+
 static int case_switch(void)
 {
     printf("float-switch: arming switch\n");
@@ -222,6 +252,7 @@ static const struct {
     int (*run)(void);
 } CASES[] = {
     {"control", case_control},
+    {"fork", case_fork},
     {"switch", case_switch},
     {"preempt", case_preempt},
     {"exit", case_exit},
