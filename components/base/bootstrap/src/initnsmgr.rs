@@ -35,6 +35,7 @@ const NS_HARDWARE: usize = 1 << (usize::BITS - 1);
 /// A fork without this entry never has the right. No scheme is mistaken for it: a scheme name
 /// cannot contain `:`.
 const KEEP_SCHEME_CREATE: &str = "namespace:scheme-create";
+const MAX_DUP_REQUEST: usize = 64 * 1024;
 
 /// Whether only a handle with the hardware right may register or remove `name`.
 fn is_protected_scheme(name: &str) -> bool {
@@ -445,6 +446,9 @@ impl<'sock> SchemeSync for NamespaceScheme<'sock> {
     }
 
     fn dup(&mut self, id: usize, buf: &[u8], _ctx: &CallerCtx) -> Result<OpenResult> {
+        if buf.len() > MAX_DUP_REQUEST {
+            return Err(Error::new(EMSGSIZE));
+        }
         let ns_access = self
             .get_ns_access(id)
             .ok_or_else(|| {
