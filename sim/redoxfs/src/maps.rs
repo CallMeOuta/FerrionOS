@@ -23,7 +23,7 @@ const TRACE_STEPS: usize = 24;
 const START: Time = (1_700_000_000, 0);
 const GARBAGE: u8 = 0xa5;
 const FAILED_COMMIT_ONE_IN: u64 = 8;
-const MAX_FAILING_WRITE: u64 = 3;
+const MAX_FAILING_WRITE: u64 = 24;
 
 struct HeapPages {
     bytes: Vec<u8>,
@@ -164,6 +164,9 @@ impl Workload {
     ) -> std::result::Result<bool, String> {
         self.fs.disk.disarm_write_error();
         let failed = self.fs.disk.write_errors != errors_before;
+        if failed && self.fs.access.is_read_only() != self.fs.disk.failed_header {
+            return Err(format!("{what} left the mount in the wrong access mode"));
+        }
         match (result, failed) {
             (Err(_), true) => {
                 self.stats.failed_commits += 1;
@@ -642,6 +645,14 @@ impl Workload {
     }
 
     fn check(&mut self) -> std::result::Result<(), String> {
+        if self.fs.access.is_read_only() {
+            let empty = SimDisk::new(Vec::new(), Durability::Ordered);
+            let disk = std::mem::replace(&mut self.fs.disk, empty);
+            let mut mounted = FileSystem::open(disk, None, None, false)
+                .map_err(|err| errno("remount after commit error", err))?;
+            mounted.node_usages = std::mem::take(&mut self.fs.node_usages);
+            self.fs = mounted;
+        }
         for slot in 0..self.maps.len() {
             let Some(mapping) = self.maps[slot].as_ref() else {
                 continue;

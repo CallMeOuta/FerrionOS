@@ -17,6 +17,10 @@ if [ "${1:-}" = ringdrain ]; then
     shift
     exec target/release/redoxfs-sim ringdrain "$@"
 fi
+if [ "${1:-}" = commit ]; then
+    shift
+    exec cargo run --release --locked --quiet --example commit -- "$@"
+fi
 if [ "${1:-}" = readonly ]; then
     shift
     exec target/release/redoxfs-sim readonly "$@"

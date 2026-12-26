@@ -99,10 +99,7 @@ where
     }
 
     // Cleanup on unmount
-    scheme.fs.cleanup()?;
-    if !scheme.fs.access.is_read_only() {
-        scheme.fs.disk.flush()?;
-    }
+    scheme.fs.unmount()?;
 
     Ok(res)
 }

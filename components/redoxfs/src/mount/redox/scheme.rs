@@ -18,7 +18,7 @@ use syscall::data::{Stat, StatVfs, StdFsCallMeta, TimeSpec};
 use syscall::dirent::DirentBuf;
 use syscall::error::{
     EACCES, EBADF, EBUSY, EEXIST, EINVAL, EIO, EISDIR, ELOOP, ENOENT, ENOTDIR, ENOTEMPTY,
-    EOPNOTSUPP, EPERM, EROFS, EXDEV, Error, Result,
+    EOPNOTSUPP, EPERM, EXDEV, Error, Result,
 };
 use syscall::flag::{
     EventFlags, F_GETFL, MapFlags, O_ACCMODE, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY,
@@ -156,11 +156,7 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
 
     /// EROFS when the file system is served read-only (`redoxfs --read-only`).
     fn writable(&self) -> Result<()> {
-        if self.fs.access.is_read_only() {
-            Err(Error::new(EROFS))
-        } else {
-            Ok(())
-        }
+        self.fs.check_writable()
     }
 
     /// Resolve a symbolic link of given `node`. `full_path` must be non-canonicalized path from root node.
@@ -1147,6 +1143,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
         let fmaps = &mut self.fmap;
 
+        self.fs.check_io()?;
         self.fs.tx(|tx| file.sync(fmaps, tx))
     }
 
@@ -1219,7 +1216,9 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         };
         let node_ptr = resource.node_ptr();
         let fmap = &mut self.fmap;
-        if let Err(err) = self.fs.tx(|tx| fmap.close(node_ptr, tx)) {
+        if let Err(err) = self.fs.tx(|tx| fmap.close(node_ptr, tx))
+            && self.fs.check_io().is_ok()
+        {
             log::error!("failed to close node {}: {}", node_ptr.id(), err);
         }
     }
@@ -1319,6 +1318,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         // The scheme receives three metadata words; unused ones are zero.
         match metadata {
             [KEY_CALL, KEY_HEADER, 0] if payload.len() == BLOCK_SIZE as usize => {
+                self.fs.check_io()?;
                 payload.copy_from_slice(&self.fs.header);
                 Ok(payload.len())
             }

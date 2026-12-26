@@ -71,10 +71,7 @@ where
     };
 
     // Cleanup on unmount
-    filesystem.cleanup()?;
-    if !filesystem.access.is_read_only() {
-        filesystem.disk.flush()?;
-    }
+    filesystem.unmount()?;
 
     Ok(res)
 }
@@ -332,7 +329,10 @@ impl<D: Disk> Filesystem for Fuse<'_, D> {
     }
 
     fn fsync(&mut self, _req: &Request, _ino: u64, _fh: u64, _datasync: bool, reply: ReplyEmpty) {
-        reply.ok();
+        match self.fs.check_io() {
+            Ok(()) => reply.ok(),
+            Err(err) => reply.error(err.errno),
+        }
     }
 
     fn readdir(

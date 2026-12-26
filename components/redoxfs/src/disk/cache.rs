@@ -86,7 +86,10 @@ impl<T: Disk> Disk for DiskCache<T> {
         //TODO: Write only blocks that have changed
         // println!("Cache write at {}", block);
 
-        unsafe { self.inner.write_at(block, buffer)? };
+        let count = unsafe { self.inner.write_at(block, buffer)? };
+        if count != buffer.len() {
+            return Ok(count);
+        }
 
         let mut written = 0;
         for i in 0..buffer.len().div_ceil(BLOCK_SIZE as usize) {
@@ -108,8 +111,9 @@ impl<T: Disk> Disk for DiskCache<T> {
         //TODO: Write only blocks that have changed
         // println!("Cache write at {}", block);
 
-        unsafe {
-            self.inner.write_at_batched(batch)?;
+        let count = unsafe { self.inner.write_at_batched(batch)? };
+        if count != batch.iter().map(|(_, buffer)| buffer.len()).sum::<usize>() {
+            return Ok(count);
         }
 
         let mut written = 0;

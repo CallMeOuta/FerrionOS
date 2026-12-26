@@ -5,6 +5,7 @@ use redoxfs::{BlockAddr, BlockMeta, Disk, DiskFile, FileSystem};
 use uuid::Uuid;
 
 fn resize<D: Disk>(fs: &mut FileSystem<D>, size_arg: String) -> Result<(), String> {
+    fs.check_writable().map_err(|err| err.to_string())?;
     let disk_size = fs
         .disk
         .size()

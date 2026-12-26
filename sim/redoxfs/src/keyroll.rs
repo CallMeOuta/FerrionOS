@@ -10,6 +10,7 @@ use crate::disk::{self, Durability, SimDisk};
 use crate::model::Time;
 use crate::rng::{Rng, seed_entropy};
 
+const ROOT_PASS: &[u8] = b"ferrion-keyroll-root-pass";
 const DISK_BYTES: usize = 16 << 20;
 const START: Time = (1_700_000_000, 0);
 const FIXED_POINTS: [u64; 4] = [1, 2, 128, 255];
@@ -131,6 +132,16 @@ fn run_roll_case(
                     return Err(format!("expected EIO on injected fault, got {err}"));
                 }
                 stats.injected_errors += 1;
+                assert_eq!(fs.access.is_read_only(), fs.disk.failed_header);
+                if fs.disk.failed_header {
+                    let before = (fs.disk.writes, fs.disk.flushes);
+                    assert_eq!(fs.set_key_slot(index, target).unwrap_err().errno, EIO);
+                    assert_eq!(before, (fs.disk.writes, fs.disk.flushes));
+                    let empty = SimDisk::new(Vec::new(), Durability::Ordered);
+                    let disk = std::mem::replace(&mut fs.disk, empty);
+                    *fs = FileSystem::open(disk, Some(ROOT_PASS), None, false)
+                        .map_err(|err| format!("remount before retry: {err}"))?;
+                }
                 let observed_header = read_newest_header(fs.disk.media(), fs.block)?;
                 let observed = observed_header.key_slots[index];
                 assert!(key_slot_cas_accepts(
@@ -213,7 +224,7 @@ pub fn run_seed(seed: u64, ops: u64) -> Result<KeyRollStats, String> {
         exhausted: 0,
     };
 
-    let p0 = b"ferrion-keyroll-root-pass";
+    let p0 = ROOT_PASS;
     let disk = SimDisk::new(vec![0; DISK_BYTES], Durability::Ordered);
     let mut fs = FileSystem::create(disk, Some(p0), START.0, START.1)
         .map_err(|err| format!("create encrypted fs: {err}"))?;

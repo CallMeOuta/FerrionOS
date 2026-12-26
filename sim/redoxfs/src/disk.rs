@@ -161,6 +161,8 @@ pub struct SimDisk {
     pub read_errors: u64,
     write_error_at: Option<u64>,
     pub write_errors: u64,
+    pub failed_header: bool,
+    wrote_blocks: bool,
     pub guard: Option<Guard>,
     pub violations: Vec<String>,
     pub recording: Option<Recording>,
@@ -183,6 +185,8 @@ impl SimDisk {
             read_errors: 0,
             write_error_at: None,
             write_errors: 0,
+            failed_header: false,
+            wrote_blocks: false,
             guard: None,
             violations: Vec::new(),
             recording: None,
@@ -319,6 +323,8 @@ impl SimDisk {
         if self.write_error_at == Some(self.writes) {
             self.write_error_at = None;
             self.write_errors += 1;
+            self.failed_header = block < HEADER_RING && self.wrote_blocks;
+            self.wrote_blocks = false;
             return Err(Error::new(EIO));
         }
         if let Some(limit) = self.crash_after {
@@ -333,6 +339,7 @@ impl SimDisk {
             }
         }
         self.writes += 1;
+        self.wrote_blocks = block >= HEADER_RING;
         self.check_guard(block, data);
         let pending = Pending {
             block,

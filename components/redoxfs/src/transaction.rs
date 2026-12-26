@@ -101,13 +101,15 @@ impl<'a, D: Disk> Transaction<'a, D> {
         match self.fs.access {
             Access::ReadOnly => {
                 if self.has_changes() {
-                    Err(Error::new(EROFS))
-                } else {
-                    Ok(())
+                    return self.fs.check_writable();
                 }
+                if squash {
+                    self.fs.check_io()?;
+                }
+                Ok(())
             }
             Access::ReadWrite { .. } => {
-                self.sync(squash)?;
+                self.sync_inner(squash)?;
                 self.fs.header = self.header;
                 self.fs.allocator = self.allocator;
                 Ok(())
@@ -127,6 +129,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         ctx: &mut dyn AllocCtx,
         meta: BlockMeta,
     ) -> Result<BlockAddr> {
+        self.fs.check_io()?;
         match self.allocator.allocate(meta) {
             Some(addr) => {
                 self.allocator_log.push_back(AllocEntry::allocate(addr));
@@ -284,6 +287,16 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
     /// Write all changes cached in this [`Transaction`] to disk.
     pub fn sync(&mut self, force_squash: bool) -> Result<bool> {
+        let changed = self.sync_inner(force_squash)?;
+        if changed {
+            self.fs.header = self.header;
+            self.fs.allocator = self.allocator.clone();
+        }
+        Ok(changed)
+    }
+
+    fn sync_inner(&mut self, force_squash: bool) -> Result<bool> {
+        self.fs.check_io()?;
         let barriers = match self.fs.access {
             Access::ReadOnly => {
                 if self.has_changes() {
@@ -309,7 +322,8 @@ impl<'a, D: Disk> Transaction<'a, D> {
             expected_written += raw.len();
         }
 
-        if !batch.is_empty() {
+        let wrote_blocks = !batch.is_empty();
+        if wrote_blocks {
             // sync_alloc must have changed alloc block pointer
             // if we have any blocks to write
             assert!(self.header_changed);
@@ -345,19 +359,24 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
         assert!(!self.fs.access.is_read_only(), "write_at under ReadOnly");
         // Write header
-        let count = unsafe {
+        let write = unsafe {
             self.fs
                 .disk
-                .write_at(self.fs.block + gen_block, &self.header)?
+                .write_at(self.fs.block + gen_block, &self.header)
         };
-        if count != mem::size_of_val(&self.header) {
-            // Read wrong number of bytes
-            #[cfg(feature = "log")]
-            log::error!("SYNC: WRONG NUMBER OF BYTES");
-            return Err(Error::new(EIO));
-        }
-        if barriers == Barriers::EveryCommit {
-            self.fs.disk.flush()?;
+        let failed = match write {
+            Ok(count) if count == mem::size_of_val(&self.header) => {
+                (barriers == Barriers::EveryCommit && self.fs.disk.flush().is_err())
+                    .then_some("header flush")
+            }
+            _ => Some("header write"),
+        };
+        if let Some(stage) = failed {
+            return Err(if wrote_blocks {
+                self.fs.stop_writing(stage)
+            } else {
+                Error::new(EIO)
+            });
         }
 
         self.header_changed = false;
@@ -1296,6 +1315,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
         // Remove node usages entry
         self.fs.node_usages.remove(&node_ptr.id());
+        self.fs.check_io()?;
 
         // Check for node in release list and delete it
         self.release_unused_nodes()
@@ -1902,6 +1922,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
     }
 
     pub fn truncate_node_inner(&mut self, node: &mut TreeData<Node>, size: u64) -> Result<bool> {
+        self.fs.check_io()?;
         let old_size = node.data().size();
         let record_level = node.data().record_level();
 
@@ -2140,6 +2161,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         mtime: u64,
         mtime_nsec: u32,
     ) -> Result<usize> {
+        self.fs.check_io()?;
         let mut node = self.read_tree(node_ptr)?;
         if buf.is_empty() {
             return Ok(0);

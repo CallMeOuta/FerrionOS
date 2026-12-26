@@ -4,7 +4,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use syscall::error::{EKEYREJECTED, ENOENT, ENOKEY, Error, Result};
+use syscall::error::{EIO, EKEYREJECTED, ENOENT, ENOKEY, Error, Result};
 use xts_mode::{Xts128, get_tweak_default};
 
 #[cfg(feature = "std")]
@@ -64,12 +64,58 @@ pub struct FileSystem<D: Disk> {
     pub(crate) compress_cache: Vec<u8>,
     pub node_usages: BTreeMap<u32, u64>,
     pub access: Access,
+    write_failed: bool,
 }
 
 impl<D: Disk> FileSystem<D> {
+    pub(crate) fn check_io(&self) -> Result<()> {
+        if self.write_failed {
+            return Err(Error::new(EIO));
+        }
+        Ok(())
+    }
+
+    pub fn check_writable(&self) -> Result<()> {
+        self.check_io()?;
+        if self.access.is_read_only() {
+            return Err(Error::new(syscall::error::EROFS));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stop_writing(&mut self, _stage: &str) -> Error {
+        if !self.write_failed {
+            self.write_failed = true;
+            self.access = Access::ReadOnly;
+            #[cfg(feature = "log")]
+            log::error!(
+                "Volume {}: {} failed. Writing has stopped. Restart the mount.",
+                uuid::Uuid::from_bytes(self.header.uuid()),
+                _stage
+            );
+        }
+        Error::new(EIO)
+    }
+
+    pub(crate) fn flush_header(&mut self) -> Result<()> {
+        self.check_io()?;
+        self.disk
+            .flush()
+            .map_err(|_| self.stop_writing("header flush"))
+    }
+
+    pub fn unmount(&mut self) -> Result<()> {
+        if self.access.is_read_only() {
+            return Ok(());
+        }
+        self.cleanup()?;
+        self.flush_header()
+    }
+
     /// Change one slot and overwrite every header in the ring before returning.
     /// An interrupted roll must be retried before claiming the old slot is gone.
     pub fn set_key_slot(&mut self, index: usize, slot: crate::KeySlot) -> Result<()> {
+        self.check_io()?;
         if self.cipher_opt.is_none() || index >= self.header.key_slots.len() {
             return Err(Error::new(syscall::error::EINVAL));
         }
@@ -93,7 +139,7 @@ impl<D: Disk> FileSystem<D> {
                 barriers: Barriers::OnUnmount
             }
         ) {
-            self.disk.flush()?;
+            self.flush_header()?;
         }
         Ok(())
     }
@@ -183,6 +229,7 @@ impl<D: Disk> FileSystem<D> {
                 unlock_slot,
                 compress_cache: compress_cache(),
                 node_usages: BTreeMap::new(),
+                write_failed: false,
                 access: Access::ReadWrite {
                     barriers: Barriers::EveryCommit,
                 },
@@ -191,6 +238,12 @@ impl<D: Disk> FileSystem<D> {
             unsafe { fs.reset_allocator()? };
 
             if cleanup {
+                let slot = fs.block + fs.header.generation() % HEADER_RING;
+                let count = unsafe { fs.disk.write_at(slot, &fs.header)? };
+                if count != fs.header.len() {
+                    return Err(Error::new(EIO));
+                }
+                fs.disk.flush()?;
                 fs.cleanup()?
             }
 
@@ -299,6 +352,7 @@ impl<D: Disk> FileSystem<D> {
             unlock_slot: password_opt.map(|_| 0),
             compress_cache: compress_cache(),
             node_usages: BTreeMap::new(),
+            write_failed: false,
             access: Access::ReadWrite {
                 barriers: Barriers::EveryCommit,
             },
@@ -348,6 +402,7 @@ impl<D: Disk> FileSystem<D> {
 
     /// Release unused nodes and squash allocation log, happens on mount (with cleanup) and unmount
     pub fn cleanup(&mut self) -> Result<()> {
+        self.check_io()?;
         if self.access.is_read_only() {
             return Ok(());
         }

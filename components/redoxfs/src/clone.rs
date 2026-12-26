@@ -70,6 +70,7 @@ pub fn clone<D: Disk, E: Disk, F: FnMut(u64)>(
     fs: &mut FileSystem<E>,
     mut progress: F,
 ) -> syscall::Result<()> {
+    fs.check_io()?;
     fs_old.tx(|tx_old| {
         let mut tx = Transaction::new(fs);
 
