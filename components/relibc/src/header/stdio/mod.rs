@@ -281,6 +281,9 @@ impl Read for FILE {
 
 impl BufRead for FILE {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if !self.unget.is_empty() {
+            return Ok(&self.unget[self.unget.len() - 1..]);
+        }
         if let Some(vec) = self.read_buf.need_init() {
             *vec = vec![0; BUFSIZ_USIZE];
         }
@@ -301,7 +304,12 @@ impl BufRead for FILE {
         Ok(&self.read_buf[self.read_pos..self.read_size])
     }
     fn consume(&mut self, i: usize) {
-        self.read_pos = (self.read_pos + i).min(self.read_size);
+        if self.unget.is_empty() {
+            self.read_pos = (self.read_pos + i).min(self.read_size);
+        } else {
+            assert!(i <= 1);
+            self.unget.truncate(self.unget.len() - i);
+        }
     }
 }
 
@@ -613,15 +621,6 @@ pub unsafe extern "C" fn fgets(
     let max = usize::try_from(max).expect("max should be positive");
     let mut left = max.saturating_sub(1); // Make space for the terminating NUL-byte
     let mut wrote = false;
-
-    if left >= 1 {
-        let unget_read_size = cmp::min(left, stream.unget.len());
-        for _ in 0..unget_read_size {
-            unsafe { *out = stream.unget.pop().unwrap() as c_char };
-            out = unsafe { out.add(1) };
-        }
-        left -= unget_read_size;
-    }
 
     loop {
         if left == 0 {

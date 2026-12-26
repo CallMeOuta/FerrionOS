@@ -1911,6 +1911,13 @@ def test_stdio_unbuffered(vm, args):
     return ok, note or f"all {len(passes)} unbuffered stream cases passed"
 
 
+def test_stdio_pushback(vm, args):
+    """Checks pushed-back bytes, stream flags and closing standard input after getline (use --config desktop)."""
+    passes = ("stdin-close", "peek-fgets", "peek-getline", "only-byte", "read-only", "write-only", "lifo")
+    ok, note = user_probe(vm, args, "stdio-pushback", passes)
+    return ok, note or f"all {len(passes)} stream pushback cases passed"
+
+
 def test_exec_handles(vm, args):
     """Checks that an exec'd or spawned program from a single-threaded or multithreaded parent, or through ferrion-run and ferrion-scoped, holds only the runtime handles exec gives it and that exec ends sibling threads before the new program runs (use --config desktop)."""
     passes = (
@@ -17042,6 +17049,7 @@ TESTS["fdtable-race"] = test_fdtable_race
 TESTS["fork-filetable"] = test_fork_filetable
 TESTS["exec-handles"] = test_exec_handles
 TESTS["stdio-unbuffered"] = test_stdio_unbuffered
+TESTS["stdio-pushback"] = test_stdio_pushback
 TESTS["thread-exit-handles"] = test_thread_exit_handles
 TESTS["stack-info"] = test_stack_info
 TESTS["unhandled-excp"] = test_unhandled_excp

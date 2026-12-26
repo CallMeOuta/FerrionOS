@@ -1,0 +1,11 @@
+[package]
+description = "Checks pushed-back input and stream flags after line reads"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie \
+    -o "${COOKBOOK_STAGE}/usr/bin/stdio-pushback" "${COOKBOOK_RECIPE}/stdio-pushback.c" ${LDFLAGS}
+"""

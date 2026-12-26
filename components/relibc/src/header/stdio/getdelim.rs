@@ -14,7 +14,7 @@ use crate::{
 };
 
 use crate::{
-    header::stdio::{F_EOF, F_ERR, feof, ferror},
+    header::stdio::{F_ERR, feof, ferror},
     platform::ERRNO,
 };
 
@@ -84,9 +84,12 @@ pub unsafe extern "C" fn getdelim(
     let count = {
         let mut stream = (*stream).lock();
         match stream.read_until(delim, &mut buf) {
-            Ok(ok) => ok,
+            Ok(ok) => {
+                stream.flags &= !F_ERR;
+                ok
+            }
             Err(_) => {
-                stream.flags &= F_ERR;
+                stream.flags |= F_ERR;
                 return -1;
             }
         }
@@ -103,23 +106,11 @@ pub unsafe extern "C" fn getdelim(
         return -1;
     }
 
-    // we reached EOF if either
-    // - we have no last elem (because vec is empty), or
-    // - the last elem doesn't match the delimiter
-    let eof_reached = if let Some(last) = buf.last() {
-        *last == delim
-    } else {
-        true
-    };
-
     // "If the end-of-file indicator for the stream is set, or if no characters were read and the
     // stream is at end-of-file, the end-of-file indicator for the stream shall be set and the
     // function shall return -1."
-    if eof_reached {
-        stream.flags &= F_EOF;
-        if count == 0 {
-            return -1;
-        }
+    if count == 0 {
+        return -1;
     }
 
     //TODO: Check errors and improve safety

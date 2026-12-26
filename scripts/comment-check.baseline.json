@@ -2831,7 +2831,7 @@
   "components/relibc/src/header/stdio/constants.rs": 13,
   "components/relibc/src/header/stdio/default.rs": 2,
   "components/relibc/src/header/stdio/ext.rs": 5,
-  "components/relibc/src/header/stdio/getdelim.rs": 47,
+  "components/relibc/src/header/stdio/getdelim.rs": 44,
   "components/relibc/src/header/stdio/helpers.rs": 2,
   "components/relibc/src/header/stdio/mod.rs": 257,
   "components/relibc/src/header/stdio/printf.rs": 357,
