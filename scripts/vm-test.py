@@ -10556,6 +10556,8 @@ def test_key_slot_roll(args, out):
     live = scratch / "live.iso"
     target = scratch / "target.img"
     extra = scratch / "extra.img"
+    is_wm_session = not args.config.startswith("desktop-contain") and not args.config.startswith("orbital-")
+    session_proc = "ferrion-wm" if is_wm_session else "launcher"
     notes = []
 
     def run_prompts(vm, cmd, prompts, done_re, marker, transcript_name, timeout=180):
@@ -10714,7 +10716,7 @@ def test_key_slot_roll(args, out):
         try:
             if not unlock(vm, inst_pass, 1, args.timeout) or not root_shell(vm, args.timeout * 2):
                 return False, f"change-exhaust did not reach root shell; see {vm.out}"
-            if wait_session(vm, args.timeout) is None:
+            if wait_session(vm, args.timeout, proc=session_proc) is None:
                 return False, f"change-exhaust did not start user session before login check; see {vm.out}"
             g_start, invalid = check_boot_budget(target, g0, "change-exhaust")
             if invalid:
