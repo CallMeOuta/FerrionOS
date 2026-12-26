@@ -1540,7 +1540,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         self.check_move(&orig, orig_parent_ptr, new_parent_ptr)?;
 
         // TODO: only allow ENOENT as an error?
-        if let Ok(new) = self.find_node(new_parent_ptr, new_name) {
+        if let Some(new) = self.find_optional(new_parent_ptr, new_name)? {
             // Move to same name, return
             if new.id() == orig.id() {
                 return Ok(());
@@ -1580,7 +1580,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         self.check_move(&orig, orig_parent_ptr, new_parent_ptr)?;
 
         // The target shouldn't exist.
-        if self.find_node(new_parent_ptr, new_name).is_ok() {
+        if self.find_optional(new_parent_ptr, new_name)?.is_some() {
             return Err(Error::new(EEXIST));
         }
 
@@ -1630,6 +1630,18 @@ impl<'a, D: Disk> Transaction<'a, D> {
         Ok(())
     }
 
+    fn find_optional(
+        &mut self,
+        parent_ptr: TreePtr<Node>,
+        name: &str,
+    ) -> Result<Option<TreeData<Node>>> {
+        match self.find_node(parent_ptr, name) {
+            Ok(node) => Ok(Some(node)),
+            Err(err) if err.errno == ENOENT => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     fn check_name(&mut self, parent_ptr: &TreePtr<Node>, name: &str) -> Result<()> {
         if name.contains(':') {
             return Err(Error::new(EINVAL));
@@ -1640,7 +1652,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         }
 
         // TODO: Can this be removed if link_node satisfies this check itself?
-        if self.find_node(*parent_ptr, name).is_ok() {
+        if self.find_optional(*parent_ptr, name)?.is_some() {
             return Err(Error::new(EEXIST));
         }
 
