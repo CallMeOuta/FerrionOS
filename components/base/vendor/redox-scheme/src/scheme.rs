@@ -10,15 +10,37 @@ use crate::{
     CallRequest, CallerCtx, Id, OpenResult, RecvFdRequest, Response, SendFdRequest, Socket, Tag,
 };
 
+const MAX_PATH_PAYLOAD: usize = 2 * 4096 + 1;
+
+unsafe fn copy_path_payload(
+    base: usize,
+    len: usize,
+) -> core::result::Result<alloc::string::String, i32> {
+    if len > MAX_PATH_PAYLOAD {
+        return Err(ENAMETOOLONG);
+    }
+    let mut bytes = alloc::vec::Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+    bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(base as *const u8, len) });
+    alloc::string::String::from_utf8(bytes).map_err(|_| EINVAL)
+}
+
+enum PathText {
+    Borrowed(*const str),
+    Owned(alloc::string::String),
+}
+
 pub struct OpPathLike<Flags> {
     req: Tag,
-    path: *const str, // &req
+    path: PathText,
     pub flags: Flags,
 }
 impl<F> OpPathLike<F> {
     pub fn path(&self) -> &str {
-        // SAFETY: borrowed from self.req
-        unsafe { &*self.path }
+        match &self.path {
+            PathText::Borrowed(path) => unsafe { &**path },
+            PathText::Owned(path) => path,
+        }
     }
 }
 impl<Flags: Debug> Debug for OpPathLike<Flags> {
@@ -224,19 +246,17 @@ impl OpWrite {
 pub struct OpFrenameat {
     req: Tag,
     pub old_dir: usize,
-    old_path: *const str, // &req
     pub new_dir: usize,
-    new_path: *const str, // &req
+    paths: alloc::string::String,
+    nul: usize,
     pub flags: u32,
 }
 impl OpFrenameat {
     pub fn old_path(&self) -> &str {
-        // SAFETY: borrowed from self.req
-        unsafe { &*self.old_path }
+        &self.paths[..self.nul]
     }
     pub fn new_path(&self) -> &str {
-        // SAFETY: Borrows &self.req
-        unsafe { &*self.new_path }
+        &self.paths[self.nul + 1..]
     }
 }
 
@@ -245,13 +265,12 @@ pub struct OpFlinkat {
     req: Tag,
     pub target_id: usize,
     pub dir_id: usize,
-    path: *const str, // &req
+    path: alloc::string::String,
     pub flags: u32,
 }
 impl OpFlinkat {
     pub fn path(&self) -> &str {
-        // SAFETY: borrowed from self.req
-        unsafe { &*self.path }
+        &self.path
     }
 }
 
@@ -356,9 +375,9 @@ impl Op {
                 fcntl_flags: e as u32,
                 inner: OpPathLike {
                     req,
-                    path: unsafe {
+                    path: PathText::Borrowed(unsafe {
                         str::from_utf8_unchecked(slice::from_raw_parts(b as *const u8, c))
-                    },
+                    }),
                     flags: d,
                 },
             }),
@@ -367,9 +386,9 @@ impl Op {
                 fcntl_flags: 0,
                 inner: OpPathLike {
                     req,
-                    path: unsafe {
+                    path: PathText::Borrowed(unsafe {
                         str::from_utf8_unchecked(slice::from_raw_parts(b as *const u8, c))
-                    },
+                    }),
                     flags: d,
                 },
             }),
@@ -433,7 +452,9 @@ impl Op {
                 buf: unsafe { str::from_utf8_unchecked(slice::from_raw_parts(b as *const u8, c)) },
             }),
             Opcode::Fstat => {
-                assert!(c >= size_of::<Stat>());
+                if c < size_of::<Stat>() {
+                    return Some(Op::ParseError { req, errno: EINVAL });
+                }
                 Op::Fstat(OpQueryRead {
                     req,
                     fd: a,
@@ -441,7 +462,9 @@ impl Op {
                 })
             }
             Opcode::Fstatvfs => {
-                assert!(c >= size_of::<StatVfs>());
+                if c < size_of::<StatVfs>() {
+                    return Some(Op::ParseError { req, errno: EINVAL });
+                }
                 Op::FstatVfs(OpQueryRead {
                     req,
                     fd: a,
@@ -455,7 +478,9 @@ impl Op {
                 new_sz: args[1],
             },
             Opcode::Futimens => {
-                assert!(c <= 2 * size_of::<TimeSpec>());
+                if c > 2 * size_of::<TimeSpec>() {
+                    return Some(Op::ParseError { req, errno: EINVAL });
+                }
                 Op::Futimens(OpQueryWrite {
                     req,
                     fd: a,
@@ -493,29 +518,26 @@ impl Op {
                 let kind = StdFsCallKind::try_from_raw(d as u8);
                 match kind {
                     Some(StdFsCallKind::Frenameat) if multiple_ids => {
-                        let payload = unsafe { slice::from_raw_parts(b as *const u8, c) };
-                        let Some(nul) = payload.iter().position(|&byte| byte == b'\0') else {
-                            return Some(Op::ParseError { req, errno: EINVAL });
+                        let paths = match unsafe { copy_path_payload(b, c) } {
+                            Ok(paths) => paths,
+                            Err(errno) => return Some(Op::ParseError { req, errno }),
                         };
-                        let (Ok(old_path), Ok(new_path)) = (
-                            str::from_utf8(&payload[..nul]),
-                            str::from_utf8(&payload[nul + 1..]),
-                        ) else {
+                        let Some(nul) = paths.find('\0') else {
                             return Some(Op::ParseError { req, errno: EINVAL });
                         };
                         Op::Frenameat(OpFrenameat {
                             req,
                             old_dir: a,
-                            old_path,
                             new_dir: f,
-                            new_path,
+                            paths,
+                            nul,
                             flags: e as u32,
                         })
                     }
                     Some(StdFsCallKind::Flinkat) if multiple_ids => {
-                        let payload = unsafe { slice::from_raw_parts(b as *const u8, c) };
-                        let Ok(path) = str::from_utf8(payload) else {
-                            return Some(Op::ParseError { req, errno: EINVAL });
+                        let path = match unsafe { copy_path_payload(b, c) } {
+                            Ok(path) => path,
+                            Err(errno) => return Some(Op::ParseError { req, errno }),
                         };
                         Op::Flinkat(OpFlinkat {
                             req,
@@ -526,16 +548,16 @@ impl Op {
                         })
                     }
                     Some(StdFsCallKind::Unlinkat) if !multiple_ids => {
-                        let payload = unsafe { slice::from_raw_parts(b as *const u8, c) };
-                        let Ok(path) = str::from_utf8(payload) else {
-                            return Some(Op::ParseError { req, errno: EINVAL });
+                        let path = match unsafe { copy_path_payload(b, c) } {
+                            Ok(path) => path,
+                            Err(errno) => return Some(Op::ParseError { req, errno }),
                         };
                         Op::UnlinkAt(OpFdPathLike {
                             fd: a,
                             fcntl_flags: 0,
                             inner: OpPathLike {
                                 req,
-                                path,
+                                path: PathText::Owned(path),
                                 flags: e,
                             },
                         })
@@ -1906,7 +1928,8 @@ impl SchemeState {
                     Err(LockError::Conflict) => {
                         SchemeResponse::Regular(Err(Error::new(EWOULDBLOCK)))
                     }
-                    _ => unreachable!(),
+                    Err(LockError::Overflow) => SchemeResponse::Regular(Err(Error::new(EOVERFLOW))),
+                    Ok(()) => unreachable!(),
                 }
             }),
 
@@ -1925,12 +1948,15 @@ impl SchemeState {
 
                 match self.flocks.unlock(owner, target, start, len) {
                     Ok(()) => SchemeResponse::Regular(Ok(0)),
-                    _ => unreachable!(),
+                    Err(_) => SchemeResponse::Regular(Err(Error::new(EOVERFLOW))),
                 }
             }),
 
             StdFsCallKind::GetLock => Some({
                 let inode = inode?;
+                if payload.len() != size_of::<u64>() * 2 {
+                    return Some(SchemeResponse::Regular(Err(Error::new(EINVAL))));
+                }
                 let (owner, target, start, len, kind) = (
                     if metadata.arg1 & (1 << 63) == (1 << 63) {
                         LockOwner::Resource { fd: id }
@@ -1948,8 +1974,6 @@ impl SchemeState {
                 );
                 match self.flocks.get_lock(kind, owner, target, start, len) {
                     Some(lck) => {
-                        assert!(payload.len() == size_of::<u64>() * 2);
-
                         match lck.owner {
                             LockOwner::Process { pid } if pid == ctx.pid => {
                                 return Some(SchemeResponse::Regular(Err(Error::new(ESRCH))));
@@ -1960,10 +1984,9 @@ impl SchemeState {
                             _ => {}
                         }
 
-                        let payload = unsafe { &mut *(payload.as_mut_ptr() as *mut [u64; 2]) };
-                        payload[0] = lck.start as u64;
-                        payload[1] =
-                            lck.len() as u64 | if lck.kind.is_exclusive() { 1 << 63 } else { 0 };
+                        let len = lck.len() | if lck.kind.is_exclusive() { 1 << 63 } else { 0 };
+                        payload[..8].copy_from_slice(&lck.start.to_ne_bytes());
+                        payload[8..].copy_from_slice(&len.to_ne_bytes());
 
                         match lck.owner {
                             LockOwner::Resource { .. } => SchemeResponse::Regular(Ok(0)),

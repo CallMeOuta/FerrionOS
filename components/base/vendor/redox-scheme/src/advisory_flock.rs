@@ -40,11 +40,10 @@ impl MountLockSet {
             Some(locks) => locks.lock(kind, owner, start, len),
             None => {
                 let mut locks = LockSet::new();
-                let ret = locks.lock(kind, owner, start, len);
-                assert!(ret.is_ok()); // tree was empty, no contention
+                locks.lock(kind, owner, start, len)?;
                 assert!(!locks.is_empty());
                 self.file_locks.insert(target, locks);
-                ret
+                Ok(())
             }
         }
     }
@@ -255,7 +254,7 @@ impl LockSet {
         start: u64,
         len: u64,
     ) -> Option<&Lock> {
-        let query = Lock::new(kind, owner, start, start + (len - 1));
+        let query = Lock::new(kind, owner, start, span_end(start, len).ok()?);
         self.list.iter().find(|lck| lck.overlaps_with(&query))
     }
 }
