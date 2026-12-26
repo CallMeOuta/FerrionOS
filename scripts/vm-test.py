@@ -7680,6 +7680,8 @@ def test_tls_policy(vm, args):
         )
         ca_lines = [line.strip() for line in ca_pem.read_text().splitlines() if line.strip()]
         ca_printf_cmd = "printf '%s\\n' " + " ".join(f"'{line}'" for line in ca_lines) + " > /tmp/ca.pem"
+        open_conf_lines = ["openssl_conf = i", "[i]", "providers = p", "[p]", "default = d", "[d]", "activate = 1"]
+        open_conf_cmd = "printf '%s\\n' " + " ".join(f"'{line}'" for line in open_conf_lines) + " > /tmp/open.cnf"
 
         endpoint_specs = [
             ("tls12", ["-no_tls1_3"]),
@@ -7704,9 +7706,12 @@ def test_tls_policy(vm, args):
                 wait_port_ready(port, proc, name)
 
             def build_probe_lines(full_matrix):
-                lines = [ca_printf_cmd]
+                lines = [ca_printf_cmd, open_conf_cmd]
                 add_step(lines, "cpu", "cat /scheme/sys/cpu")
                 add_step(lines, "conf", "cat /etc/ssl/openssl.cnf")
+                for name in ("tls12", "aes128"):
+                    add_step(lines, f"control-{name}",
+                             f"env OPENSSL_CONF=/tmp/open.cnf curl -fsS --connect-timeout 10 --cacert /tmp/ca.pem https://10.0.2.2:{ports[name]}/")
                 add_step(lines, "sclient-tls12",
                          f"printf 'GET / HTTP/1.0\\r\\n\\r\\n' | openssl s_client -connect 10.0.2.2:{ports['tls12']} -CAfile /tmp/ca.pem -verify_return_error -brief")
                 add_step(lines, "sclient-aes128",
@@ -7739,7 +7744,7 @@ def test_tls_policy(vm, args):
                 return lines
 
             problems = []
-            client_stats = {"s_client": [0, 0], "curl": [0, 0], "wget": [0, 0]}
+            client_stats = {"control": [0, 0], "s_client": [0, 0], "curl": [0, 0], "wget": [0, 0]}
 
             def check_boot(sec, boot_label, expected_cipher, expect_aes_feature, full_matrix):
                 boot_rep = {}
@@ -7763,21 +7768,30 @@ def test_tls_policy(vm, args):
                     else:
                         problems.append(f"{boot_label} {key}: {detail}")
 
-                for client, key in [
-                    ("s_client", "sclient-tls12"),
-                    ("s_client", "sclient-aes128"),
-                    ("curl", "curl-tls12"),
-                    ("curl", "curl-aes128"),
-                    ("wget", "wget-tls12"),
-                    ("wget", "wget-aes128"),
+                for key, want in [
+                    ("control-tls12", "Protocol  : TLSv1.2"),
+                    ("control-aes128", "Cipher    : TLS_AES_128_GCM_SHA256"),
                 ]:
-                    rc, _ = sec.get(key, (None, ""))
-                    record(client, key, rc is not None and rc != 0, f"rc={rc} (expected nonzero)")
+                    rc, out = sec.get(key, (None, ""))
+                    record("control", key, rc == 0 and want in out,
+                           f"rc={rc}, expected 0 and {want!r} without the system policy")
 
+                version, suite = "alert protocol version", "alert handshake failure"
+                refusals = [
+                    ("s_client", "sclient-tls12", 1, version),
+                    ("s_client", "sclient-aes128", 1, suite),
+                    ("curl", "curl-tls12", 35, version),
+                    ("curl", "curl-aes128", 35, suite),
+                ]
                 if full_matrix:
-                    for client, key in [("curl", "curl-tls12-flag"), ("wget", "wget-tls12-flag")]:
-                        rc, _ = sec.get(key, (None, ""))
-                        record(client, key, rc is not None and rc != 0, f"rc={rc} (expected nonzero)")
+                    refusals.append(("curl", "curl-tls12-flag", 35, version))
+                for client, key, code, want in refusals:
+                    rc, out = sec.get(key, (None, ""))
+                    record(client, key, rc == code and want in out, f"rc={rc}, expected {code} and {want!r}")
+
+                for key, code in (("wget-tls12", 4), ("wget-aes128", 4), *((("wget-tls12-flag", 1),) if full_matrix else ())):
+                    rc, _ = sec.get(key, (None, ""))
+                    record("wget", key, rc == code, f"rc={rc}, expected {code}")
 
                 rc, out = sec.get("sclient-hybrid", (None, ""))
                 ok = (
@@ -7797,6 +7811,7 @@ def test_tls_policy(vm, args):
                         and "Protocol  : TLSv1.3" in out
                         and f"Cipher    : {expected_cipher}" in out
                         and "Shared groups: X25519MLKEM768" in out
+                        and common.lstrip().startswith("TLS_")
                         and "TLS_AES_128_GCM_SHA256" not in common
                     )
                     record(client, key, ok,
@@ -7857,6 +7872,7 @@ def test_tls_policy(vm, args):
     (vm.out / "tls-policy.json").write_text(json.dumps(report, indent=2) + "\n")
 
     summary = (
+        f"control {client_stats['control'][0]}/{client_stats['control'][1]}, "
         f"s_client {client_stats['s_client'][0]}/{client_stats['s_client'][1]}, "
         f"curl {client_stats['curl'][0]}/{client_stats['curl'][1]}, "
         f"wget {client_stats['wget'][0]}/{client_stats['wget'][1]}; "
