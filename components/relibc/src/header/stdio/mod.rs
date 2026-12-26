@@ -1545,13 +1545,19 @@ unsafe extern "C" fn tmpnam_inner(buf: *mut c_char, offset: usize) -> *mut c_cha
 /// Push character `c` back onto `stream` so it'll be read next
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ungetc(c: c_int, stream: *mut FILE) -> c_int {
-    let mut stream = unsafe { (*stream).lock() };
-    if (*stream).try_set_byte_orientation_unlocked().is_err() {
-        return -1;
+    if c == EOF {
+        return EOF;
     }
 
-    stream.unget.push(c as u8);
-    c
+    let mut stream = unsafe { (*stream).lock() };
+    if (*stream).try_set_byte_orientation_unlocked().is_err() {
+        return EOF;
+    }
+
+    let byte = c as u8;
+    stream.unget.push(byte);
+    stream.flags &= !F_EOF;
+    c_int::from(byte)
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/vfprintf.html>.

@@ -336,6 +336,9 @@ reason = "In-OS test probe for pushed-back input and stream flags."
 [non_app.stdio-unbuffered]
 reason = "In-OS test probe for unbuffered stream reads."
 
+[non_app.stdio-ungetc]
+reason = "In-OS test probe for ungetc return values and stream flags at EOF."
+
 [non_app.syscall-flags-probe]
 reason = "In-OS test probe for system-call flag-register handling checks."
 

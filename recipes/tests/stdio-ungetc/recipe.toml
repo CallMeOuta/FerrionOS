@@ -1,0 +1,11 @@
+[package]
+description = "Checks ungetc return values and stream flags at end of input"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie \
+    -o "${COOKBOOK_STAGE}/usr/bin/stdio-ungetc" "${COOKBOOK_RECIPE}/stdio-ungetc.c" ${LDFLAGS}
+"""

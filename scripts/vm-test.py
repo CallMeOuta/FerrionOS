@@ -1918,6 +1918,14 @@ def test_stdio_pushback(vm, args):
     return ok, note or f"all {len(passes)} stream pushback cases passed"
 
 
+def test_stdio_ungetc(vm, args):
+    """Checks ungetc and ungetwc at EOF with and without buffering (use --config desktop)."""
+    cases = ("reject-open", "reject-end", "getc", "fgets", "getline", "converted", "error", "wide")
+    passes = tuple(f"{mode}-{name}" for mode in ("buffered", "unbuffered") for name in cases)
+    ok, note = user_probe(vm, args, "stdio-ungetc", passes)
+    return ok, note or f"all {len(passes)} ungetc cases passed"
+
+
 def test_exec_handles(vm, args):
     """Checks that an exec'd or spawned program from a single-threaded or multithreaded parent, or through ferrion-run and ferrion-scoped, holds only the runtime handles exec gives it and that exec ends sibling threads before the new program runs (use --config desktop)."""
     passes = (
@@ -17050,6 +17058,7 @@ TESTS["fork-filetable"] = test_fork_filetable
 TESTS["exec-handles"] = test_exec_handles
 TESTS["stdio-unbuffered"] = test_stdio_unbuffered
 TESTS["stdio-pushback"] = test_stdio_pushback
+TESTS["stdio-ungetc"] = test_stdio_ungetc
 TESTS["thread-exit-handles"] = test_thread_exit_handles
 TESTS["stack-info"] = test_stack_info
 TESTS["unhandled-excp"] = test_unhandled_excp

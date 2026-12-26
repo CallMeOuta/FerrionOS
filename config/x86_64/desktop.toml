@@ -96,6 +96,7 @@ futex-exits-probe = {}
 exec-handles-probe = {}
 stdio-unbuffered = "source"
 stdio-pushback = "source"
+stdio-ungetc = "source"
 exec-sig-probe = {}
 exec-pending-sig-probe = {}
 pthread-sigmask-probe = {}
