@@ -5377,6 +5377,57 @@ def test_wayland_client(vm, args, qmp, boot_load, *, pointer_latency=False):
     return not problems, "; ".join(problems) if problems else f"{note}; see {vm.out}"
 
 
+def test_call_pin(vm, args):
+    """Logs in as root and runs call-pin: checks that whole pages lent to a cross-process user-scheme call stay fixed for the duration of the call, refusing mid-call mapping changes with EBUSY while preserving unaffected operations (use --config desktop)."""
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, f"no serial login prompt within {args.timeout}s"
+    since = vm.mark()
+    vm.type("root\n")
+    if not vm.wait_serial(r"(?i)password: ", 20, since):
+        return False, f"no password prompt for root; see {vm.out}"
+    vm.type("password\n")
+    if not vm.wait_serial(r"root:.*# ", 20, since):
+        return False, f"no root shell; see {vm.out}"
+    passes = (
+        "munmap-refused",
+        "mprotect-none-refused",
+        "mprotect-exec-refused",
+        "madvise-refused",
+        "map-fixed-refused",
+        "alias-source-kept",
+        "alias-depth-refused",
+        "mremap-move-shrink-replace-refused",
+        "addrspace-op-munmap-mprotect-refused",
+        "addrspace-op-transfer-refused",
+        "range-with-neighbours-preserved",
+        "write-buffer-fixed",
+        "fork-allowed",
+        "exec-and-kill-cleanup",
+        "other-responder-cleanup",
+        "signal-cancel-lifecycle",
+        "eight-concurrent-calls",
+        "adjacent-page-allowed",
+        "pipe-read-allowed",
+        "partial-first-page-allowed",
+    )
+    since = vm.mark()
+    vm.type("bash -c 'call-pin; echo call-pin-exit-$?'\n")
+    found = vm.wait_serial(r"(?s)\n(.*?)call-pin-exit-(\d+)\s", 180, since)
+    output = found.group(1) if found else vm.text(since)
+    status = int(found.group(2)) if found else None
+    log = vm.out / "call-pin.txt"
+    log.write_text(f"exit {status}\n{output}\n")
+    if status is None:
+        return False, f"call-pin did not exit within 180s; see {log}"
+    missing = [name for name in passes if f"call-pin: pass {name}" not in output]
+    if status != 0 or "call-pin: FAIL" in output or missing or not re.search(r"call-pin: PASS\r?\n", output):
+        return False, f"call-pin failed (exit {status}, missing {missing}); see {log}"
+    for line in ("EXCEPTION RAISED", "UNHANDLED EXCEPTION", "OUT OF MEMORY"):
+        if line in vm.text(since):
+            return False, f"{line} on serial; see {log}"
+    return True, f"all {len(passes)} call-pin cases passed"
+
+
 def test_shm_reuse(vm, args):
     """Checks fresh shared-file contents after repeated mapping, unmapping and unlinking."""
     if not root_shell(vm, args.timeout):
@@ -17245,6 +17296,7 @@ TESTS["resolver"] = test_resolver
 TESTS["cli-tools"] = test_cli_tools
 TESTS["extract-inside"] = test_extract_inside
 TESTS["dlopen-ctor"] = test_dlopen_ctor
+TESTS["call-pin"] = test_call_pin
 TESTS["dlopen-tls"] = test_dlopen_tls
 TESTS["cond-clock"] = test_cond_clock
 TESTS["fork-wake"] = test_fork_wake

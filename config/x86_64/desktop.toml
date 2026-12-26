@@ -92,6 +92,7 @@ printf-precision-probe = {}
 update-index-probe = {}
 fork-filetable-probe = {}
 borrow-rights = "source"
+call-pin = "source"
 futex-exits-probe = {}
 exec-handles-probe = {}
 stdio-unbuffered = "source"

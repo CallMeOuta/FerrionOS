@@ -1,0 +1,11 @@
+[package]
+description = "Checks that whole pages lent to a cross-process user-scheme call stay fixed for the duration of the call, refusing mid-call mapping changes with EBUSY while preserving unaffected operations"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie \
+    -o "${COOKBOOK_STAGE}/usr/bin/call-pin" "${COOKBOOK_RECIPE}/call-pin.c" ${LDFLAGS} -lpthread
+"""

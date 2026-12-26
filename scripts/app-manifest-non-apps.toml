@@ -24,6 +24,9 @@ reason = "In-OS test probe for scheme call buffer access checks."
 [non_app.bottom]
 reason = "Terminal system monitor command-line tool."
 
+[non_app.call-pin]
+reason = "In-OS test probe for user-scheme call buffer pinning."
+
 [non_app.ca-certificates]
 reason = "Root TLS certificate bundle data package."
 
