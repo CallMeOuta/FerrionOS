@@ -1273,6 +1273,44 @@ def test_fork_wake(vm, args):
     return ok, note or "fork-wake, wake-signal race, killed shared/private waiters, timeout-exit, cond timedwait, and sys:stat cleanup passed"
 
 
+def test_child_signals(vm, args):
+    """Checks signal delivery and timer non-inheritance in forked children without exec, plus terminal SIGINT to a forked bash subshell (use --config desktop)."""
+    passes = (
+        "sigterm-default",
+        "sigterm-handler",
+        "timer-create",
+        "alarm",
+        "thread-sigqueue",
+        "prefork-timer",
+        "grandchild",
+        "fifty-forks",
+        "pending-empty",
+        "prefork-alarm",
+        "timer-callback",
+    )
+    ok, note = user_probe(vm, args, "child-signals", passes, timeout=300)
+    if not ok:
+        return False, note
+    since = vm.mark()
+    vm.type(
+        "bash -c '(trap \"echo sub-sigint-$((6*7)); exit 42\" INT; "
+        "echo sub-ready-$((10+1)); SECONDS=0; while [ $SECONDS -lt 20 ]; do :; done); "
+        "echo sub-rc=$?; echo sub-end-$((40+2))'\n"
+    )
+    if not vm.wait_serial(r"sub-ready-11", 15, since):
+        (vm.out / "child-signals-subshell.txt").write_text(vm.text(since))
+        return False, f"bash subshell did not start; see {vm.out / 'child-signals-subshell.txt'}"
+    time.sleep(0.2)
+    vm.type("\x03")
+    found = vm.wait_serial(r"(?s)sub-rc=(\d+)\r?\n.*sub-end-42", 60, since)
+    out = vm.text(since)
+    (vm.out / "child-signals-subshell.txt").write_text(out)
+    if not found or "sub-sigint-42" not in out or int(found.group(1)) != 42:
+        rc_val = found.group(1) if found else None
+        return False, f"terminal SIGINT did not reach bash subshell (rc={rc_val}); see {vm.out / 'child-signals-subshell.txt'}"
+    return True, f"all {len(passes)} forked-child signal/timer cases and bash subshell SIGINT passed"
+
+
 def test_futex_exits(vm, args):
     """Checks that every finished futex wait exit leaves no waiter behind and allows a fresh wait on a new key (use --config desktop)."""
     ok, note = user_probe(
@@ -17210,6 +17248,7 @@ TESTS["dlopen-ctor"] = test_dlopen_ctor
 TESTS["dlopen-tls"] = test_dlopen_tls
 TESTS["cond-clock"] = test_cond_clock
 TESTS["fork-wake"] = test_fork_wake
+TESTS["child-signals"] = test_child_signals
 TESTS["futex-exits"] = test_futex_exits
 TESTS["ipc-fd"] = test_ipc_fd
 TESTS["jit-signal"] = test_jit_signal

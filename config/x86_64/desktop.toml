@@ -126,6 +126,7 @@ dynamic-init-probe = {}
 stack-info-probe = {}
 unhandled-excp-probe = {}
 stack-guard-page-probe = {}
+child-signals = "source"
 glycin = "source"
 loupe = "source"
 ffmpeg = {}

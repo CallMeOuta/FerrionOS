@@ -1,0 +1,11 @@
+[package]
+description = "Checks signal delivery and timer non-inheritance in forked children without exec"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+${CC} ${CFLAGS} -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie \
+    -o "${COOKBOOK_STAGE}/usr/bin/child-signals" "${COOKBOOK_RECIPE}/child-signals.c" ${LDFLAGS} -lpthread
+"""

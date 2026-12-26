@@ -27,6 +27,9 @@ reason = "Terminal system monitor command-line tool."
 [non_app.ca-certificates]
 reason = "Root TLS certificate bundle data package."
 
+[non_app.child-signals]
+reason = "In-OS test probe for signal delivery and timer non-inheritance in forked children."
+
 [non_app.coreutils]
 reason = "Base command-line utilities for system and shell use."
 
