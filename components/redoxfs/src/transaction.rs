@@ -204,7 +204,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             self.allocator_log.clear();
             let levels = allocator.levels();
             for level in (0..levels.len()).rev() {
-                let count = (1 << level) as i64;
+                let count = 1i64 << level;
                 'indexs: for &index in levels[level].iter() {
                     for entry in self.allocator_log.iter_mut() {
                         if index + count as u64 == entry.index() {
