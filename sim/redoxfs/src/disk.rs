@@ -491,6 +491,7 @@ impl Disk for SimDisk {
         if (block as usize + count) * BLOCK > self.media.len() {
             return Err(Error::new(EIO));
         }
+        redoxfs::counters::disk_read(count);
         for index in 0..count {
             let target = &mut buffer[index * BLOCK..(index + 1) * BLOCK];
             let current = block + index as u64;
@@ -558,6 +559,7 @@ impl Disk for View<'_> {
         if (block as usize + count) * BLOCK > self.media.len() {
             return Err(Error::new(EIO));
         }
+        redoxfs::counters::disk_read(count);
         for index in 0..count {
             let target = &mut buffer[index * BLOCK..(index + 1) * BLOCK];
             let current = block + index as u64;

@@ -73,6 +73,7 @@ zerocopy = "0.8.55"
 [features]
 boot-wipe = ["aes/zeroize", "argon2/zeroize"]
 default = ["std", "log", "fuse"]
+sim-counters = ["std"]
 fuse = [
     "fuser",
     "std",

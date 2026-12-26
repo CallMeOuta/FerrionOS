@@ -59,6 +59,8 @@ mod block;
 pub mod boot;
 #[cfg(feature = "std")]
 mod clone;
+#[cfg(feature = "sim-counters")]
+pub mod counters;
 mod dir;
 mod disk;
 mod filesystem;

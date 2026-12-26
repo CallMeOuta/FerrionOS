@@ -55,6 +55,8 @@ impl<T: Disk> Disk for DiskCache<T> {
             let buffer_slice = &mut buffer[buffer_i..buffer_j];
 
             if let Some(cache_buf) = self.cache.get_mut(&block_i) {
+                #[cfg(feature = "sim-counters")]
+                crate::counters::update(|c| c.cache_blocks += 1);
                 read += copy_memory(cache_buf, buffer_slice);
             } else {
                 failed = true;

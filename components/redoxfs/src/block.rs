@@ -193,6 +193,8 @@ impl<T: BlockTrait> BlockData<T> {
 
 impl<T: ops::Deref<Target = [u8]>> BlockData<T> {
     pub fn create_ptr(&self) -> BlockPtr<T> {
+        #[cfg(feature = "sim-counters")]
+        crate::counters::hash(self.data.len());
         BlockPtr {
             addr: self.addr.0.into(),
             hash: seahash::hash(self.data.deref()).into(),

@@ -91,6 +91,8 @@ impl Header {
         let end = mem::size_of_val(self)
             - mem::size_of_val(&{ self.hash })
             - mem::size_of_val(&{ self.encrypted_hash });
+        #[cfg(feature = "sim-counters")]
+        crate::counters::hash(end);
         seahash::hash(&self[..end])
     }
 

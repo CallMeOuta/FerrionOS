@@ -190,7 +190,7 @@ fn errno(err: Error) -> Errno {
     err.errno
 }
 
-fn resolve<D: Disk>(tx: &mut Transaction<D>, path: &[String]) -> Result<TreeData<Node>> {
+pub(crate) fn resolve<D: Disk>(tx: &mut Transaction<D>, path: &[String]) -> Result<TreeData<Node>> {
     let mut node = tx.read_tree(TreePtr::<Node>::root())?;
     for part in path {
         if !node.data().is_dir() {

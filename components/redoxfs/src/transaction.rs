@@ -403,6 +403,8 @@ impl<'a, D: Disk> Transaction<'a, D> {
             }
         };
         if let Some(raw) = self.write_cache.get(&ptr.addr()) {
+            #[cfg(feature = "sim-counters")]
+            crate::counters::update(|c| c.cache_blocks += ptr.addr().level().blocks::<u64>());
             data.copy_from_slice(raw);
         } else {
             let count = unsafe {
@@ -485,11 +487,14 @@ impl<'a, D: Disk> Transaction<'a, D> {
             };
             let comp_len = record.data()[0] as usize | ((record.data()[1] as usize) << 8);
             let total_len = comp_len + 2;
-            if let Err(err) = lz4_flex::decompress_into(&record.data()[2..total_len], &mut decomp) {
-                #[cfg(feature = "log")]
-                log::error!("READ_RECORD: FAILED TO DECOMPRESS: {:?}", err);
-                return Err(Error::new(EIO));
-            }
+            let _decoded = lz4_flex::decompress_into(&record.data()[2..total_len], &mut decomp)
+                .map_err(|_err| {
+                    #[cfg(feature = "log")]
+                    log::error!("READ_RECORD: FAILED TO DECOMPRESS: {:?}", _err);
+                    Error::new(EIO)
+                })?;
+            #[cfg(feature = "sim-counters")]
+            crate::counters::update(|c| c.bytes_decompressed += _decoded as u64);
             record = BlockData::new(BlockAddr::null(BlockMeta::new(decomp_level)), decomp);
         }
 

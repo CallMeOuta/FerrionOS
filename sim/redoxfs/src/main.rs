@@ -1,4 +1,5 @@
 mod check;
+mod counters;
 mod disk;
 mod engine;
 mod generate;
@@ -312,7 +313,7 @@ fn summary(label: &str, seeds: usize, stats: &Stats, elapsed: Duration, failures
 
 fn usage() -> ! {
     eprintln!(
-        "usage: redoxfs-sim run SEEDS OPS [--first SEED] [--threads N] [--shrink N] [--flush-on-unmount]\n       redoxfs-sim seed SEED OPS [--flush-on-unmount]\n       redoxfs-sim replay FILE\n       redoxfs-sim maps SEEDS OPS [--first SEED] [--threads N]\n       redoxfs-sim keyroll SEEDS OPS [--first SEED] [--threads N]\n       redoxfs-sim ringdrain [SEEDS]\n       redoxfs-sim readonly"
+        "usage: redoxfs-sim run SEEDS OPS [--first SEED] [--threads N] [--shrink N] [--flush-on-unmount]\n       redoxfs-sim seed SEED OPS [--flush-on-unmount]\n       redoxfs-sim replay FILE\n       redoxfs-sim maps SEEDS OPS [--first SEED] [--threads N]\n       redoxfs-sim keyroll SEEDS OPS [--first SEED] [--threads N]\n       redoxfs-sim ringdrain [SEEDS]\n       redoxfs-sim readonly\n       redoxfs-sim counters"
     );
     std::process::exit(2)
 }
@@ -413,6 +414,11 @@ fn run_maps(first: u64, seeds: u64, ops: u64, threads: usize) -> usize {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["counters"] {
+        counters::run().expect("counter workload");
+        return;
+    }
     std::panic::set_hook(Box::new(|info| {
         let location = info
             .location()
@@ -426,7 +432,6 @@ fn main() {
             .unwrap_or_default();
         PANIC.with(|panic| *panic.borrow_mut() = Some(format!("{payload}{location}")));
     }));
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = args.first() else { usage() };
     match command.as_str() {
         "run" => {

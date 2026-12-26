@@ -23,7 +23,7 @@ pub const RELEASE_LIST_ENTRIES: usize = (BLOCK_SIZE as usize
 ///
 /// Higher-level blocks also allow us to more efficiently allocate memory
 /// for large files.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct Allocator {
     /// This array keeps track of all free blocks of each level,
     /// and is initialized using the AllocList chain when we open the filesystem.
@@ -36,6 +36,18 @@ pub struct Allocator {
     ///
     /// Each inner array contains a list of free block indices,
     levels: Vec<BTreeSet<u64>>,
+}
+
+impl Clone for Allocator {
+    fn clone(&self) -> Self {
+        #[cfg(feature = "sim-counters")]
+        crate::counters::update(|c| {
+            c.entries_copied += self.levels.iter().map(BTreeSet::len).sum::<usize>() as u64;
+        });
+        Self {
+            levels: self.levels.clone(),
+        }
+    }
 }
 
 impl Allocator {
@@ -144,6 +156,8 @@ impl Allocator {
             let mut found = false;
             // look at all free blocks in the current level...
             for &level_index in self.levels[level].iter() {
+                #[cfg(feature = "sim-counters")]
+                crate::counters::update(|c| c.entries_scanned += 1);
                 // - the block we just freed aligns with the next largest block, and
                 // - the second block we're looking at is the right sibling of this block
                 if index % next_size == 0 && index + level_size == level_index {
