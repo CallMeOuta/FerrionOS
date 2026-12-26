@@ -16837,6 +16837,35 @@ def test_rlimit_nofile(vm, args):
     return False, f"exit dyn={d_st} static={s_st}, passed {len(passed)}/{len(expected)}: {detail}; see {vm.out / 'rlimit-nofile.txt'}"
 
 
+def test_call_rights(vm, args):
+    """Logs in as `user` on the serial console and runs call-rights (--config event-readiness): checks queued realtime signals, the replies and buffers of scheme calls, and that the system serves requests afterwards."""
+    if not vm.wait_serial(r"login: ", args.timeout):
+        return False, f"no serial login prompt within {args.timeout}s"
+    vm.type("user\n")
+    time.sleep(3)
+    since = vm.mark()
+    vm.type("bash -c 'call-rights; echo cr-end-$?'\n")
+    limit = min(args.timeout, 60)
+    found = vm.wait_serial(r"(?s)\n(.*)cr-end-(\d+)", limit, since)
+    status, output = (int(found.group(2)), found.group(1)) if found else (None, vm.text(since))
+    log = vm.out / "call-rights.txt"
+    log.write_text(f"exit {status}\n{output}\n")
+    if status is None:
+        return False, f"guest did not finish within {limit}s; see {log}"
+    line = re.search(r"call-rights: (?:PASS|FAIL).*", output)
+    detail = line.group(0).strip() if line else "no result line"
+    if status != 0:
+        return False, f"probe exit {status}: {detail}; see {log}"
+    after = vm.mark()
+    vm.type("bash -c 'echo cr-alive-$((40+2))'\n")
+    if not vm.wait_serial(r"cr-alive-42", 15, after):
+        return False, f"shell unresponsive after probe ({detail}); see {log}"
+    for line in ("EXCEPTION RAISED", "UNHANDLED EXCEPTION", "OUT OF MEMORY"):
+        if line in vm.text(since):
+            return False, f"{line} on serial ({detail}); see {log}"
+    return True, detail
+
+
 def test_borrow_rights(vm, args):
     """Logs in as root (for scheme-creation-cap in the Site 4 server-leak cases) and runs borrow-rights: checks that pinned user-scheme borrows refuse RO/RX/PROT_NONE write-backs and PROT_NONE reads with EFAULT and leak no pinned head grant in the serving daemon, while preserving small, large, lazy, cross-boundary, guard-adjacent, shared, and post-fork COW writable reads and writes from RO/RX memory (use --config desktop)."""
     if not vm.wait_serial(r"login: ", args.timeout):
@@ -17008,6 +17037,7 @@ TESTS["float-switch"] = test_float_switch
 TESTS["float-control"] = test_float_control
 TESTS["thread-regs"] = test_thread_regs
 TESTS["syscall-flags"] = test_syscall_flags
+TESTS["call-rights"] = test_call_rights
 
 
 PASSWD_HASH_MIN_MEM_KIB = 65536
