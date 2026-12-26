@@ -6,6 +6,7 @@ use core::{
 };
 
 use syscall::{
+    SigcontrolFlags,
     data::{SigProcControl, Sigcontrol},
     error::*,
 };
@@ -203,6 +204,11 @@ asmfunction!(__relibc_internal_rlct_clone_ret: ["
 
     ret
 "] <= []);
+
+const _: () = assert!(
+    SigcontrolFlags::all().bits()
+        == SigcontrolFlags::INHIBIT_DELIVERY.bits() | SigcontrolFlags::HANDLING_EXCEPTION.bits()
+);
 
 // TODO: it would probably be good to reserve a tiny stack, pointed to indirectly by the TCB or at
 // a fixed offset from it, to implement more of this increasingly complex assembly, in much
@@ -500,22 +506,24 @@ __relibc_internal_sigentry_crit_second:
     mov rax, fs:[{tcb_sc_off} + {sc_saved_rip}]
     mov fs:[{tcb_sa_off} + {sa_tmp_rip}], rax
 
+    // restore regs
+    mov rax, fs:[{tcb_sa_off} + {sa_tmp_rax}]
+    mov rdx, fs:[{tcb_sa_off} + {sa_tmp_rdx}]
+
     mov byte ptr fs:[{tcb_sa_off} + {sa_last_sig_was_restart}], 1
     cmp qword ptr fs:[{tcb_sa_off} + {sa_disable_signals_depth}], 0
     jne 71f
+    test qword ptr fs:[{tcb_sc_off} + {sc_control}], {HANDLING_EXCEPTION}
+    jnz 72f
 
     popfq
 
     // restore stack
     mov rsp, fs:[{tcb_sa_off} + {sa_tmp_rsp}]
 
-    // restore regs
-    mov rax, fs:[{tcb_sa_off} + {sa_tmp_rax}]
-    mov rdx, fs:[{tcb_sa_off} + {sa_tmp_rdx}]
-
     // Re-enable signals. This code can be interrupted after this signal, so we need to define
     // 'crit_third'.
-    and qword ptr fs:[{tcb_sc_off} + {sc_control}], ~1
+    mov qword ptr fs:[{tcb_sc_off} + {sc_control}], 0
 
     .globl __relibc_internal_sigentry_crit_third
 __relibc_internal_sigentry_crit_third:
@@ -524,8 +532,15 @@ __relibc_internal_sigentry_crit_third:
 71:
     popfq
     mov rsp, fs:[{tcb_sa_off} + {sa_tmp_rsp}]
-    mov rax, fs:[{tcb_sa_off} + {sa_tmp_rax}]
-    mov rdx, fs:[{tcb_sa_off} + {sa_tmp_rdx}]
+    jmp qword ptr fs:[{tcb_sa_off} + {sa_tmp_rip}]
+
+72:
+    popfq
+    mov rsp, fs:[{tcb_sa_off} + {sa_tmp_rsp}]
+    mov qword ptr fs:[{tcb_sc_off} + {sc_control}], {HANDLING_EXCEPTION}
+
+    .globl __relibc_internal_sigentry_crit_fourth
+__relibc_internal_sigentry_crit_fourth:
     jmp qword ptr fs:[{tcb_sa_off} + {sa_tmp_rip}]
 "] <= [
     inner = sym inner_c,
@@ -553,6 +568,7 @@ __relibc_internal_sigentry_crit_third:
     sc_word = const offset_of!(Sigcontrol, word),
     sc_sender_infos = const offset_of!(Sigcontrol, sender_infos),
     sc_control = const offset_of!(Sigcontrol, control_flags),
+    HANDLING_EXCEPTION = const SigcontrolFlags::HANDLING_EXCEPTION.bits(),
     tcb_sa_off = const offset_of!(crate::Tcb, os_specific) + offset_of!(RtSigarea, arch),
     tcb_sc_off = const offset_of!(crate::Tcb, os_specific) + offset_of!(RtSigarea, control),
     pctl_off_actions = const offset_of!(SigProcControl, actions),
@@ -691,6 +707,7 @@ unsafe extern "C" {
     fn __relibc_internal_sigentry_crit_first();
     fn __relibc_internal_sigentry_crit_second();
     fn __relibc_internal_sigentry_crit_third();
+    fn __relibc_internal_sigentry_crit_fourth();
     fn __relibc_internal_excpentry_crit_first();
     fn __relibc_internal_excpentry_crit_second();
 }
@@ -713,6 +730,7 @@ pub unsafe fn arch_pre(stack: &mut SigStack, area: &mut SigArea) -> PosixStackt 
         stack.regs.rip = unsafe { stack_ptr.sub(1).read() };
     } else if stack.regs.rip == __relibc_internal_sigentry_crit_second as *const () as usize
         || stack.regs.rip == __relibc_internal_sigentry_crit_third as *const () as usize
+        || stack.regs.rip == __relibc_internal_sigentry_crit_fourth as *const () as usize
         || stack.regs.rip == __relibc_internal_excpentry_crit_second as *const () as usize
     {
         // Almost finished, just reexecute the jump before tmp_rip is overwritten by this

@@ -3656,9 +3656,9 @@ SIGCONT_DELIVERY_INFO_CASES = (
 
 
 def test_signal_registers(vm, args):
-    """Checks that two threads keep their registers while another process sends standard and realtime signals."""
-    ok, note = user_probe(vm, args, "signal-registers", ("registers",), timeout=150)
-    return ok, note or "two readers kept their registers across standard and realtime signals"
+    """Checks that two threads keep their registers and flags while another process sends standard and realtime signals."""
+    ok, note = user_probe(vm, args, "signal-registers", ("registers", "flags"), timeout=150)
+    return ok, note or "two readers kept their registers and flags across standard and realtime signals"
 
 
 def test_spurious_sig(vm, args):

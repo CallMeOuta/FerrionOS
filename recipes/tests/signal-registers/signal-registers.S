@@ -12,9 +12,13 @@ hold_registers:
     mov $-6, %r10
     mov $-7, %r12
     mov $-8, %r11
+    pushq $0x883
+    popfq
 1:
     pause
     loop 1b
+    pushfq
+    pop %rcx
     mov $1, %r9d
     cmp $-1, %rax
     jne 2f
@@ -38,6 +42,10 @@ hold_registers:
     jne 2f
     mov $8, %r9d
     cmp $-8, %r11
+    jne 2f
+    mov $9, %r9d
+    and $0x8c5, %ecx
+    cmp $0x881, %ecx
     jne 2f
     xor %r9d, %r9d
 2:

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -28,6 +29,7 @@ static atomic_uint ready, done, standard, realtime;
 static const struct timespec delay = {.tv_nsec = 1000000};
 
 struct sample {
+    int after_exception;
     unsigned windows;
     unsigned changes[CODES];
 };
@@ -37,9 +39,20 @@ static void count_signal(int sig)
     atomic_fetch_add_explicit(sig == SIGUSR1 ? &standard : &realtime, 1, memory_order_relaxed);
 }
 
+static _Thread_local sigjmp_buf resume;
+
+static void leave_exception(int sig)
+{
+    (void)sig;
+    siglongjmp(resume, 1);
+}
+
 static void *reader(void *arg)
 {
     struct sample *result = arg;
+    if (result->after_exception && sigsetjmp(resume, 1) == 0) {
+        __asm__ volatile("ud2");
+    }
     if (pthread_sigmask(SIG_UNBLOCK, &watched, NULL) != 0) {
         return NULL;
     }
@@ -90,11 +103,13 @@ int main(void)
 {
     struct sigaction action = {.sa_handler = count_signal, .sa_flags = SA_RESTART};
     pthread_t workers[READERS];
-    struct sample results[READERS] = {0};
+    struct sigaction illegal = {.sa_handler = leave_exception};
+    struct sample results[READERS] = {{.after_exception = 0}, {.after_exception = 1}};
     int gate[2];
     if (sigemptyset(&watched) || sigaddset(&watched, SIGUSR1) || sigaddset(&watched, SIGRTMIN) ||
         pthread_sigmask(SIG_BLOCK, &watched, NULL) || sigemptyset(&action.sa_mask) ||
-        sigaction(SIGUSR1, &action, NULL) || sigaction(SIGRTMIN, &action, NULL) || pipe(gate)) {
+        sigaction(SIGUSR1, &action, NULL) || sigaction(SIGRTMIN, &action, NULL) ||
+        sigemptyset(&illegal.sa_mask) || sigaction(SIGILL, &illegal, NULL) || pipe(gate)) {
         return 2;
     }
     pid_t pid = getpid();
@@ -152,6 +167,7 @@ int main(void)
         return 1;
     }
     puts("signal-registers: pass registers");
+    puts("signal-registers: pass flags");
     puts("signal-registers: PASS");
     return 0;
 }
