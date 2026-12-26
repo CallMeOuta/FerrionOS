@@ -3247,6 +3247,7 @@ impl<'a> ProcScheme<'a> {
                     let (ppid, pgid, aborted_before_start) =
                         (proc.ppid, proc.pgid, proc.aborted_before_start);
                     let mut child_statuses = core::mem::take(&mut proc.waitpid);
+                    awoken.extend(proc.waitpid_waiting.drain(..));
                     drop(proc_guard);
 
                     if aborted_before_start {
